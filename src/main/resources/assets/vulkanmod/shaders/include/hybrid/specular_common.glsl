@@ -1,8 +1,19 @@
 #ifndef HYBRID_SPECULAR_COMMON_GLSL
 #define HYBRID_SPECULAR_COMMON_GLSL
 
+const uint SPEC_MAT_ENTITY = 8u;
+const uint SPEC_MAT_ENTITY_METAL = 9u;
 const uint SPEC_MAT_POLISHED = 11u;
 const uint SPEC_MAT_METAL = 15u;
+
+// Kaplanyan (2016) geometric specular anti-aliasing from screen-space normal derivatives (~6 ALU).
+float applyGeometricSpecularAA(float roughness, vec3 N, vec3 Nx, vec3 Ny) {
+    vec3 dNx = Nx - N;
+    vec3 dNy = Ny - N;
+    float variance = 0.15 * (dot(dNx, dNx) + dot(dNy, dNy));
+    float r = clamp(roughness, 0.02, 1.0);
+    return sqrt(clamp(r * r + min(2.0 * variance, 0.18), 0.004, 1.0));
+}
 
 float specularHash21(vec2 p) {
     vec2 q = fract((p + vec2(17.31, 41.17)) * vec2(0.1031, 0.1030));
@@ -69,9 +80,25 @@ WetSurfaceState evalWetSurfaceState(
     ws.porosity = 0.0;
 
     if (dimMode != 0 || !(rainWetness > 0.02) || voxelRoofBlock > 0.5
-            || !(matId == 1u || matId == SPEC_MAT_POLISHED || matId == SPEC_MAT_METAL)
-            || !(skyLight > 0.58) || !(N.y > 0.35)
             || any(isnan(albedoLin)) || any(isinf(albedoLin))) {
+        return ws;
+    }
+
+    // Lagarde rain wetness on entities (matId 8u organic / 9u metal): strictly skyLight-gated (0% cave_leak).
+    if (matId == SPEC_MAT_ENTITY || matId == SPEC_MAT_ENTITY_METAL) {
+        if (skyLight > 0.55 && N.y > -0.15) {
+            float wetMask = rainWetness
+                    * smoothstep(0.55, 0.92, skyLight)
+                    * smoothstep(-0.15, 0.45, N.y);
+            ws.dampFilm = wetMask;
+            // Porosity 0.72 yields mix(1.0, 0.74, wetMask) organic darkening; 0.0 keeps wet metal bright.
+            ws.porosity = (matId == SPEC_MAT_ENTITY_METAL) ? 0.0 : 0.72;
+        }
+        return ws;
+    }
+
+    if (!(matId == 1u || matId == SPEC_MAT_POLISHED || matId == SPEC_MAT_METAL)
+            || !(skyLight > 0.58) || !(N.y > 0.35)) {
         return ws;
     }
 
@@ -355,6 +382,20 @@ bool evalSpecularMaterialWet(
     out float outMetallic,
     out float outSpecWeight
 ) {
+    if (matId == SPEC_MAT_ENTITY_METAL) {
+        outMetallic = 0.78;
+        outRoughness = mix(0.26, 0.10, ws.dampFilm);
+        outF0 = mix(vec3(0.04), max(albedoLin, vec3(0.12)), outMetallic);
+        outSpecWeight = 1.0;
+        return true;
+    }
+    if (matId == SPEC_MAT_ENTITY && ws.dampFilm > 0.08) {
+        outMetallic = 0.0;
+        outRoughness = mix(0.75, 0.14, ws.dampFilm);
+        outF0 = vec3(0.035);
+        outSpecWeight = smoothstep(0.08, 0.45, ws.dampFilm) * 0.85;
+        return true;
+    }
     if (matId == SPEC_MAT_METAL) {
         outMetallic = 0.85;
         outRoughness = mix(0.14, 0.08, ws.dampFilm);

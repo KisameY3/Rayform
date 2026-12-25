@@ -34,6 +34,7 @@ public class GraphicsPipeline extends Pipeline {
     private long vertShaderModule = 0;
     private long fragShaderModule = 0;
     private long mrtFragShaderModule = 0;
+    private long fwdFragShaderModule = 0;
 
     GraphicsPipeline(Builder builder) {
         super(builder.name);
@@ -76,9 +77,14 @@ public class GraphicsPipeline extends Pipeline {
         try (MemoryStack stack = stackPush()) {
             ByteBuffer entryPoint = stack.UTF8("main");
 
-            long activeFragModule = (state.targetSignature == 1 && this.mrtFragShaderModule != 0)
-                    ? this.mrtFragShaderModule
-                    : this.fragShaderModule;
+            long activeFragModule;
+            if (state.targetSignature == 1 && this.mrtFragShaderModule != 0) {
+                activeFragModule = this.mrtFragShaderModule;
+            } else if (state.targetSignature == 3 && this.fwdFragShaderModule != 0) {
+                activeFragModule = this.fwdFragShaderModule;
+            } else {
+                activeFragModule = this.fragShaderModule;
+            }
             int stageCount = activeFragModule != 0 ? 2 : 1;
 
             VkPipelineShaderStageCreateInfo.Buffer shaderStages = VkPipelineShaderStageCreateInfo.calloc(stageCount, stack);
@@ -179,6 +185,9 @@ public class GraphicsPipeline extends Pipeline {
             } else if (state.targetSignature == 2) {
                 colorFormats = new int[0];
                 depthFormat = ShadowMap.DEPTH_FORMAT;
+            } else if (state.targetSignature == 3) {
+                colorFormats = new int[]{VK_FORMAT_R16G16B16A16_SFLOAT};
+                depthFormat = MrtGbuffer.DEPTH_FORMAT;
             } else {
                 Framebuffer framebuffer = state.renderPass != null
                         ? state.renderPass.getFramebuffer()
@@ -198,12 +207,28 @@ public class GraphicsPipeline extends Pipeline {
 
                 if (blendEnabled) {
                     att0.blendEnable(true);
-                    att0.srcColorBlendFactor(PipelineState.BlendState.getSrcRgbFactor(state.blendState_i));
-                    att0.dstColorBlendFactor(PipelineState.BlendState.getDstRgbFactor(state.blendState_i));
-                    att0.colorBlendOp(PipelineState.BlendState.blendOp(state.blendState_i));
-                    att0.srcAlphaBlendFactor(PipelineState.BlendState.getSrcAlphaFactor(state.blendState_i));
-                    att0.dstAlphaBlendFactor(PipelineState.BlendState.getDstAlphaFactor(state.blendState_i));
-                    att0.alphaBlendOp(PipelineState.BlendState.blendOp(state.blendState_i));
+                    int srcRgb = PipelineState.BlendState.getSrcRgbFactor(state.blendState_i);
+                    int dstRgb = PipelineState.BlendState.getDstRgbFactor(state.blendState_i);
+                    int opRgb = PipelineState.BlendState.blendOp(state.blendState_i);
+                    att0.srcColorBlendFactor(srcRgb);
+                    att0.dstColorBlendFactor(dstRgb);
+                    att0.colorBlendOp(opRgb);
+                    if (state.targetSignature == 3) {
+                        // Preserve & raise hdrColor.a (FSR3/DLSS reactive mask) without overwriting prior reactive alpha.
+                        if (dstRgb == VK_BLEND_FACTOR_ONE) {
+                            att0.srcAlphaBlendFactor(VK_BLEND_FACTOR_ONE);
+                            att0.dstAlphaBlendFactor(VK_BLEND_FACTOR_ONE);
+                            att0.alphaBlendOp(VK_BLEND_OP_MAX);
+                        } else {
+                            att0.srcAlphaBlendFactor(VK_BLEND_FACTOR_ONE);
+                            att0.dstAlphaBlendFactor(VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA);
+                            att0.alphaBlendOp(VK_BLEND_OP_ADD);
+                        }
+                    } else {
+                        att0.srcAlphaBlendFactor(PipelineState.BlendState.getSrcAlphaFactor(state.blendState_i));
+                        att0.dstAlphaBlendFactor(PipelineState.BlendState.getDstAlphaFactor(state.blendState_i));
+                        att0.alphaBlendOp(opRgb);
+                    }
                 } else {
                     att0.blendEnable(false);
                 }
@@ -311,6 +336,9 @@ public class GraphicsPipeline extends Pipeline {
             if (builder.mrtFragSpirv != null) {
                 this.mrtFragShaderModule = createShaderModule(builder.mrtFragSpirv);
             }
+            if (builder.fwdFragSpirv != null) {
+                this.fwdFragShaderModule = createShaderModule(builder.fwdFragSpirv);
+            }
         } finally {
             if (vertShaderSPIRV != null) vertShaderSPIRV.free();
             if (fragShaderSPIRV != null) fragShaderSPIRV.free();
@@ -326,6 +354,10 @@ public class GraphicsPipeline extends Pipeline {
         if (this.mrtFragShaderModule != 0) {
             vkDestroyShaderModule(DeviceManager.vkDevice, this.mrtFragShaderModule, null);
             this.mrtFragShaderModule = 0;
+        }
+        if (this.fwdFragShaderModule != 0) {
+            vkDestroyShaderModule(DeviceManager.vkDevice, this.fwdFragShaderModule, null);
+            this.fwdFragShaderModule = 0;
         }
 
         vertexInputDescription.cleanUp();

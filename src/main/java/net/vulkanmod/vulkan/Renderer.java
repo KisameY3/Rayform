@@ -93,6 +93,10 @@ public class Renderer {
     private ArrayList<Long> imageAvailableSemaphores;
     private ArrayList<Long> renderFinishedSemaphores;
     private ArrayList<Long> inFlightFences;
+    private long[] slotSubmittedSerials;
+    private long nextFrameSerial = 1L;
+    private long lastSubmittedFrameSerial = 0L;
+    private long completedFrameSerial = 0L;
     private List<CommandPool.CommandBuffer> transferCbs;
 
     private Framebuffer boundFramebuffer;
@@ -116,6 +120,7 @@ public class Renderer {
     private MrtGbuffer activeMrtGbuffer;
     private boolean mrtBound = false;
     private boolean hybridWorldPassActive = false;
+    private boolean hybridHandPassActive = false;
     private boolean dynamicRenderingActive = false;
 
     private final List<Runnable> onResizeCallbacks = new ObjectArrayList<>();
@@ -215,6 +220,7 @@ public class Renderer {
 
         imageAvailableSemaphores = new ArrayList<>(framesNum);
         inFlightFences = new ArrayList<>(framesNum);
+        slotSubmittedSerials = new long[framesNum];
 
         try (MemoryStack stack = stackPush()) {
             VkSemaphoreCreateInfo semaphoreInfo = VkSemaphoreCreateInfo.calloc(stack);
@@ -289,6 +295,7 @@ public class Renderer {
             final int maxAcquireAttempts = 3;
             for (int attempt = 0; attempt < maxAcquireAttempts; attempt++) {
                 vkWaitForFences(device, inFlightFences.get(currentFrame), true, VUtil.UINT64_MAX);
+                markSlotFenceCompleted(currentFrame);
                 gpuPassProfiler.onFrameFenceCompleted(currentFrame);
 
                 if (!swapChain.hasImages()) {
@@ -485,6 +492,12 @@ public class Renderer {
                 throw new RuntimeException("Failed to submit draw command buffer: %s".formatted(VkResult.decode(vkResult)));
             }
 
+            long submittedSerial = nextFrameSerial++;
+            if (slotSubmittedSerials != null && currentFrame < slotSubmittedSerials.length) {
+                slotSubmittedSerials[currentFrame] = submittedSerial;
+            }
+            lastSubmittedFrameSerial = submittedSerial;
+
             // Semaphore waited command buffers will be reset right after waiting this command buffer's fence
             Synchronization.INSTANCE.scheduleCbReset();
 
@@ -529,6 +542,7 @@ public class Renderer {
         boolean wasMrtBound = this.mrtBound;
         MrtGbuffer prevMrtGbuffer = this.activeMrtGbuffer;
         boolean wasHybridWorldPassActive = this.hybridWorldPassActive;
+        boolean wasHybridHandPassActive = this.hybridHandPassActive;
         int prevTargetSignature = this.activeTargetSignature;
         RenderPass prevRenderPass = this.boundRenderPass;
         Framebuffer prevFramebuffer = this.boundFramebuffer;
@@ -607,7 +621,9 @@ public class Renderer {
 
             // Restore the previous target with LOAD_OP_LOAD rather than wiping it with mainRenderPass.
             this.hybridWorldPassActive = wasHybridWorldPassActive;
-            if (wasMrtBound && prevMrtGbuffer != null) {
+            if (wasHybridHandPassActive && this.hybridWorldRenderer != null) {
+                this.hybridWorldRenderer.resumeNativeHandPass(currentCmdBuffer, this);
+            } else if (wasMrtBound && prevMrtGbuffer != null) {
                 this.beginMrtRenderPass(prevMrtGbuffer, false);
                 this.activeTargetSignature = prevTargetSignature;
             } else if (prevFramebuffer != null && prevFramebuffer == mainPass.getMainFramebuffer()) {
@@ -653,6 +669,17 @@ public class Renderer {
 
     public void endRenderPass(VkCommandBuffer commandBuffer) {
         if (!recordingCmds) {
+            return;
+        }
+
+        if (this.hybridHandPassActive) {
+            if (this.hybridWorldRenderer != null) {
+                this.hybridWorldRenderer.endHandPassIfOpen(commandBuffer);
+            } else {
+                this.hybridHandPassActive = false;
+                this.activeTargetSignature = 0;
+                this.dynamicRenderingActive = false;
+            }
             return;
         }
 
@@ -734,6 +761,7 @@ public class Renderer {
 
         Renderer.setViewportState(0, 0, gbuffer.getWidth(), gbuffer.getHeight());
         Renderer.setScissor(0, 0, gbuffer.getWidth(), gbuffer.getHeight());
+        VRenderSystem.disablePolygonOffset();
     }
 
     public void resumeMrtRenderPass() {
@@ -743,9 +771,21 @@ public class Renderer {
     }
 
     public void endMrtPass(VkCommandBuffer commandBuffer) {
+        if (this.hybridHandPassActive) {
+            if (this.hybridWorldRenderer != null) {
+                this.hybridWorldRenderer.endHandPassIfOpen(commandBuffer);
+            } else {
+                this.hybridHandPassActive = false;
+                this.activeTargetSignature = 0;
+                this.dynamicRenderingActive = false;
+            }
+            return;
+        }
+
         if (this.mrtBound) {
             endRenderPass(commandBuffer);
         }
+        VRenderSystem.disablePolygonOffset();
         this.hybridWorldPassActive = false;
         this.activeTargetSignature = 0;
     }
@@ -774,6 +814,14 @@ public class Renderer {
         this.hybridWorldPassActive = active;
     }
 
+    public boolean isHybridHandPassActive() {
+        return this.hybridHandPassActive;
+    }
+
+    public void setHybridHandPassActive(boolean active) {
+        this.hybridHandPassActive = active;
+    }
+
     public boolean isDynamicRenderingActive() {
         return this.dynamicRenderingActive;
     }
@@ -797,6 +845,7 @@ public class Renderer {
         submitUploads();
         waitFences();
         Vulkan.waitIdle();
+        markAllSubmittedFramesCompleted();
         gpuPassProfiler.invalidateAllFrames();
 
         if (usedPipelines != null) {
@@ -816,6 +865,7 @@ public class Renderer {
         activeMrtGbuffer = null;
         mrtBound = false;
         hybridWorldPassActive = false;
+        hybridHandPassActive = false;
 
         if (!targetEnabled) {
             HybridConfig.ENABLED = false;
@@ -843,6 +893,50 @@ public class Renderer {
 
     public HybridWorldRenderer getHybridWorldRenderer() {
         return this.hybridWorldRenderer;
+    }
+
+    private void markSlotFenceCompleted(int slot) {
+        if (slotSubmittedSerials != null && slot >= 0 && slot < slotSubmittedSerials.length) {
+            long serial = slotSubmittedSerials[slot];
+            if (serial > completedFrameSerial) {
+                completedFrameSerial = serial;
+            }
+            slotSubmittedSerials[slot] = 0L;
+        }
+    }
+
+    private void markAllSubmittedFramesCompleted() {
+        if (lastSubmittedFrameSerial > completedFrameSerial) {
+            completedFrameSerial = lastSubmittedFrameSerial;
+        }
+        if (slotSubmittedSerials != null) {
+            java.util.Arrays.fill(slotSubmittedSerials, 0L);
+        }
+    }
+
+    public long getLastSubmittedFrameSerial() {
+        return lastSubmittedFrameSerial;
+    }
+
+    public boolean awaitFrameSerial(long targetSerial, long timeoutNanos) {
+        if (targetSerial <= 0L || targetSerial <= completedFrameSerial) {
+            return true;
+        }
+        if (inFlightFences == null || slotSubmittedSerials == null) {
+            return true;
+        }
+        for (int i = 0; i < slotSubmittedSerials.length && i < inFlightFences.size(); i++) {
+            if (slotSubmittedSerials[i] == targetSerial) {
+                long timeout = timeoutNanos < 0L ? VUtil.UINT64_MAX : timeoutNanos;
+                int res = vkWaitForFences(device, inFlightFences.get(i), true, timeout);
+                if (res == VK_SUCCESS) {
+                    markSlotFenceCompleted(i);
+                    return true;
+                }
+                return false;
+            }
+        }
+        return true;
     }
 
     public void addUsedPipeline(Pipeline pipeline) {
@@ -901,6 +995,7 @@ public class Renderer {
         submitUploads();
         waitFences();
         Vulkan.waitIdle();
+        markAllSubmittedFramesCompleted();
         gpuPassProfiler.invalidateAllFrames();
 
         mainCommandBuffers.forEach(commandBuffer -> vkResetCommandBuffer(commandBuffer, 0));
@@ -1116,6 +1211,7 @@ public class Renderer {
 
     private static void resetDynamicState(VkCommandBuffer commandBuffer) {
         vkCmdSetDepthBias(commandBuffer, 0.0F, 0.0F, 0.0F);
+        VRenderSystem.resetPolygonOffsetState();
 
         vkCmdSetLineWidth(commandBuffer, 1.0F);
     }

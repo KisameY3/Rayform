@@ -74,12 +74,33 @@ public abstract class GameRendererMixin {
         return instance.getBuffer(projectionMatrix);
     }
 
+    @Inject(
+            method = "renderLevel",
+            at = @At(
+                    value = "INVOKE",
+                    target = "Lnet/minecraft/client/renderer/GameRenderer;renderItemInHand(FZLorg/joml/Matrix4f;)V",
+                    shift = At.Shift.AFTER
+            )
+    )
+    private void hybridFinishAfterHand(DeltaTracker deltaTracker, CallbackInfo ci) {
+        if (HybridConfig.ENABLED) {
+            HybridWorldRenderer hybrid = Renderer.getInstance().getHybridWorldRenderer();
+            if (hybrid != null) {
+                hybrid.finishPostProcessAndPresent();
+            }
+        }
+    }
+
     @Inject(method = "renderLevel", at = @At("RETURN"))
     private void hybridEnsureCompositeClosed(DeltaTracker deltaTracker, CallbackInfo ci) {
         if (HybridConfig.ENABLED) {
             HybridWorldRenderer hybrid = Renderer.getInstance().getHybridWorldRenderer();
             if (hybrid != null) {
-                hybrid.endGbufferAndComposite();
+                if (Renderer.getInstance().isHybridWorldPassActive()) {
+                    hybrid.endGbufferAndComposite();
+                } else {
+                    hybrid.finishPostProcessAndPresent();
+                }
             }
         }
     }

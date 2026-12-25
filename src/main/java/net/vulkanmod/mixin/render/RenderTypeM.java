@@ -2,6 +2,7 @@ package net.vulkanmod.mixin.render;
 
 import com.mojang.blaze3d.buffers.GpuBuffer;
 import com.mojang.blaze3d.buffers.GpuBufferSlice;
+import com.mojang.blaze3d.pipeline.RenderPipeline;
 import com.mojang.blaze3d.pipeline.RenderTarget;
 import com.mojang.blaze3d.systems.RenderPass;
 import com.mojang.blaze3d.systems.RenderSystem;
@@ -9,14 +10,19 @@ import com.mojang.blaze3d.systems.ScissorState;
 import com.mojang.blaze3d.textures.GpuTextureView;
 import com.mojang.blaze3d.vertex.MeshData;
 import com.mojang.blaze3d.vertex.VertexFormat;
+import net.minecraft.client.Minecraft;
 import net.minecraft.client.renderer.rendertype.RenderSetup;
 import net.minecraft.client.renderer.rendertype.RenderType;
 import net.vulkanmod.interfaces.ExtendedRenderType;
 import net.vulkanmod.render.engine.VkCommandEncoder;
+import net.vulkanmod.render.engine.VkGpuDevice;
 import net.vulkanmod.render.engine.VkRenderPass;
 import net.vulkanmod.render.vertex.TerrainRenderType;
 import net.vulkanmod.vulkan.Renderer;
 import net.vulkanmod.vulkan.VRenderSystem;
+import net.vulkanmod.vulkan.hybrid.ForwardEntityPassManager;
+import net.vulkanmod.vulkan.hybrid.HybridConfig;
+import net.vulkanmod.vulkan.hybrid.HybridWorldRenderer;
 import org.joml.Matrix4fStack;
 import org.joml.Vector3f;
 import org.joml.Vector4f;
@@ -64,15 +70,49 @@ public class RenderTypeM implements ExtendedRenderType {
             consumer.accept(matrix4fStack);
         }
 
+        Map<String, RenderSetup.TextureAndSampler> map = this.state.getTextures();
+        RenderPipeline renderPipeline = renderSetupAccessor.pipeline();
+        RenderTarget renderTarget = renderSetupAccessor.outputTarget().getRenderTarget();
+
+        if (HybridConfig.ENABLED
+                && renderPipeline.getBlendFunction().isPresent()
+                && RenderSystem.outputColorTextureOverride == null
+                && renderTarget == Minecraft.getInstance().getMainRenderTarget()) {
+            Renderer renderer = Renderer.getInstance();
+            if (renderer != null && renderer.isHybridWorldPassActive() && !renderer.isHybridHandPassActive()
+                    && VkGpuDevice.shouldDeferToForwardPass(renderPipeline)) {
+                HybridWorldRenderer hybrid = renderer.getHybridWorldRenderer();
+                ForwardEntityPassManager fwdMgr = (hybrid != null) ? hybrid.getForwardEntityPassManager() : null;
+                if (fwdMgr != null && !fwdMgr.isReplaying()
+                        && fwdMgr.recordImmediateDraw(
+                                renderPipeline,
+                                this.name,
+                                meshData.vertexBuffer(),
+                                meshData.indexBuffer(),
+                                meshData.drawState().mode(),
+                                meshData.drawState().format(),
+                                meshData.drawState().vertexCount(),
+                                meshData.drawState().indexType(),
+                                RenderSystem.getModelViewMatrix(),
+                                renderSetupAccessor.textureTransform().getMatrix(),
+                                map,
+                                RenderSystem.getScissorStateForRenderTypeDraws())) {
+                    meshData.close();
+                    if (consumer != null) {
+                        matrix4fStack.popMatrix();
+                    }
+                    return;
+                }
+            }
+        }
+
         GpuBufferSlice gpuBufferSlice = RenderSystem.getDynamicUniforms()
                                                     .writeTransform(RenderSystem.getModelViewMatrix(),
                                                                     new Vector4f(1.0F, 1.0F, 1.0F, 1.0F),
                                                                     new Vector3f(),
                                                                     renderSetupAccessor.textureTransform().getMatrix());
 
-        Map<String, RenderSetup.TextureAndSampler> map = this.state.getTextures();
-
-        GpuBuffer gpuBuffer = renderSetupAccessor.pipeline().getVertexFormat().uploadImmediateVertexBuffer(meshData.vertexBuffer());
+        GpuBuffer gpuBuffer = renderPipeline.getVertexFormat().uploadImmediateVertexBuffer(meshData.vertexBuffer());
         GpuBuffer gpuBuffer2;
         VertexFormat.IndexType indexType;
         if (meshData.indexBuffer() == null) {
@@ -80,11 +120,10 @@ public class RenderTypeM implements ExtendedRenderType {
             gpuBuffer2 = autoStorageIndexBuffer.getBuffer(meshData.drawState().indexCount());
             indexType = autoStorageIndexBuffer.type();
         } else {
-            gpuBuffer2 = renderSetupAccessor.pipeline().getVertexFormat().uploadImmediateIndexBuffer(meshData.indexBuffer());
+            gpuBuffer2 = renderPipeline.getVertexFormat().uploadImmediateIndexBuffer(meshData.indexBuffer());
             indexType = meshData.drawState().indexType();
         }
 
-        RenderTarget renderTarget = renderSetupAccessor.outputTarget().getRenderTarget();
         GpuTextureView gpuTextureView = RenderSystem.outputColorTextureOverride != null ? RenderSystem.outputColorTextureOverride : renderTarget.getColorTextureView();
         GpuTextureView gpuTextureView2 = renderTarget.useDepth ? (RenderSystem.outputDepthTextureOverride != null ? RenderSystem.outputDepthTextureOverride : renderTarget.getDepthTextureView()) : null;
 

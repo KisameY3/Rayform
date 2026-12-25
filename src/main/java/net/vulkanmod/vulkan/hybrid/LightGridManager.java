@@ -53,6 +53,10 @@ public class LightGridManager {
 
     // 32 bytes per EmissiveLight: vec4 posAndRadius, vec4 colorAndPower
     private static final int LIGHT_STRUCT_BYTES = 8 * Float.BYTES;
+    public static final float DEFAULT_BLOCK_LIGHT_TINT_R = 1.0f;
+    public static final float DEFAULT_BLOCK_LIGHT_TINT_G = 0.78f;
+    public static final float DEFAULT_BLOCK_LIGHT_TINT_B = 0.52f;
+    private static final float BLOCK_LIGHT_TINT_MAX_DIST_SQ = 16.0f * 16.0f;
 
     private StorageBuffer lightGridBuffer;
     private StorageBuffer[] paramsBuffers;
@@ -141,6 +145,15 @@ public class LightGridManager {
         }
 
         if (!this.clearedOnce) {
+            // Synchronize any prior frame compute/fragment reads (e.g. after teleport/dimension change)
+            // before clearing lightGridBuffer with vkCmdFillBuffer.
+            recordLightGridBarrier(
+                    cmd,
+                    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR,
+                    VK_ACCESS_2_SHADER_READ_BIT_KHR | VK_ACCESS_2_SHADER_WRITE_BIT_KHR,
+                    VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR,
+                    VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR
+            );
             vkCmdFillBuffer(cmd, this.lightGridBuffer.getId(), 0L, VK_WHOLE_SIZE, 0);
             recordLightGridBarrier(
                     cmd,
@@ -190,6 +203,12 @@ public class LightGridManager {
         int camSecZ = camBlockZ >> 4;
         int levelMinSecY = level.getMinSectionY();
         int gridHalfWidth = (sectionGrid.getGridWidth() - 1) >> 1;
+        int clampedMinSecX = Math.max(minSecX, camSecX - gridHalfWidth);
+        int clampedMaxSecX = Math.min(maxSecX, camSecX + gridHalfWidth);
+        int clampedMinSecZ = Math.max(minSecZ, camSecZ - gridHalfWidth);
+        int clampedMaxSecZ = Math.min(maxSecZ, camSecZ + gridHalfWidth);
+        int clampedMinSecY = Math.max(minSecY, levelMinSecY);
+        int clampedMaxSecY = Math.min(maxSecY, levelMinSecY + sectionGrid.getGridHeight() - 1);
 
         long sig = 1469598103934665603L;
         sig = (sig ^ originCellX) * 1099511628211L;
@@ -197,14 +216,14 @@ public class LightGridManager {
         sig = (sig ^ originCellZ) * 1099511628211L;
 
         this.activeEmissiveSections.clear();
-        for (int sy = minSecY; sy <= maxSecY; sy++) {
-            for (int sz = minSecZ; sz <= maxSecZ; sz++) {
-                for (int sx = minSecX; sx <= maxSecX; sx++) {
-                    if (Math.abs(sx - camSecX) > gridHalfWidth || Math.abs(sz - camSecZ) > gridHalfWidth) {
-                        continue;
-                    }
-                    RenderSection section = sectionGrid.getSectionAtSectionPos(sx, sy - levelMinSecY, sz);
-                    if (section == null || section.xOffset != (sx << 4) || section.yOffset != (sy << 4) || section.zOffset != (sz << 4)) {
+        for (int sy = clampedMinSecY; sy <= clampedMaxSecY; sy++) {
+            int localSy = sy - levelMinSecY;
+            int expectedY = sy << 4;
+            for (int sz = clampedMinSecZ; sz <= clampedMaxSecZ; sz++) {
+                int expectedZ = sz << 4;
+                for (int sx = clampedMinSecX; sx <= clampedMaxSecX; sx++) {
+                    RenderSection section = sectionGrid.getSectionAtSectionPos(sx, localSy, sz);
+                    if (section == null || section.xOffset != (sx << 4) || section.yOffset != expectedY || section.zOffset != expectedZ) {
                         continue;
                     }
                     VoxelSectionData vox = section.getVoxelSectionData();
@@ -333,25 +352,51 @@ public class LightGridManager {
             this.activeEmissiveDistSq = new double[Math.max(n, this.activeEmissiveDistSq.length * 2)];
         }
         double[] dists = this.activeEmissiveDistSq;
+        ArrayList<RenderSection> sections = this.activeEmissiveSections;
         for (int i = 0; i < n; i++) {
-            RenderSection section = this.activeEmissiveSections.get(i);
+            RenderSection section = sections.get(i);
             double dx = (section.xOffset + 8.0) - camX;
             double dy = (section.yOffset + 8.0) - camY;
             double dz = (section.zOffset + 8.0) - camZ;
             dists[i] = dx * dx + dy * dy + dz * dz;
         }
-        for (int i = 1; i < n; i++) {
-            double keyDist = dists[i];
-            RenderSection keySec = this.activeEmissiveSections.get(i);
-            int j = i - 1;
-            while (j >= 0 && dists[j] > keyDist) {
-                dists[j + 1] = dists[j];
-                this.activeEmissiveSections.set(j + 1, this.activeEmissiveSections.get(j));
-                j--;
-            }
-            dists[j + 1] = keyDist;
-            this.activeEmissiveSections.set(j + 1, keySec);
+        // In-place O(N log N) heapsort (strictly zero heap allocations, deterministic worst-case).
+        for (int i = (n >>> 1) - 1; i >= 0; i--) {
+            siftDown(dists, sections, i, n);
         }
+        for (int end = n - 1; end > 0; end--) {
+            double maxDist = dists[0];
+            RenderSection maxSec = sections.get(0);
+            dists[0] = dists[end];
+            sections.set(0, sections.get(end));
+            dists[end] = maxDist;
+            sections.set(end, maxSec);
+            siftDown(dists, sections, 0, end);
+        }
+    }
+
+    private static void siftDown(double[] dists, ArrayList<RenderSection> sections, int start, int end) {
+        int root = start;
+        double rootDist = dists[root];
+        RenderSection rootSec = sections.get(root);
+        while (true) {
+            int child = (root << 1) + 1;
+            if (child >= end) {
+                break;
+            }
+            int right = child + 1;
+            if (right < end && dists[right] > dists[child]) {
+                child = right;
+            }
+            if (dists[child] <= rootDist) {
+                break;
+            }
+            dists[root] = dists[child];
+            sections.set(root, sections.get(child));
+            root = child;
+        }
+        dists[root] = rootDist;
+        sections.set(root, rootSec);
     }
 
     private int gatherEmissiveLights(int originBlockX, int originBlockY, int originBlockZ) {
@@ -493,5 +538,230 @@ public class LightGridManager {
 
     public int getGridOriginBlockZ() {
         return this.gridOriginCellZ * CELL_SIZE;
+    }
+
+    /**
+     * Zero-allocation environmental block-light tint sampler for forward translucent entities
+     * (e.g. Slimes, dropped items, particles, 1st-person hand).
+     */
+    public void sampleNearestBlockLightTint(double camX, double camY, double camZ, float[] outRgb) {
+        sampleNearestBlockLightTint(camX, camY, camZ, outRgb, null);
+    }
+
+    /**
+     * Zero-allocation environmental block-light tint + dominant camera-relative position sampler
+     * for forward translucent entities (e.g. Slime subsurface scattering toward a nearby lantern).
+     * Averages the 4 closest active placed lights within 16 m weighted by {@code emission / (distSq + 1.0)},
+     * peak-normalizing RGB chromaticity while writing dominant light cam-relative XYZ and effective
+     * directional strength {@code [0, 1]} into {@code outPosCamRel4} (when non-null, length >= 4).
+     * Falls back to neutral warm {@code (1.0, 0.78, 0.52)} and {@code outPosCamRel4[3] = 0.0} when
+     * no placed lights are nearby.
+     */
+    public void sampleNearestBlockLightTint(
+            double camX, double camY, double camZ,
+            float[] outRgb,
+            float[] outPosCamRel4
+    ) {
+        if (outRgb == null || outRgb.length < 3) {
+            return;
+        }
+        if (this.activeLightCount <= 0 || !this.builtOnce) {
+            outRgb[0] = DEFAULT_BLOCK_LIGHT_TINT_R;
+            outRgb[1] = DEFAULT_BLOCK_LIGHT_TINT_G;
+            outRgb[2] = DEFAULT_BLOCK_LIGHT_TINT_B;
+            if (outPosCamRel4 != null && outPosCamRel4.length >= 4) {
+                outPosCamRel4[0] = 0.0f;
+                outPosCamRel4[1] = 0.0f;
+                outPosCamRel4[2] = 0.0f;
+                outPosCamRel4[3] = 0.0f;
+            }
+            return;
+        }
+        float relCamX = (float) (camX - getGridOriginBlockX());
+        float relCamY = (float) (camY - getGridOriginBlockY());
+        float relCamZ = (float) (camZ - getGridOriginBlockZ());
+        sampleNearestBlockLightTintFromArray(
+                this.cachedLightData, this.activeLightCount, relCamX, relCamY, relCamZ, outRgb, outPosCamRel4);
+    }
+
+    static void sampleNearestBlockLightTintFromArray(
+            float[] lightData,
+            int lightCount,
+            float camRelOriginX,
+            float camRelOriginY,
+            float camRelOriginZ,
+            float[] outRgb
+    ) {
+        sampleNearestBlockLightTintFromArray(
+                lightData, lightCount, camRelOriginX, camRelOriginY, camRelOriginZ, outRgb, null);
+    }
+
+    static void sampleNearestBlockLightTintFromArray(
+            float[] lightData,
+            int lightCount,
+            float camRelOriginX,
+            float camRelOriginY,
+            float camRelOriginZ,
+            float[] outRgb,
+            float[] outPosCamRel4
+    ) {
+        boolean writePos = (outPosCamRel4 != null && outPosCamRel4.length >= 4);
+        if (lightData == null || lightCount <= 0) {
+            outRgb[0] = DEFAULT_BLOCK_LIGHT_TINT_R;
+            outRgb[1] = DEFAULT_BLOCK_LIGHT_TINT_G;
+            outRgb[2] = DEFAULT_BLOCK_LIGHT_TINT_B;
+            if (writePos) {
+                outPosCamRel4[0] = 0.0f;
+                outPosCamRel4[1] = 0.0f;
+                outPosCamRel4[2] = 0.0f;
+                outPosCamRel4[3] = 0.0f;
+            }
+            return;
+        }
+        int limit = Math.min(lightCount, lightData.length / 8);
+
+        // Track up to 4 closest lights within 16 m without any heap allocations.
+        float d0 = Float.MAX_VALUE, d1 = Float.MAX_VALUE, d2 = Float.MAX_VALUE, d3 = Float.MAX_VALUE;
+        int i0 = -1, i1 = -1, i2 = -1, i3 = -1;
+
+        for (int i = 0; i < limit; i++) {
+            int base = i * 8;
+            float emission = lightData[base + 7];
+            if (!(emission > 0.0f)) {
+                continue;
+            }
+            float dx = lightData[base] - camRelOriginX;
+            float dy = lightData[base + 1] - camRelOriginY;
+            float dz = lightData[base + 2] - camRelOriginZ;
+            float distSq = dx * dx + dy * dy + dz * dz;
+            if (distSq > BLOCK_LIGHT_TINT_MAX_DIST_SQ) {
+                continue;
+            }
+            if (distSq < d0) {
+                d3 = d2; i3 = i2;
+                d2 = d1; i2 = i1;
+                d1 = d0; i1 = i0;
+                d0 = distSq; i0 = i;
+            } else if (distSq < d1) {
+                d3 = d2; i3 = i2;
+                d2 = d1; i2 = i1;
+                d1 = distSq; i1 = i;
+            } else if (distSq < d2) {
+                d3 = d2; i3 = i2;
+                d2 = distSq; i2 = i;
+            } else if (distSq < d3) {
+                d3 = distSq; i3 = i;
+            }
+        }
+
+        float sumR = 0.0f;
+        float sumG = 0.0f;
+        float sumB = 0.0f;
+        float sumW = 0.0f;
+        float sumPx = 0.0f;
+        float sumPy = 0.0f;
+        float sumPz = 0.0f;
+        float sumWPos = 0.0f;
+
+        if (i0 >= 0) {
+            int b = i0 * 8;
+            float w = lightData[b + 7] / (d0 + 1.0f);
+            sumR += lightData[b + 4] * w;
+            sumG += lightData[b + 5] * w;
+            sumB += lightData[b + 6] * w;
+            sumW += w;
+            float wp = w * w;
+            sumPx += (lightData[b] - camRelOriginX) * wp;
+            sumPy += (lightData[b + 1] - camRelOriginY) * wp;
+            sumPz += (lightData[b + 2] - camRelOriginZ) * wp;
+            sumWPos += wp;
+        }
+        if (i1 >= 0) {
+            int b = i1 * 8;
+            float w = lightData[b + 7] / (d1 + 1.0f);
+            sumR += lightData[b + 4] * w;
+            sumG += lightData[b + 5] * w;
+            sumB += lightData[b + 6] * w;
+            sumW += w;
+            float wp = w * w;
+            sumPx += (lightData[b] - camRelOriginX) * wp;
+            sumPy += (lightData[b + 1] - camRelOriginY) * wp;
+            sumPz += (lightData[b + 2] - camRelOriginZ) * wp;
+            sumWPos += wp;
+        }
+        if (i2 >= 0) {
+            int b = i2 * 8;
+            float w = lightData[b + 7] / (d2 + 1.0f);
+            sumR += lightData[b + 4] * w;
+            sumG += lightData[b + 5] * w;
+            sumB += lightData[b + 6] * w;
+            sumW += w;
+            float wp = w * w;
+            sumPx += (lightData[b] - camRelOriginX) * wp;
+            sumPy += (lightData[b + 1] - camRelOriginY) * wp;
+            sumPz += (lightData[b + 2] - camRelOriginZ) * wp;
+            sumWPos += wp;
+        }
+        if (i3 >= 0) {
+            int b = i3 * 8;
+            float w = lightData[b + 7] / (d3 + 1.0f);
+            sumR += lightData[b + 4] * w;
+            sumG += lightData[b + 5] * w;
+            sumB += lightData[b + 6] * w;
+            sumW += w;
+            float wp = w * w;
+            sumPx += (lightData[b] - camRelOriginX) * wp;
+            sumPy += (lightData[b + 1] - camRelOriginY) * wp;
+            sumPz += (lightData[b + 2] - camRelOriginZ) * wp;
+            sumWPos += wp;
+        }
+
+        if (sumW <= 1e-6f) {
+            outRgb[0] = DEFAULT_BLOCK_LIGHT_TINT_R;
+            outRgb[1] = DEFAULT_BLOCK_LIGHT_TINT_G;
+            outRgb[2] = DEFAULT_BLOCK_LIGHT_TINT_B;
+            if (writePos) {
+                outPosCamRel4[0] = 0.0f;
+                outPosCamRel4[1] = 0.0f;
+                outPosCamRel4[2] = 0.0f;
+                outPosCamRel4[3] = 0.0f;
+            }
+            return;
+        }
+
+        float r = Math.max(0.0f, sumR / sumW);
+        float g = Math.max(0.0f, sumG / sumW);
+        float b = Math.max(0.0f, sumB / sumW);
+        float peak = Math.max(r, Math.max(g, b));
+        if (peak <= 1e-5f) {
+            outRgb[0] = DEFAULT_BLOCK_LIGHT_TINT_R;
+            outRgb[1] = DEFAULT_BLOCK_LIGHT_TINT_G;
+            outRgb[2] = DEFAULT_BLOCK_LIGHT_TINT_B;
+            if (writePos) {
+                outPosCamRel4[0] = 0.0f;
+                outPosCamRel4[1] = 0.0f;
+                outPosCamRel4[2] = 0.0f;
+                outPosCamRel4[3] = 0.0f;
+            }
+            return;
+        }
+        float invPeak = 1.0f / peak;
+        outRgb[0] = r * invPeak;
+        outRgb[1] = g * invPeak;
+        outRgb[2] = b * invPeak;
+        if (writePos) {
+            if (sumWPos > 1e-8f) {
+                float invWPos = 1.0f / sumWPos;
+                outPosCamRel4[0] = sumPx * invWPos;
+                outPosCamRel4[1] = sumPy * invWPos;
+                outPosCamRel4[2] = sumPz * invWPos;
+                outPosCamRel4[3] = Math.clamp(1.0f - (float) Math.sqrt(d0) / 16.0f, 0.0f, 1.0f);
+            } else {
+                outPosCamRel4[0] = 0.0f;
+                outPosCamRel4[1] = 0.0f;
+                outPosCamRel4[2] = 0.0f;
+                outPosCamRel4[3] = 0.0f;
+            }
+        }
     }
 }

@@ -150,7 +150,7 @@ public abstract class LevelRendererMixin {
         if (HybridConfig.ENABLED) {
             HybridWorldRenderer hybrid = Renderer.getInstance().getHybridWorldRenderer();
             if (hybrid != null) {
-                hybrid.endGbufferAndComposite();
+                hybrid.endGbufferAndUpscale();
             }
         } else {
             GpuPassProfiler.endCurrentPass(GpuPassProfiler.Pass.GBUFFER);

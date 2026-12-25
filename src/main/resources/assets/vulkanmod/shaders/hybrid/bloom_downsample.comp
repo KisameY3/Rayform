@@ -28,16 +28,19 @@ void main() {
 
     ivec2 srcSize = textureSize(inSrc, 0);
     vec2 texel = 1.0 / vec2(max(srcSize, ivec2(1)));
+    // Match 2x2, 4x4 (RENDER_SCALE=0.5), and 8x8 (RENDER_SCALE=0.25) bilinear footprints cleanly
+    vec2 stepUv = max(texel, 0.25 / vec2(max(dstSize, ivec2(1))));
     vec2 uv = (vec2(px) + 0.5) / vec2(dstSize);
 
     // 5-tap wide box + center downsample with Karis weighting on threshold pass
     vec3 c0 = karisSample(uv);
-    vec3 c1 = karisSample(uv + vec2(-texel.x, -texel.y));
-    vec3 c2 = karisSample(uv + vec2( texel.x, -texel.y));
-    vec3 c3 = karisSample(uv + vec2(-texel.x,  texel.y));
-    vec3 c4 = karisSample(uv + vec2( texel.x,  texel.y));
+    vec3 c1 = karisSample(uv + vec2(-stepUv.x, -stepUv.y));
+    vec3 c2 = karisSample(uv + vec2( stepUv.x, -stepUv.y));
+    vec3 c3 = karisSample(uv + vec2(-stepUv.x,  stepUv.y));
+    vec3 c4 = karisSample(uv + vec2( stepUv.x,  stepUv.y));
 
-    bool isFirstPass = (srcSize.x == params.displayAndRenderSize.z && srcSize.y == params.displayAndRenderSize.w);
+    bool isFirstPass = (srcSize.x == params.displayAndRenderSize.x && srcSize.y == params.displayAndRenderSize.y)
+            || (srcSize.x == params.displayAndRenderSize.z && srcSize.y == params.displayAndRenderSize.w);
     vec3 col;
     if (isFirstPass) {
         float w0 = 1.0 / (1.0 + max(c0.r, max(c0.g, c0.b)));
@@ -48,13 +51,19 @@ void main() {
         col = (c0 * w0 + (c1 * w1 + c2 * w2 + c3 * w3 + c4 * w4) * 0.5) / max(w0 + (w1 + w2 + w3 + w4) * 0.5, 1e-4);
 
         float peak = max(col.r, max(col.g, col.b));
-        float soft = clamp(peak - 0.35, 0.0, 0.65);
-        float contrib = max((soft * soft) / 1.30, peak - 0.70);
-        contrib = max(contrib, peak * 0.18);
+        float soft = clamp(peak - 0.60, 0.0, 0.70);
+        float contrib = max((soft * soft) / 1.40, peak - 0.95);
+        contrib = max(contrib, peak * 0.02);
+        contrib = contrib / (1.0 + contrib * 0.22);
         col *= contrib / max(peak, 1e-4);
     } else {
         col = c0 * 0.5 + (c1 + c2 + c3 + c4) * 0.125;
     }
 
-    imageStore(outDst, px, vec4(max(col, vec3(0.0)), 1.0));
+    col = vec3(
+        (isnan(col.r) || isinf(col.r)) ? 0.0 : clamp(col.r, 0.0, 65000.0),
+        (isnan(col.g) || isinf(col.g)) ? 0.0 : clamp(col.g, 0.0, 65000.0),
+        (isnan(col.b) || isinf(col.b)) ? 0.0 : clamp(col.b, 0.0, 65000.0)
+    );
+    imageStore(outDst, px, vec4(col, 1.0));
 }

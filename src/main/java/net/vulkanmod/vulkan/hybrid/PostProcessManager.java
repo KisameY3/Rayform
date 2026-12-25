@@ -401,9 +401,10 @@ public final class PostProcessManager {
                 this.exposurePipeline.dispatch(cmd, frameIndex, 1, 1, 1);
             }
 
-            // 2. Half/quarter/eighth-res bloom on render-res hdrColor (~0.08ms)
+            // 2. Half/quarter/eighth-res bloom sourced from native upscaledHdr so held torches,
+            // enchanted swords, and native-res HDR effects bloom seamlessly alongside world lights.
             this.bdParamsDesc.setBuffer(paramsBuf);
-            this.bdInDesc.setImage(hdrColor);
+            this.bdInDesc.setImage(upscaledHdr);
             this.bdOutDesc.setImage(this.bloomMip0);
             this.bloomDownPipeline.dispatch(
                     cmd, frameIndex,

@@ -411,6 +411,7 @@ public final class HybridConfig {
 	public static final int MAT_STAINED_GLASS = 6;
 	public static final int MAT_TRANSLUCENT_GEL = 7;
 	public static final int MAT_ENTITY = 8;
+	public static final int MAT_ENTITY_METAL = 9; // Opaque G-Buffer metallic entity/armor (slime=9 is translucent-only)
 	public static final int MAT_SLIME = 9;
 	public static final int MAT_HONEY = 10;
 	public static final int MAT_EMISSIVE_WARM = 11;

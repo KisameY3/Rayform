@@ -138,6 +138,9 @@ public class DefaultMainPass implements MainPass {
 
     public void rebindMainTarget() {
         Renderer renderer = Renderer.getInstance();
+        if (renderer.isHybridHandPassActive()) {
+            return;
+        }
         if (renderer.isHybridWorldPassActive()) {
             if (!renderer.isMrtBound()) {
                 renderer.resumeMrtRenderPass();

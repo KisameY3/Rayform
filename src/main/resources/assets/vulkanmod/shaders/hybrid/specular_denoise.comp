@@ -162,8 +162,10 @@ void main() {
     vec2 prevVirtUV = vec2(-1.0);
     if (prevVirtClip.w > 0.001) {
         vec2 ndc = prevVirtClip.xy / prevVirtClip.w;
+        // prevUnjitteredVP gives unjittered prev UV; subtract prevJitter/renderSize to match
+        // previous frame's jittered sampling space (uv_jit = uv_unjit - jitter / renderSize).
         prevVirtUV = vec2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5)
-                   + params.jitterDeltaAndEnv.xy / vec2(renderSize);
+                   - params.jitterDeltaAndEnv.zw / vec2(renderSize);
     }
 
     // Verified positive jitter UV delta sign
@@ -172,7 +174,9 @@ void main() {
 
     // Match direct_lighting.comp / svgf_temporal.comp metric: Euclidean length(camRelPos)
     float expectedPrevDist = length(camRelPos + params.cameraDeltaAndPad.xyz);
-    float distTol = max(expectedPrevDist, 1.0) * 0.14;
+    bool currIsEntity = isEntityMat(currMatId);
+    float distTol = currIsEntity ? max(expectedPrevDist, 0.5) * 0.22 : max(expectedPrevDist, 1.0) * 0.14;
+    float minNormDot = currIsEntity ? 0.78 : 0.85;
 
     bool virtValid = false;
     if (hasHistory && all(greaterThanEqual(prevVirtUV, vec2(0.0))) && all(lessThan(prevVirtUV, vec2(1.0)))) {
@@ -184,7 +188,7 @@ void main() {
             float pvDist = texelFetch(prevDistHistory, pvPx, 0).r;
             pvDistOk = (pvDist > 0.0 && pvDist < 1e8 && abs(expectedPrevDist - pvDist) <= distTol);
         }
-        if (pvDistOk && unpackMatId(pvNm.a) == currMatId && pvNLen > 0.001 && dot(pvNm.rgb / pvNLen, currN) >= 0.85) {
+        if (pvDistOk && unpackMatId(pvNm.a) == currMatId && pvNLen > 0.001 && dot(pvNm.rgb / pvNLen, currN) >= minNormDot) {
             virtValid = true;
         }
     }
@@ -196,7 +200,7 @@ void main() {
         vec4 psNm = texelFetch(prevNormalMat, psPx, 0);
         float psNLen = length(psNm.rgb);
         if (prevDist > 0.0 && prevDist < 1e8 && abs(expectedPrevDist - prevDist) <= distTol
-                && unpackMatId(psNm.a) == currMatId && psNLen > 0.001 && dot(psNm.rgb / psNLen, currN) >= 0.85) {
+                && unpackMatId(psNm.a) == currMatId && psNLen > 0.001 && dot(psNm.rgb / psNLen, currN) >= minNormDot) {
             surfValid = true;
         }
     }
@@ -224,8 +228,11 @@ void main() {
         histValid = 1.0;
     }
 
-    // Smooth metals accumulate longer than rougher polished stone; puddles tighten under motion
-    float roughnessFactor = (currMatId == SPEC_MAT_METAL) ? 0.15 : ((currMatId == SPEC_MAT_POLISHED) ? 0.55 : 0.35);
+    // Smooth metals accumulate longer than rougher polished stone; puddles & moving entities tighten under motion
+    float roughnessFactor = (currMatId == SPEC_MAT_METAL) ? 0.15
+            : ((currMatId == SPEC_MAT_ENTITY_METAL) ? 0.30
+            : ((currMatId == SPEC_MAT_ENTITY) ? 0.50
+            : ((currMatId == SPEC_MAT_POLISHED) ? 0.55 : 0.35)));
     float motionPx = (histValid > 0.5) ? length((chosenPrevUV - uv) * vec2(renderSize)) : 0.0;
     float alpha = (histValid > 0.5)
             ? ((currMatId == 1u)

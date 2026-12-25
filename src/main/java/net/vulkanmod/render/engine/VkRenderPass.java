@@ -40,11 +40,21 @@ public class VkRenderPass implements RenderPass {
     protected int pushedDebugGroups;
 
     private final boolean autoManaged;
+    private final boolean isMainTarget;
 
     public VkRenderPass(VkCommandEncoder commandEncoder, boolean hasDepthTexture, boolean autoManaged) {
+        this(commandEncoder, hasDepthTexture, autoManaged, true);
+    }
+
+    public VkRenderPass(VkCommandEncoder commandEncoder, boolean hasDepthTexture, boolean autoManaged, boolean isMainTarget) {
         this.encoder = commandEncoder;
         this.hasDepthTexture = hasDepthTexture;
         this.autoManaged = autoManaged;
+        this.isMainTarget = isMainTarget;
+    }
+
+    public boolean isMainTarget() {
+        return this.isMainTarget;
     }
 
     public boolean hasDepthTexture() {
@@ -212,8 +222,24 @@ public class VkRenderPass implements RenderPass {
         return pipeline;
     }
 
+    public @Nullable GpuBuffer getVertexBuffer(int slot) {
+        return (slot >= 0 && slot < this.vertexBuffers.length) ? this.vertexBuffers[slot] : null;
+    }
+
+    public @Nullable GpuBuffer getIndexBuffer() {
+        return this.indexBuffer;
+    }
+
+    public HashMap<String, GpuBufferSlice> getUniformSlices() {
+        return this.uniforms;
+    }
+
+    public HashMap<String, TextureViewAndSampler> getSamplerBindings() {
+        return this.samplers;
+    }
+
     @Environment(EnvType.CLIENT)
-    protected record TextureViewAndSampler(VkTextureView view, VkSampler sampler) {
+    public record TextureViewAndSampler(VkTextureView view, VkSampler sampler) {
     }
 }
 

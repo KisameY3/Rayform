@@ -74,6 +74,8 @@ void main() {
                 float candSky = unpackSkyLight(candNm.a);
                 bool maybeSpec = (candMatId == SPEC_MAT_METAL)
                         || (candMatId == SPEC_MAT_POLISHED)
+                        || (candMatId == SPEC_MAT_ENTITY_METAL)
+                        || (candMatId == SPEC_MAT_ENTITY && dimMode == 0 && rainWetness > 0.02 && candSky > 0.55 && candN.y > -0.15)
                         || (candMatId == 1u && dimMode == 0 && rainWetness > 0.02 && candN.y > 0.92 && candSky > 0.72);
                 if (!maybeSpec) {
                     continue;
@@ -84,7 +86,9 @@ void main() {
                 vec2 candWorldXZ = params.camWorldPosAndTime.xz + candPos.xz;
                 float poolBias = 0.0;
                 float roofBlock = 0.0;
-                if (dimMode == 0 && rainWetness > 0.02 && candMatId != SPEC_MAT_METAL && candN.y > 0.92 && candSky > 0.72) {
+                if (dimMode == 0 && rainWetness > 0.02 && candMatId != SPEC_MAT_METAL
+                        && candMatId != SPEC_MAT_ENTITY_METAL && candMatId != SPEC_MAT_ENTITY
+                        && candN.y > 0.92 && candSky > 0.72) {
                     evalVoxelPuddleCues(
                             voxelOccupancy, candPos, params.voxelCamOffset.xyz,
                             params.voxelOriginMod.xyz, candN, poolBias, roofBlock);

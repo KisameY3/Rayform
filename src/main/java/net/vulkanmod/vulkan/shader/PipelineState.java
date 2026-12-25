@@ -45,6 +45,9 @@ public class PipelineState {
             } else if (targetSignature == 2) {
                 colorFormat = 0;
                 depthFormat = ShadowMap.DEPTH_FORMAT;
+            } else if (targetSignature == 3) {
+                colorFormat = VK_FORMAT_R16G16B16A16_SFLOAT;
+                depthFormat = MrtGbuffer.DEPTH_FORMAT;
             } else {
                 Framebuffer fb = renderPass != null
                         ? renderPass.getFramebuffer()
@@ -157,6 +160,9 @@ public class PipelineState {
         if (targetSignature == 2) {
             return 0;
         }
+        if (targetSignature == 3) {
+            return VK_FORMAT_R16G16B16A16_SFLOAT;
+        }
         if (renderPass != null && renderPass.getFramebuffer() != null) {
             return renderPass.getFramebuffer().getFormat();
         }
@@ -169,6 +175,9 @@ public class PipelineState {
         }
         if (targetSignature == 2) {
             return ShadowMap.DEPTH_FORMAT;
+        }
+        if (targetSignature == 3) {
+            return MrtGbuffer.DEPTH_FORMAT;
         }
         if (renderPass != null && renderPass.getFramebuffer() != null) {
             return renderPass.getFramebuffer().getDepthFormat();
