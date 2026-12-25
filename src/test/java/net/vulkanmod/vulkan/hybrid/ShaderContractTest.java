@@ -3,6 +3,7 @@ package net.vulkanmod.vulkan.hybrid;
 import net.vulkanmod.vulkan.hybrid.atmosphere.AtmosphereManager;
 import net.vulkanmod.vulkan.hybrid.atmosphere.WeatherSimulationManager;
 import net.vulkanmod.vulkan.hybrid.rt.RtSpecularManager;
+import net.vulkanmod.vulkan.hybrid.rt.SectionVertexMetaBuffer;
 import net.vulkanmod.vulkan.hybrid.rt.SharcRadianceCache;
 import net.vulkanmod.vulkan.shader.SpirvCompiler;
 import org.junit.jupiter.api.Test;
@@ -89,8 +90,12 @@ class ShaderContractTest {
                 String src = Files.readString(file);
                 if (src.contains("HYBRID_USE_RT")) {
                     compileAndAssertValid(name, src, kind, Map.of("HYBRID_USE_RT", "0"));
-                    compileAndAssertValid(name, src, kind, Map.of("HYBRID_USE_RT", "1"));
+                    compileAndAssertValid(name, src, kind, Map.of("HYBRID_USE_RT", "1", "HYBRID_RT_POSITION_FETCH", "0"));
                     compiled += 2;
+                    if (src.contains("HYBRID_RT_POSITION_FETCH")) {
+                        compileAndAssertValid(name, src, kind, Map.of("HYBRID_USE_RT", "1", "HYBRID_RT_POSITION_FETCH", "1"));
+                        compiled++;
+                    }
                 } else {
                     compileAndAssertValid(name, src, kind, null);
                     compiled++;
@@ -165,6 +170,14 @@ class ShaderContractTest {
         assertTrue(src.contains("rtTraceDetailedOpaque"), "rt_hit_fetch.glsl must define rtTraceDetailedOpaque");
         assertTrue(src.contains("rtSampleDistantSurface"), "rt_hit_fetch.glsl must define rtSampleDistantSurface");
         assertTrue(src.contains("RT_META_BINDING"), "rt_hit_fetch.glsl must use RT_META_BINDING");
+        assertTrue(
+                src.contains("RT_MAX_META_SLOTS = " + SectionVertexMetaBuffer.MAX_SLOTS + "u"),
+                "rt_hit_fetch.glsl RT_MAX_META_SLOTS must match SectionVertexMetaBuffer.MAX_SLOTS"
+        );
+        assertTrue(
+                src.contains("RT_INVALID_TERRAIN_CUSTOM_INDEX = 0x007FFFFFu"),
+                "rt_hit_fetch.glsl must define RT_INVALID_TERRAIN_CUSTOM_INDEX = 0x007FFFFFu (bit 23 clear)"
+        );
         assertFalse(
                 Pattern.compile("\\b(bool|vec3|void|float)\\s+rt[A-Za-z0-9_]*\\s*\\([^)]*(accelerationStructureEXT|rayQueryEXT)").matcher(src).find(),
                 "rt_hit_fetch.glsl must never pass accelerationStructureEXT or rayQueryEXT as function parameters"
@@ -219,6 +232,22 @@ class ShaderContractTest {
             assertTrue(lastStoreIdx >= 0, name + " must call imageStore");
             assertTrue(sanitizeIdx < lastStoreIdx, name + " must sanitize RGB before imageStore");
         }
+    }
+
+    @Test
+    void entityLightingHeaderDefinesCanonicalContractsWithoutRayQueryParameterBug() throws IOException {
+        Path entityLighting = HYBRID_INCLUDES_DIR.resolve("entity_lighting.glsl");
+        assertTrue(Files.isRegularFile(entityLighting), "Missing header: " + entityLighting);
+        String src = Files.readString(entityLighting);
+        assertTrue(src.contains("HYBRID_DECLARE_DYN_LIGHTS_SSBO"), "entity_lighting.glsl must define HYBRID_DECLARE_DYN_LIGHTS_SSBO");
+        assertTrue(src.contains("HYBRID_DECLARE_ENTITY_CAPSULES_SSBO"), "entity_lighting.glsl must define HYBRID_DECLARE_ENTITY_CAPSULES_SSBO");
+        assertTrue(src.contains("evalDynamicLightAtten"), "entity_lighting.glsl must define evalDynamicLightAtten");
+        assertTrue(src.contains("evalCapsuleIndirectVisibility"), "entity_lighting.glsl must define evalCapsuleIndirectVisibility");
+        assertTrue(src.contains("evalCapsuleDirectionalShadow"), "entity_lighting.glsl must define evalCapsuleDirectionalShadow");
+        assertFalse(
+                Pattern.compile("\\b(bool|vec3|void|float|uvec2)\\s+[A-Za-z_][A-Za-z0-9_]*\\s*\\([^)]*(accelerationStructureEXT|rayQueryEXT)").matcher(src).find(),
+                "entity_lighting.glsl must never pass accelerationStructureEXT or rayQueryEXT as function parameters"
+        );
     }
 
     @Test

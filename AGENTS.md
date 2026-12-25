@@ -41,9 +41,11 @@
   → rt_specular_half.comp → specular_denoise.comp
   → volumetric_composite.comp (writes hdrColor + reactive alpha + depthR32f + sky/cloud gMotion)
   → TranslucentPassManager (single-pass dual-source blend onto hdrColor; VTextureSelector 0..14 / 16)
+  → ForwardEntityPassManager (deferred blended/emissive entities, overlays, glint, sign text, translucent particles onto hdrColor + gDepth via targetSignature == 3)
   → UpscalerManager (extract_reactive.comp R8_UNORM + FSR3 / DLSS / upscale_fallback → 3440×1440)
   → RainParticleManager (rain_sim.comp + rain_streak/rain_splash_* indirect draws onto upscaledHdr)
-  → PostProcessManager (5-pass Bloom via 2 pipelines + exposure_adapt.comp + tonemap_present.fsh) + HUD
+  → Native-Res 1st-Person Hand Pass (renderItemInHand onto upscaledHdr + handDepth via targetSignature == 3)
+  → PostProcessManager (5-pass Bloom from upscaledHdr via 2 pipelines + exposure_adapt.comp + tonemap_present.fsh) + HUD
 ```
 
 - **Window A / B overlap invariants (`HybridWorldRenderer.java`):**
@@ -63,12 +65,15 @@
 | Resource | Exact Format | Critical Contract |
 | --- | --- | --- |
 | `gAlbedo` | `R8G8B8A8_UNORM` | `.rgb` = sRGB albedo × vertex color; `.a` = alpha × fade |
-| `gNormalMat` | `R16G16B16A16_SFLOAT` (`[0/1]`) | Ping-ponged (double-buffered for `extract_reactive.comp` disocclusion wake). `.rgb` = unit world normal; `.a = float(matId) + clamp(skyLightNorm, 0, 1) * (15/16)` (`matId 1..15`, `0` = particles) |
+| `gNormalMat` | `R16G16B16A16_SFLOAT` (`[0/1]`) | Ping-ponged (double-buffered for `extract_reactive.comp` disocclusion wake). `.rgb` = unit world normal; `.a = float(matId) + clamp(skyLightNorm, 0, 1) * (15/16)` (`matId 1..15`, `0` = particles, `8` = organic entity, `9` = `MAT_ENTITY_METAL` metallic entity/armor in opaque G-Buffer) |
 | `gMotion` | `R16G16_SFLOAT` | Unjittered `currUV - prevUV` (`prevUV = currUV - gMotion.xy`). Enables `VK_IMAGE_USAGE_STORAGE_BIT` when supported so `volumetric_composite.comp` writes unjittered sky/cloud motion directly |
 | `gEmissive` | `R16G16B16A16_SFLOAT` | **MUST stay `RGBA16F`** (`.a = emissionStrength`) |
 | `uVoxelOccupancy` | `R32_UINT` (`128³`) | bits `28..31` = `vtype 0..8`; bits `0..23` = 1/16 sub-voxel AABB (`vtype 5/6`) or `2×2×2` octant mask (`vtype 8 = PARTIAL_OCTANT`); for `vtype 3` (`TRANSPARENT`), bit `0` = water tag (`FULL_AABB \| 1` from `VoxelBlockClassifier`, masked in `voxel_upload_section.comp`, read via `isVoxelWaterOcc(occ)`) |
 | `uVoxelAlbedoEmit` | `R8G8B8A8_UNORM` (`128³`) | Linear RGB + `emission / 15.0` (NOT `RGBA16F`) |
 | `uVoxelSupermask` | `R32_UINT` (`32³`) | bits `0..8` = present `vtype` mask (`bit 0` = any non-air except `vtype 3`, `bit 8` = `PARTIAL_OCTANT`); **`nonAirCount << 16u`** (NOT `<< 8u`) |
+| `DynamicLightsBuf` / `EntityCapsulesBuf` | Ring-buffered `HOST_MEM` SSBO (`1552 B` / `1040 B`) | Owned by `DynamicEntityLightManager`: up to `32` dynamic entity lights (held items, burning/self-lit mobs, near-field mob eyes, iridescent enchanted gear, vanilla-tempo `10 rad/s` shimmering XP orbs) + `32` analytical entity occlusion capsules; `DYN_LIGHT_FLAG_PLAYER_HELD \| DYN_LIGHT_FLAG_ENTITY_EMITTER` skip `RT_MASK_ENTITY` self-shadowing in `direct_lighting.comp` |
+| `HybridEntityCam` UBO | `11200 B` (`< 12 KiB`) | Per-frame entity camera + `192` affine `currToPrev` `ModelPartMotionTracker` limb slots (`SLOT_FIRST_FRAME = 253`, `SLOT_STATIC_BLOCK_ENTITY = 254`) + `MovingEntityTracker` (`32` fallback slots) + `HybridPartSelfLit` / `HybridPartMetal` bitsets |
+| `SectionVertexMetaBuffer` / `TlasBuilder` | `16384` terrain slots / `512` entity OBBs | `INVALID_TERRAIN_CUSTOM_INDEX = 0x007FFFFF` (never collides with `RT_ENTITY_INDEX_BIT = 0x00800000`); `EntityPartProxyCollector` captures articulated `ModelPart.Cube` OBBs + 1st-person player + offscreen mobs (`MASK_COLORED_GLASS` for translucent Slimes) into post-GBUFFER 0-lag TLAS |
 | `blockIrradiance`, `sunIrradiance`, `giDiffuseHalf`, `giPrefilteredHalf`, `blockFogVolume`, `bloomMip0..2/Up0..1` | `B10G11R11_UFLOAT_PACK32` | Unsigned float — **always sanitize NaN/Inf/negatives before `imageStore`** |
 | `resState[0/1/Tmp]` | `R16G16B16A16_UINT` | Fixed-point **`Q8.8`** anchored to `lightGridOriginBlock - 64`, compensated via `prevLightGridOriginDelta` (NOT `RGBA32F`) |
 | `resStats[0/1/Tmp]` | `R32G32_UINT` | Packed ReSTIR DI stats |
@@ -77,7 +82,8 @@
 | `froxelRaw[0/1]`, `froxelAccum` | `R16G16B16A16_SFLOAT` | `128×64×64` froxel grid (`FROXEL_NEAR = 0.5`, `FROXEL_FAR = 320.0`) |
 | `BlockFogManager.halfFog` | `R16G16B16A16_SFLOAT` | **MUST stay `RGBA16F`** — `.a` stores marched distance `min(sceneDepth, 32.0)` for depth-aware `2×2` upsample in `volumetric_composite.comp` |
 | `SvgfDenoiserManager.moments[0/1]` | `R32G32_SFLOAT` | **MUST stay `RG32F`** (never downgrade to `RG16F`, prevents variance overflow). `svgf_atrous.comp` uses steps `{1, 2, 5}`, 16 B push constant `ivec4(w, h, stepSize, 0)`, bindings `0..3`, `shared f16vec4 sNormMat[100]` |
-| `hdrColor` | `R16G16B16A16_SFLOAT` | **`.a` carries the FSR3 reactive mask!** `volumetric_composite.comp` writes `0.0` for static opaque (`0.55` for `matId == 8u`); `TranslucentPassManager` blends reactive alpha via dual-source blend; `extract_reactive.comp` outputs `R8_UNORM` (boosts `matId == 8u` to `0.65` and disoccluded entity wakes to `0.88`) |
+| `hdrColor` | `R16G16B16A16_SFLOAT` | **`.a` carries the FSR3 reactive mask!** `volumetric_composite.comp` writes `0.0` for opaque terrain and tracked entities (`matId 8u/9u`); `TranslucentPassManager` blends reactive alpha via dual-source blend; `ForwardEntityPassManager` replays deferred blended/emissive entities & translucent particles via `targetSignature == 3` (`fwdFragShaderModule`, `VK_BLEND_OP_MAX` for additive / `ONE, ONE_MINUS_SRC_ALPHA` for alpha blend to preserve/raise `.a`); `extract_reactive.comp` outputs `R8_UNORM` (`0.0` on tracked `matId 8u/9u` interiors, `0.35` on disoccluded entity silhouettes, `0.85` on disoccluded terrain wakes) |
+| `handDepth` | `MrtGbuffer.DEPTH_FORMAT` (`D32_SFLOAT`) | Native-res (`displayWidth × displayHeight`) depth attachment owned by `HybridWorldRenderer` for the native-resolution linear-HDR first-person hand pass (`upscaledHdr + handDepth`, `targetSignature == 3`) before `PostProcessManager` (which runs 5-pass Bloom & exposure directly from `upscaledHdr`) |
 | `depthR32f` | `R32_SFLOAT` | Written directly by `volumetric_composite.comp` for FSR 3 (no separate `depth_to_r32f.comp` pass) |
 | `lunarMap2D` | `R8G8B8A8_UNORM` (`256²`) | One-time procedural lunar albedo/normal map (`atmo_lunar_init.comp`) |
 | `transmittanceLUT`, `multiScatLUT` | `R16G16B16A16_SFLOAT` (`256×64`, `32²`) | Hillaire 2020 atmosphere LUTs; dirty-rebuilt on turbidity/ground-albedo change |
@@ -91,7 +97,7 @@
 | `Position.a` (vertex) | `INT16` | Smooth 8-bit skyLight: `clamp(float((uint(Position.a) >> 8) & 0xFFu) / 240.0, 0.0, 1.0)` (NOT 4-bit `>> 12 & 0xF`). `_hybridSkyLight` is intentionally unused in primary FS |
 
 Canonical parameter block sizes (defined in `shaders/include/hybrid/params.glsl`, enforced by `ParamWriter.finish(...)` and `ShaderContractTest`):
-- `DirectLightManager.PARAMS_BYTES = 448` (`mat4 cloudShadowVP` @ `368`, `vec4 cloudShadowBounds` @ `432`)
+- `DirectLightManager.PARAMS_BYTES = 512` (`mat4 cloudShadowVP` @ `368`, `vec4 cloudShadowBounds` @ `432`, `mat4 currJitteredVP` @ `448`)
 - `GiManager.PARAMS_BYTES = 352`
 - `VolumetricManager.PARAMS_BYTES = 544`
 - `SvgfDenoiserManager.PARAMS_BYTES = 128`
@@ -106,14 +112,15 @@ Canonical parameter block sizes (defined in `shaders/include/hybrid/params.glsl`
 
 | Buffer (size) | Offset | Field | Meaning |
 | --- | --- | --- | --- |
-| `DirectLightParams` (`448 B`) | `188` | `voxelCamOffset.w` | `jitterDeltaX` |
-| `DirectLightParams` (`448 B`) | `204` | `lightGridCamOffset.w` | `jitterDeltaY` |
-| `DirectLightParams` (`448 B`) | `256` | `prevLightGridOriginDelta` | Origin shift delta for `Q8.8` `resState` reprojection |
-| `DirectLightParams` (`448 B`) | `272` | `shadowVP_far` | Far-cascade shadow view-projection (`mat4`) |
-| `DirectLightParams` (`448 B`) | `336` | `farShadowCamOffset` | `.xyz = currCam - farCam`, `.w = hasFarCascade` |
-| `DirectLightParams` (`448 B`) | `352` | `tlasCamOffset` | `.xyz = currCam - tlasAnchor`, `.w = float(rtFlags)` |
-| `DirectLightParams` (`448 B`) | `368` | `cloudShadowVP` | Beer Shadow Map ortho view-projection (`mat4`) |
-| `DirectLightParams` (`448 B`) | `432` | `cloudShadowBounds` | `(bsmOriginX, bsmOriginZ, bsmHalfExtent, active)` |
+| `DirectLightParams` (`512 B`) | `188` | `voxelCamOffset.w` | `jitterDeltaX` |
+| `DirectLightParams` (`512 B`) | `204` | `lightGridCamOffset.w` | `jitterDeltaY` |
+| `DirectLightParams` (`512 B`) | `256` | `prevLightGridOriginDelta` | Origin shift delta for `Q8.8` `resState` reprojection |
+| `DirectLightParams` (`512 B`) | `272` | `shadowVP_far` | Far-cascade shadow view-projection (`mat4`) |
+| `DirectLightParams` (`512 B`) | `336` | `farShadowCamOffset` | `.xyz = currCam - farCam`, `.w = hasFarCascade` |
+| `DirectLightParams` (`512 B`) | `352` | `tlasCamOffset` | `.xyz = currCam - tlasAnchor`, `.w = float(rtFlags)` |
+| `DirectLightParams` (`512 B`) | `368` | `cloudShadowVP` | Beer Shadow Map ortho view-projection (`mat4`) |
+| `DirectLightParams` (`512 B`) | `432` | `cloudShadowBounds` | `(bsmOriginX, bsmOriginZ, bsmHalfExtent, active)` |
+| `DirectLightParams` (`512 B`) | `448` | `currJitteredVP` | Current jittered view-projection for screen-space contact shadows (`mat4`) |
 | `AtmosphereParams` (`512 B`) | `320` / `352` | `moonSunLightDirAndInt.w` / `moonRadianceAndEarth` | Phase factor in `moonSunLightDirAndInt.w`; un-phased lunar radiance in `moonRadianceAndEarth.rgb` |
 | `AtmosphereParams` (`512 B`) | `416` / `432..495` / `496` | `cloudShadowBounds` / `lightning0..3` / `atmoFlagsAndFrame` | BSM bounds; 4-slot cam-rel lightning pool; `ivec4(dimMode, atmoFlags, frame, 32)` |
 | `WeatherParams` (`256 B`) | `96` / `112` / `128` / `144` / `240` | `weatherAxesAndDay` / `l0CoverageAndBlend` / `l0DetailAndSharp` / `l0OpticsAndShadow` / `weatherFlagsAndFrame` | 3-axis weather + day factor; L0 coverage & stratus blend; detail & edge sharpness; extinction/scattering/shadow; flags & frame |
@@ -180,7 +187,7 @@ Canonical parameter block sizes (defined in `shaders/include/hybrid/params.glsl`
 ## 6. Verification & Benchmark Commands
 
 ```bash
-# 1. Validate all 61 hybrid GLSL shaders (39 .comp, 11 .vsh, 11 .fsh; + 16 headers in include/hybrid/; 0 errors, no stray .spv)
+# 1. Validate all 61 hybrid GLSL shaders (39 .comp, 11 .vsh, 11 .fsh; + 17 headers in include/hybrid/; 0 errors, no stray .spv)
 for f in src/main/resources/assets/vulkanmod/shaders/hybrid/*.{comp,vsh,fsh}; do
   case "$f" in
     *.comp) stage=comp ;;
@@ -192,9 +199,10 @@ for f in src/main/resources/assets/vulkanmod/shaders/hybrid/*.{comp,vsh,fsh}; do
     -o /dev/null "$f" || exit 1
 done
 
-# 2. Build mod & run JUnit 5 tests (9 classes: CelestialStateTest, GpuPassProfilerMathTest,
-#    HybridConfigTest, ParamWriterTest, RainPhysicsTest, RtTransformMathTest,
-#    ShaderContractTest, VoxelSectionDataTest, WeatherPhysicsTest)
+# 2. Build mod & run JUnit 5 tests (13 classes: CelestialStateTest, DynamicEntityLightManagerTest,
+#    EntityPartProxyCollectorTest, GpuPassProfilerMathTest, HybridConfigTest,
+#    ModelPartMotionTrackerTest, ParamWriterTest, Phase4EntityPbrTest, RainPhysicsTest,
+#    RtTransformMathTest, ShaderContractTest, VoxelSectionDataTest, WeatherPhysicsTest)
 ./gradlew --console=plain build
 
 # 3. Vulkan Validation Layers check (0 VVL errors)
@@ -227,7 +235,7 @@ done
 ## 7. Development & Maintainability Rules for Future Feature Agents
 
 1. **Module Ownership & Placement**
-   - Put shared environment/fog/dimension logic in `EnvironmentState`, per-frame transient data in `FrameLightingContext`, celestial ephemeris/lunar phase in `atmosphere/CelestialState`, Hillaire sky/aerial/env LUTs in `atmosphere/AtmosphereManager`, 2D weather ROM & 3D macro-voxel DF sim in `atmosphere/WeatherSimulationManager`, RT acceleration/specular/SHaRC in `rt/*`, GPU rain/splashes/ripples in `RainParticleManager`, bloom/exposure/tonemap presentation in `PostProcessManager`, rigid-body entity motion tracking in `MovingEntityTracker`, screenshot capture/auto-quit in `HybridScreenshotHelper`, and upscaler dispatch/reactive extraction in `UpscalerManager`.
+   - Put shared environment/fog/dimension logic in `EnvironmentState`, per-frame transient data in `FrameLightingContext`, celestial ephemeris/lunar phase in `atmosphere/CelestialState`, Hillaire sky/aerial/env LUTs in `atmosphere/AtmosphereManager`, 2D weather ROM & 3D macro-voxel DF sim in `atmosphere/WeatherSimulationManager`, RT acceleration/specular/SHaRC in `rt/*`, GPU rain/splashes/ripples in `RainParticleManager`, bloom/exposure/tonemap presentation in `PostProcessManager`, deferred blended/emissive entity & translucent particle HDR replay in `ForwardEntityPassManager`, rigid-body entity motion tracking in `MovingEntityTracker`, per-limb articulated entity motion in `ModelPartMotionTracker`, articulated entity/player OBB RT/CSM proxies in `EntityPartProxyCollector`, dynamic entity lights & analytical occlusion capsules in `DynamicEntityLightManager`, screenshot capture/auto-quit in `HybridScreenshotHelper`, and upscaler dispatch/reactive extraction in `UpscalerManager`.
    - Do **not** dump unrelated helpers or static `MappedBuffer`s into `HybridWorldRenderer` or `ShadowMap`.
 
 2. **Java ↔ GLSL Interface Contracts**
@@ -256,4 +264,4 @@ done
 
 6. **Per-Frame Allocation, Performance & Verification Discipline**
    - Zero per-frame heap allocations in hot render paths: no `.asFloatBuffer()`, `memFloatBuffer()`, varargs `new VulkanImage[1]`, `new int[4]`, or per-frame `new Vector3d`/`Entry`.
-   - Before every signed `git commit -S`: validate all 63 shaders with `glslangValidator -I... -o /dev/null`, run `./gradlew --console=plain build` (all 9 JUnit 5 test classes green), confirm 0 VVL errors, and verify `benchScene=cave_leak` preserves 0% light leaks.
+   - Before every signed `git commit -S`: validate all 61 hybrid shaders with `glslangValidator -I... -o /dev/null`, run `./gradlew --console=plain build` (all 13 JUnit 5 test classes green), confirm 0 VVL errors, and verify `benchScene=cave_leak` preserves 0% light leaks.
