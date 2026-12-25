@@ -4,13 +4,14 @@ layout(std140, binding = 0) uniform ShadowVP {
     mat4 uShadowVP;
 };
 
-struct ProxyBox {
-    vec4 minCamRel;
-    vec4 maxCamRel;
+struct ProxyObb {
+    vec4 r0;
+    vec4 r1;
+    vec4 r2;
 };
 
 layout(std430, binding = 1) readonly buffer ShadowProxiesBuf {
-    ProxyBox proxies[];
+    ProxyObb proxies[];
 };
 
 // Unit cube [0,1]^3 with 12 triangles (36 vertices), outward CCW winding.
@@ -36,8 +37,8 @@ const vec3 CUBE_CORNERS[36] = vec3[36](
 );
 
 void main() {
-    ProxyBox box = proxies[gl_InstanceIndex];
-    vec3 corner = CUBE_CORNERS[gl_VertexIndex];
-    vec3 pos = mix(box.minCamRel.xyz, box.maxCamRel.xyz, corner);
+    ProxyObb obb = proxies[gl_InstanceIndex];
+    vec4 corner = vec4(CUBE_CORNERS[gl_VertexIndex], 1.0);
+    vec3 pos = vec3(dot(obb.r0, corner), dot(obb.r1, corner), dot(obb.r2, corner));
     gl_Position = uShadowVP * vec4(pos, 1.0);
 }

@@ -92,7 +92,7 @@ public class ShadowMap {
     private static final float FAR_Z_FAR = 160.0f;
     private static final float SHADOW_SUN_STEP_COS = 0.9999968f; // cos(0.0025 rad) ~= 0.14 deg
     private static final int MAX_PROXIES = 512;
-    private static final int PROXY_STRIDE_BYTES = 32; // vec4 minCamRel + vec4 maxCamRel
+    private static final int PROXY_STRIDE_BYTES = 48; // 3 vec4 rows (row-major 3x4 OBB transform)
     private static final float ENTITY_PROXY_XZ_INSET = 0.045f;
 
     private static final MappedBuffer shadowVPBuffer = new MappedBuffer(16 * Float.BYTES);
@@ -278,6 +278,16 @@ public class ShadowMap {
     }
 
     public void render(ClientLevel level, double camX, double camY, double camZ, float partialTick) {
+        render(level, camX, camY, camZ, partialTick, false, null);
+    }
+
+    public void render(
+            ClientLevel level,
+            double camX, double camY, double camZ,
+            float partialTick,
+            boolean rtActive,
+            EntityPartProxyCollector proxyCollector
+    ) {
         if (!Renderer.isRecording()) {
             return;
         }
@@ -317,11 +327,8 @@ public class ShadowMap {
             this.hasColoredGlassInRange = false;
             this.prevHasColoredGlass = false;
             this.farCamOffset.zero();
-            int frameIndex = Renderer.getCurrentFrame();
-            int proxyCount = gatherShadowProxies(level, frameIndex, camX, camY, camZ, partialTick);
-            StorageBuffer lastProxyBuf = (proxyCount > 0) ? getProxyBuffer(frameIndex) : null;
-            this.lastProxyCount = (lastProxyBuf != null) ? proxyCount : 0;
-            this.lastProxyDataPtr = (lastProxyBuf != null) ? lastProxyBuf.getDataPtr() : 0L;
+            this.lastProxyCount = 0;
+            this.lastProxyDataPtr = 0L;
             clearShadowImagesIfNeeded(false);
             return;
         }
@@ -390,9 +397,22 @@ public class ShadowMap {
             }
 
             // Cascade 0 (Near, every frame, 4096^2, +-64m)
+            // When RT is active, skip entity proxy draws into Near CSM because direct_lighting.comp
+            // traces hardware RT_MASK_ENTITY sun rays against 0-lag post-GBUFFER articulated OBBs.
             gatherVisibleSectionsForFrustum(sectionGrid, levelMinY, camX, camY, camZ,
                     DISTANCE, SHADOW_Z_NEAR, SHADOW_Z_FAR, this.shadowView, this.shadowVP, !this.bakedSkipFarAndColored);
-            int proxyCount = gatherShadowProxies(level, frameIndex, camX, camY, camZ, partialTick);
+            int proxyCount = 0;
+            if (!rtActive) {
+                if (proxyCollector != null) {
+                    StorageBuffer proxyBuf = getProxyBuffer(frameIndex);
+                    if (proxyBuf != null) {
+                        proxyCount = proxyCollector.writeCsmProxies(
+                                this.shadowVP, camX, camY, camZ, proxyBuf.getDataPtr(), MAX_PROXIES);
+                    }
+                } else {
+                    proxyCount = gatherShadowProxies(level, frameIndex, camX, camY, camZ, partialTick);
+                }
+            }
             StorageBuffer lastProxyBuf = (proxyCount > 0) ? getProxyBuffer(frameIndex) : null;
             this.lastProxyCount = (lastProxyBuf != null) ? proxyCount : 0;
             this.lastProxyDataPtr = (lastProxyBuf != null) ? lastProxyBuf.getDataPtr() : 0L;
@@ -402,7 +422,9 @@ public class ShadowMap {
                 beginDepthDynamicRendering(cmd, stack, this.depthImage, this.depthImage.width);
                 try {
                     drawShadowGeometry(renderer, cmd, camX, camY, camZ, getIndirectBuffer(frameIndex));
-                    drawShadowProxies(renderer, cmd, frameIndex, proxyCount);
+                    if (!rtActive && proxyCount > 0) {
+                        drawShadowProxies(renderer, cmd, frameIndex, proxyCount);
+                    }
                 } finally {
                     try {
                         vkCmdEndRenderingKHR(cmd);
@@ -1236,65 +1258,130 @@ public class ShadowMap {
             }
         }
 
-        for (int i = 0; i < this.activeAreaCount && count < MAX_PROXIES; i++) {
-            ChunkArea area = this.activeAreas[i];
-            if (area == null || area.index >= this.areaQueues.length) {
-                continue;
-            }
-            StaticQueue<RenderSection> queue = this.areaQueues[area.index];
-            if (queue == null || queue.size() == 0) {
-                continue;
-            }
-            for (RenderSection section : queue) {
-                if (count >= MAX_PROXIES) {
-                    break;
-                }
-                CompiledSection compiled = section.getCompiledSection();
-                if (compiled == null || compiled == CompiledSection.UNCOMPILED) {
+        if (this.activeAreaCount > 0) {
+            for (int i = 0; i < this.activeAreaCount && count < MAX_PROXIES; i++) {
+                ChunkArea area = this.activeAreas[i];
+                if (area == null || area.index >= this.areaQueues.length) {
                     continue;
                 }
-                List<BlockEntity> blockEntities = compiled.getBlockEntities();
-                for (BlockEntity be : blockEntities) {
+                StaticQueue<RenderSection> queue = this.areaQueues[area.index];
+                if (queue == null || queue.size() == 0) {
+                    continue;
+                }
+                for (RenderSection section : queue) {
                     if (count >= MAX_PROXIES) {
                         break;
                     }
-                    if (be == null || be.isRemoved()) {
-                        continue;
-                    }
-                    BlockPos pos = be.getBlockPos();
-                    double dx = (pos.getX() + 0.5) - camX;
-                    double dy = (pos.getY() + 0.5) - camY;
-                    double dz = (pos.getZ() + 0.5) - camZ;
-                    if ((dx * dx + dy * dy + dz * dz) > maxDistSq) {
-                        continue;
-                    }
-                    BlockState state = be.getBlockState();
-                    if (state.isSolidRender()) {
-                        continue;
-                    }
-                    AABB bb = resolveBlockEntityBounds(level, pos, state);
-                    if (bb == EMPTY_AABB_SENTINEL) {
-                        continue;
-                    }
-                    double shiftX = pos.getX() - camX;
-                    double shiftY = pos.getY() - camY;
-                    double shiftZ = pos.getZ() - camZ;
-                    float minX = (float) (bb.minX + shiftX);
-                    float minY = (float) (bb.minY + shiftY);
-                    float minZ = (float) (bb.minZ + shiftZ);
-                    float maxX = (float) (bb.maxX + shiftX);
-                    float maxY = (float) (bb.maxY + shiftY);
-                    float maxZ = (float) (bb.maxZ + shiftZ);
-
-                    if (writeProxyBoxIfVisible(basePtr, count, minX, minY, minZ, maxX, maxY, maxZ,
+                    count = gatherSectionBlockEntityProxies(
+                            level, section, basePtr, count,
+                            camX, camY, camZ, maxDistSq,
                             m00, m10, m20, m30, m01, m11, m21, m31, m02, m12, m22, m32,
-                            absM00, absM10, absM20, absM01, absM11, absM21, absM02, absM12, absM22)) {
-                        count++;
+                            absM00, absM10, absM20, absM01, absM11, absM21, absM02, absM12, absM22
+                    );
+                }
+            }
+        } else if (this.bakedSkipNear && count < MAX_PROXIES) {
+            // In FULL-RT mode, near CSM frustum gathering is skipped (activeAreaCount == 0),
+            // so scan nearby loaded sections directly around the camera for BlockEntity proxies
+            // (chests, beds, signs, banners, shulker boxes, conduits) with zero heap allocations.
+            WorldRenderer worldRenderer = WorldRenderer.getInstance();
+            SectionGrid sectionGrid = worldRenderer != null ? worldRenderer.getSectionGrid() : null;
+            if (sectionGrid != null) {
+                int gridHalf = (sectionGrid.getGridWidth() - 1) >> 1;
+                int gridHeight = sectionGrid.getGridHeight();
+                int levelMinY = level.getMinY();
+                int camSecX = Mth.floor(camX) >> 4;
+                int camSecZ = Mth.floor(camZ) >> 4;
+                int minSecX = Math.max(camSecX - gridHalf, Mth.floor(camX - DISTANCE) >> 4);
+                int maxSecX = Math.min(camSecX + gridHalf, Mth.floor(camX + DISTANCE) >> 4);
+                int minSecZ = Math.max(camSecZ - gridHalf, Mth.floor(camZ - DISTANCE) >> 4);
+                int maxSecZ = Math.min(camSecZ + gridHalf, Mth.floor(camZ + DISTANCE) >> 4);
+                int minSecY = Math.max(0, (Mth.floor(camY - DISTANCE) - levelMinY) >> 4);
+                int maxSecY = Math.min(gridHeight - 1, (Mth.floor(camY + DISTANCE) - levelMinY) >> 4);
+
+                for (int sx = minSecX; sx <= maxSecX && count < MAX_PROXIES; sx++) {
+                    int expectedX = sx << 4;
+                    for (int sz = minSecZ; sz <= maxSecZ && count < MAX_PROXIES; sz++) {
+                        int expectedZ = sz << 4;
+                        for (int sy = minSecY; sy <= maxSecY && count < MAX_PROXIES; sy++) {
+                            RenderSection section = sectionGrid.getSectionAtSectionPos(sx, sy, sz);
+                            if (section == null
+                                    || !section.containsBlockEntities()
+                                    || section.xOffset != expectedX
+                                    || section.zOffset != expectedZ
+                                    || section.yOffset != (levelMinY + (sy << 4))) {
+                                continue;
+                            }
+                            count = gatherSectionBlockEntityProxies(
+                                    level, section, basePtr, count,
+                                    camX, camY, camZ, maxDistSq,
+                                    m00, m10, m20, m30, m01, m11, m21, m31, m02, m12, m22, m32,
+                                    absM00, absM10, absM20, absM01, absM11, absM21, absM02, absM12, absM22
+                            );
+                        }
                     }
                 }
             }
         }
 
+        return count;
+    }
+
+    private int gatherSectionBlockEntityProxies(
+            ClientLevel level, RenderSection section,
+            long basePtr, int count,
+            double camX, double camY, double camZ, double maxDistSq,
+            float m00, float m10, float m20, float m30,
+            float m01, float m11, float m21, float m31,
+            float m02, float m12, float m22, float m32,
+            float absM00, float absM10, float absM20,
+            float absM01, float absM11, float absM21,
+            float absM02, float absM12, float absM22
+    ) {
+        if (!section.containsBlockEntities()) {
+            return count;
+        }
+        CompiledSection compiled = section.getCompiledSection();
+        if (compiled == null || compiled == CompiledSection.UNCOMPILED) {
+            return count;
+        }
+        List<BlockEntity> blockEntities = compiled.getBlockEntities();
+        for (int bi = 0, n = blockEntities.size(); bi < n && count < MAX_PROXIES; bi++) {
+            BlockEntity be = blockEntities.get(bi);
+            if (be == null || be.isRemoved()) {
+                continue;
+            }
+            BlockPos pos = be.getBlockPos();
+            double dx = (pos.getX() + 0.5) - camX;
+            double dy = (pos.getY() + 0.5) - camY;
+            double dz = (pos.getZ() + 0.5) - camZ;
+            if ((dx * dx + dy * dy + dz * dz) > maxDistSq) {
+                continue;
+            }
+            BlockState state = be.getBlockState();
+            if (state.isSolidRender()) {
+                continue;
+            }
+            AABB bb = resolveBlockEntityBounds(level, pos, state);
+            if (bb == EMPTY_AABB_SENTINEL) {
+                continue;
+            }
+            double shiftX = pos.getX() - camX;
+            double shiftY = pos.getY() - camY;
+            double shiftZ = pos.getZ() - camZ;
+            float minX = (float) (bb.minX + shiftX);
+            float minY = (float) (bb.minY + shiftY);
+            float minZ = (float) (bb.minZ + shiftZ);
+            float maxX = (float) (bb.maxX + shiftX);
+            float maxY = (float) (bb.maxY + shiftY);
+            float maxZ = (float) (bb.maxZ + shiftZ);
+
+            if (writeProxyBoxIfVisible(basePtr, count, minX, minY, minZ, maxX, maxY, maxZ,
+                    m00, m10, m20, m30, m01, m11, m21, m31, m02, m12, m22, m32,
+                    absM00, absM10, absM20, absM01, absM11, absM21, absM02, absM12, absM22)) {
+                count++;
+            }
+        }
         return count;
     }
 
@@ -1336,14 +1423,18 @@ public class ShadowMap {
         }
 
         long ptr = basePtr + (long) index * PROXY_STRIDE_BYTES;
-        MemoryUtil.memPutFloat(ptr, minX);
-        MemoryUtil.memPutFloat(ptr + 4L, minY);
-        MemoryUtil.memPutFloat(ptr + 8L, minZ);
-        MemoryUtil.memPutFloat(ptr + 12L, 0.0f);
-        MemoryUtil.memPutFloat(ptr + 16L, maxX);
-        MemoryUtil.memPutFloat(ptr + 20L, maxY);
-        MemoryUtil.memPutFloat(ptr + 24L, maxZ);
-        MemoryUtil.memPutFloat(ptr + 28L, 0.0f);
+        MemoryUtil.memPutFloat(ptr, maxX - minX);
+        MemoryUtil.memPutFloat(ptr + 4L, 0.0f);
+        MemoryUtil.memPutFloat(ptr + 8L, 0.0f);
+        MemoryUtil.memPutFloat(ptr + 12L, minX);
+        MemoryUtil.memPutFloat(ptr + 16L, 0.0f);
+        MemoryUtil.memPutFloat(ptr + 20L, maxY - minY);
+        MemoryUtil.memPutFloat(ptr + 24L, 0.0f);
+        MemoryUtil.memPutFloat(ptr + 28L, minY);
+        MemoryUtil.memPutFloat(ptr + 32L, 0.0f);
+        MemoryUtil.memPutFloat(ptr + 36L, 0.0f);
+        MemoryUtil.memPutFloat(ptr + 40L, maxZ - minZ);
+        MemoryUtil.memPutFloat(ptr + 44L, minZ);
         return true;
     }
 
@@ -1357,7 +1448,8 @@ public class ShadowMap {
         }
 
         GlStateManager._disableBlend();
-        VRenderSystem.enableCull();
+        // Disable backface culling because mirrored ModelPart limbs can have det(M_obb) < 0.
+        VRenderSystem.disableCull();
         VRenderSystem.setDepthFun(VK_COMPARE_OP_LESS_OR_EQUAL);
         GlStateManager._enableDepthTest();
         GlStateManager._depthMask(true);
@@ -1373,6 +1465,7 @@ public class ShadowMap {
             vkCmdDraw(cmd, 36, proxyCount, 0, 0);
         } finally {
             VRenderSystem.colorMask(true, true, true, true);
+            VRenderSystem.enableCull();
         }
     }
 

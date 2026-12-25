@@ -13,8 +13,40 @@
 #error "RT_META_BINDING must be defined before including hybrid/rt_hit_fetch.glsl"
 #endif
 
-const uint RT_MAX_META_SLOTS = 8192u;
+const uint RT_MAX_META_SLOTS = 16384u;
+const uint RT_INVALID_TERRAIN_CUSTOM_INDEX = 0x007FFFFFu;
+#ifndef HYBRID_RT_ENTITY_INDEX_BIT_DEFINED
+#define HYBRID_RT_ENTITY_INDEX_BIT_DEFINED
+const uint RT_ENTITY_INDEX_BIT = 0x00800000u;
+#endif
 const uint RT_ENTITY_CUSTOM_INDEX = 0x00FFFFFFu;
+
+// Outward unit-cube face normals indexed by (primIndex >> 1u), matching TlasBuilder.UNIT_CUBE_INDICES:
+//   0: -Z (prim 0..1), 1: +Z (prim 2..3), 2: -X (prim 4..5),
+//   3: +X (prim 6..7), 4: -Y (prim 8..9), 5: +Y (prim 10..11)
+const vec3 RT_UNIT_CUBE_FACE_NORMALS[6] = vec3[6](
+    vec3( 0.0,  0.0, -1.0),
+    vec3( 0.0,  0.0,  1.0),
+    vec3(-1.0,  0.0,  0.0),
+    vec3( 1.0,  0.0,  0.0),
+    vec3( 0.0, -1.0,  0.0),
+    vec3( 0.0,  1.0,  0.0)
+);
+
+bool rtIsEntityHit(uint customIndex) {
+    return (customIndex & RT_ENTITY_INDEX_BIT) != 0u;
+}
+
+void rtUnpackEntityPart(uint customIndex, out vec3 albedoLin, out float emitStrength, out bool glossy) {
+    vec3 srgb = vec3(
+        float(customIndex & 0x3Fu),
+        float((customIndex >> 6u) & 0x3Fu),
+        float((customIndex >> 12u) & 0x3Fu)
+    ) * (1.0 / 63.0);
+    albedoLin = srgb * srgb;
+    emitStrength = float((customIndex >> 18u) & 0xFu) * (3.0 / 15.0);
+    glossy = ((customIndex >> 22u) & 1u) != 0u;
+}
 
 layout (buffer_reference, std430, buffer_reference_align = 4) readonly buffer RtTerrainVertexWords {
     uint words[];
@@ -49,7 +81,7 @@ bool rtTraceDetailedOpaque(
 ) {
     hit.hitT = tMax;
     hit.normal = vec3(0.0, 1.0, 0.0);
-    hit.customIndex = RT_ENTITY_CUSTOM_INDEX;
+    hit.customIndex = RT_INVALID_TERRAIN_CUSTOM_INDEX;
     hit.primIndex = 0u;
     hit.bary = vec2(0.0);
     hit.layer = 3u;
@@ -78,31 +110,42 @@ bool rtTraceDetailedOpaque(
             : 3u;
 
     vec3 outN = -normalize(dir);
+    if (rtIsEntityHit(hit.customIndex)) {
+        vec3 objFaceN = RT_UNIT_CUBE_FACE_NORMALS[min(hit.primIndex >> 1u, 5u)];
+        mat4x3 objToWorld = rayQueryGetIntersectionObjectToWorldEXT(rq, true);
+        vec3 worldN = mat3(objToWorld) * objFaceN;
+        float wnLen = length(worldN);
+        if (wnLen > 1e-6) {
+            worldN /= wnLen;
+            outN = (dot(worldN, dir) > 0.0) ? -worldN : worldN;
+        }
+    } else {
 #if defined(HYBRID_RT_POSITION_FETCH) && HYBRID_RT_POSITION_FETCH
-    vec3 triPos[3];
-    rayQueryGetIntersectionTriangleVertexPositionsEXT(rq, true, triPos);
-    vec3 geoN = cross(triPos[1] - triPos[0], triPos[2] - triPos[0]);
-    float geoLen = length(geoN);
-    if (geoLen > 1e-6) {
-        geoN /= geoLen;
-        outN = (dot(geoN, dir) > 0.0) ? -geoN : geoN;
-    }
+        vec3 triPos[3];
+        rayQueryGetIntersectionTriangleVertexPositionsEXT(rq, true, triPos);
+        vec3 geoN = cross(triPos[1] - triPos[0], triPos[2] - triPos[0]);
+        float geoLen = length(geoN);
+        if (geoLen > 1e-6) {
+            geoN /= geoLen;
+            outN = (dot(geoN, dir) > 0.0) ? -geoN : geoN;
+        }
 #else
-    if (hit.customIndex < RT_MAX_META_SLOTS) {
-        RtSectionVertexMeta meta = sectionMeta[hit.customIndex];
-        if ((meta.addrAndMeta.x | meta.addrAndMeta.y) != 0u) {
-            RtTerrainVertexWords vbuf = RtTerrainVertexWords(meta.addrAndMeta.xy);
-            uint v0 = meta.addrAndMeta.z + (hit.primIndex >> 1u) * 4u;
-            uint packedAttr = vbuf.words[v0 * 5u + 4u];
-            vec3 n = unpackSnorm4x8(packedAttr).xyz;
-            float nLen = length(n);
-            if (nLen > 1e-4) {
-                n /= nLen;
-                outN = (dot(n, dir) > 0.0) ? -n : n;
+        if (hit.customIndex < RT_MAX_META_SLOTS) {
+            RtSectionVertexMeta meta = sectionMeta[hit.customIndex];
+            if ((meta.addrAndMeta.x | meta.addrAndMeta.y) != 0u) {
+                RtTerrainVertexWords vbuf = RtTerrainVertexWords(meta.addrAndMeta.xy);
+                uint v0 = meta.addrAndMeta.z + (hit.primIndex >> 1u) * 4u;
+                uint packedAttr = vbuf.words[v0 * 5u + 4u];
+                vec3 n = unpackSnorm4x8(packedAttr).xyz;
+                float nLen = length(n);
+                if (nLen > 1e-4) {
+                    n /= nLen;
+                    outN = (dot(n, dir) > 0.0) ? -n : n;
+                }
             }
         }
-    }
 #endif
+    }
     hit.normal = outN;
     return true;
 }
@@ -141,7 +184,7 @@ bool rtTraceDetailedAlphaTested(
 ) {
     hit.hitT = tMax;
     hit.normal = vec3(0.0, 1.0, 0.0);
-    hit.customIndex = RT_ENTITY_CUSTOM_INDEX;
+    hit.customIndex = RT_INVALID_TERRAIN_CUSTOM_INDEX;
     hit.primIndex = 0u;
     hit.bary = vec2(0.0);
     hit.layer = 3u;
@@ -189,31 +232,42 @@ bool rtTraceDetailedAlphaTested(
             : 3u;
 
     vec3 outN = -normalize(dir);
+    if (rtIsEntityHit(hit.customIndex)) {
+        vec3 objFaceN = RT_UNIT_CUBE_FACE_NORMALS[min(hit.primIndex >> 1u, 5u)];
+        mat4x3 objToWorld = rayQueryGetIntersectionObjectToWorldEXT(rq, true);
+        vec3 worldN = mat3(objToWorld) * objFaceN;
+        float wnLen = length(worldN);
+        if (wnLen > 1e-6) {
+            worldN /= wnLen;
+            outN = (dot(worldN, dir) > 0.0) ? -worldN : worldN;
+        }
+    } else {
 #if defined(HYBRID_RT_POSITION_FETCH) && HYBRID_RT_POSITION_FETCH
-    vec3 triPos[3];
-    rayQueryGetIntersectionTriangleVertexPositionsEXT(rq, true, triPos);
-    vec3 geoN = cross(triPos[1] - triPos[0], triPos[2] - triPos[0]);
-    float geoLen = length(geoN);
-    if (geoLen > 1e-6) {
-        geoN /= geoLen;
-        outN = (dot(geoN, dir) > 0.0) ? -geoN : geoN;
-    }
+        vec3 triPos[3];
+        rayQueryGetIntersectionTriangleVertexPositionsEXT(rq, true, triPos);
+        vec3 geoN = cross(triPos[1] - triPos[0], triPos[2] - triPos[0]);
+        float geoLen = length(geoN);
+        if (geoLen > 1e-6) {
+            geoN /= geoLen;
+            outN = (dot(geoN, dir) > 0.0) ? -geoN : geoN;
+        }
 #else
-    if (hit.customIndex < RT_MAX_META_SLOTS) {
-        RtSectionVertexMeta meta = sectionMeta[hit.customIndex];
-        if ((meta.addrAndMeta.x | meta.addrAndMeta.y) != 0u) {
-            RtTerrainVertexWords vbuf = RtTerrainVertexWords(meta.addrAndMeta.xy);
-            uint v0 = meta.addrAndMeta.z + (hit.primIndex >> 1u) * 4u;
-            uint packedAttr = vbuf.words[v0 * 5u + 4u];
-            vec3 n = unpackSnorm4x8(packedAttr).xyz;
-            float nLen = length(n);
-            if (nLen > 1e-4) {
-                n /= nLen;
-                outN = (dot(n, dir) > 0.0) ? -n : n;
+        if (hit.customIndex < RT_MAX_META_SLOTS) {
+            RtSectionVertexMeta meta = sectionMeta[hit.customIndex];
+            if ((meta.addrAndMeta.x | meta.addrAndMeta.y) != 0u) {
+                RtTerrainVertexWords vbuf = RtTerrainVertexWords(meta.addrAndMeta.xy);
+                uint v0 = meta.addrAndMeta.z + (hit.primIndex >> 1u) * 4u;
+                uint packedAttr = vbuf.words[v0 * 5u + 4u];
+                vec3 n = unpackSnorm4x8(packedAttr).xyz;
+                float nLen = length(n);
+                if (nLen > 1e-4) {
+                    n /= nLen;
+                    outN = (dot(n, dir) > 0.0) ? -n : n;
+                }
             }
         }
-    }
 #endif
+    }
     hit.normal = outN;
     return true;
 }

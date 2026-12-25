@@ -15,7 +15,7 @@ import java.util.Arrays;
  */
 public final class SectionVertexMetaBuffer {
 
-    public static final int MAX_SLOTS = 8192;
+    public static final int MAX_SLOTS = SectionBlasPool.MAX_ENTRIES;
     public static final int SLOT_BYTES = 32;
     public static final int BUFFER_BYTES = MAX_SLOTS * SLOT_BYTES;
     private static final int DIRTY_WORD_COUNT = MAX_SLOTS / 64;

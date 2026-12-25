@@ -31,6 +31,9 @@ public final class RtBufferUtil {
     public static final int MASK_LEAVES = 0x02;
     public static final int MASK_COLORED_GLASS = 0x04;
     public static final int MASK_ENTITY = 0x08;
+    // Bit 23 MUST remain 0 for terrain fallback indices so rtIsEntityHit() never misclassifies
+    // a terrain BLAS instance as a packed entity part (0x00FFFFFF unpacks to white 3.0-HDR emission!).
+    public static final int INVALID_TERRAIN_CUSTOM_INDEX = 0x007FFFFF;
     public static final int ENTITY_INSTANCE_CUSTOM_INDEX = 0x00FFFFFF;
 
     public static final int RT_FLAG_ACTIVE = 1;

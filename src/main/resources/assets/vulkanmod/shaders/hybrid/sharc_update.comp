@@ -144,10 +144,7 @@ vec3 evalLightGrid1Tap(vec3 hitWin, vec3 surfN, vec3 hitCamRel, uint rtFlags, in
     vec3 vis = vec3(1.0);
     if (tMax > 0.002) {
         vec3 startTlas = (startWin - params.voxelCamOffset.xyz) + params.tlasCamOffset.xyz;
-        vis = rtTraceVisibilityTuring(
-            voxelOccupancy, voxelAlbedoEmit, startTlas, L, 0.002, tMax,
-            rtFlags & ~RT_FLAG_HAS_COLORED_GLASS,
-            params.voxelCamOffset.xyz, params.tlasCamOffset.xyz, params.voxelOriginMod.xyz);
+        vis = rtIsFastSecondaryOccluded(startTlas, L, 0.002, tMax) ? vec3(0.0) : vec3(1.0);
     }
     return contrib * vis;
 }
@@ -174,9 +171,11 @@ vec3 evalSkyMissRadiance(vec3 originTlas, vec3 rayDir, int dimMode) {
     return textureLod(skyCloudEnvLUT, atmoOctEncodeHemi(rayDir), 0.0).rgb;
 }
 
-// Shades a hit surface, accumulates incoming irradiance at the hit into SHaRC,
+// Shades a hit surface (direct sun + 1-tap LightGrid + multi-bounce SHaRC query)
 // and returns outgoing bounce radiance (plus emission) along the incoming ray.
-vec3 shadeAndCacheHit(
+// Does NOT accumulate into SHaRC at hitPosTlas: SHaRC strictly stores indirect-only
+// incoming irradiance at probe origins (avoiding self-feedback and mixed semantics).
+vec3 shadeHitOutgoing(
     vec3 originTlas,
     vec3 originCamRel,
     vec3 rayDir,
@@ -194,7 +193,14 @@ vec3 shadeAndCacheHit(
     bool insideVoxelWin = all(greaterThanEqual(hitWin, vec3(0.5))) && all(lessThan(hitWin, vec3(127.5)));
 
     vec4 ae = vec4(vec3(0.28, 0.32, 0.36), 0.0);
-    if (insideVoxelWin) {
+    bool isEntity = rtIsEntityHit(hit.customIndex);
+    float entityEmitScale = 0.0;
+    if (isEntity) {
+        vec3 entAlb;
+        bool entGlossy;
+        rtUnpackEntityPart(hit.customIndex, entAlb, entityEmitScale, entGlossy);
+        ae = vec4(entAlb, 0.0);
+    } else if (insideVoxelWin) {
         vec3 sampleBlockWin = clamp(hitWin - surfN * 0.08, vec3(0.0), vec3(127.999));
         ivec3 hitTexCoord = (ivec3(floor(sampleBlockWin)) + originMod) & 127;
         ae = texelFetch(voxelAlbedoEmit, hitTexCoord, 0);
@@ -223,10 +229,10 @@ vec3 shadeAndCacheHit(
             : max(dot(surfN, sunDir), 0.0);
         if (ndotl > 0.0) {
             float vis;
-            if (!insideVoxelWin || (rtFlags & RT_FLAG_FULL_SUN) != 0u) {
+            if (isEntity || !insideVoxelWin || (rtFlags & RT_FLAG_FULL_SUN) != 0u) {
                 vis = rtIsOccludedOpaque(
                     hitPosTlas + surfN * (insideVoxelWin ? 0.06 : 0.10),
-                    sunDir, insideVoxelWin ? 0.005 : 0.01, 192.0,
+                    sunDir, isEntity ? 0.02 : (insideVoxelWin ? 0.005 : 0.01), 192.0,
                     RT_MASK_SOLID | RT_MASK_LEAVES | RT_MASK_ENTITY) ? 0.0 : 1.0;
             } else {
                 vis = isPointLitInShadowMap(
@@ -248,13 +254,11 @@ vec3 shadeAndCacheHit(
     vec3 sharcRad;
     float sharcConf;
     if (sharcQuery(hitPosTlas, surfN, hitCamDist, sharcRad, sharcConf)) {
-        prevBounce = sharcRad * 0.80;
+        prevBounce = sharcRad * 0.85;
     }
 
     vec3 hitIncoming = sanitizeRgb(directSun + blockLight + prevBounce, 256.0);
-    sharcAccumulate(hitPosTlas, surfN, hitCamDist, hitIncoming);
-
-    vec3 emitGlow = ae.rgb * (ae.a * 2.5);
+    vec3 emitGlow = isEntity ? (ae.rgb * entityEmitScale) : (ae.rgb * (ae.a * 2.5));
     return sanitizeRgb(bounceReflectance(ae.rgb) * hitIncoming + emitGlow, 256.0);
 }
 
@@ -293,7 +297,7 @@ void main() {
         }
         vec4 nm = texelFetch(gNormalMat, px, 0);
         uint matId = unpackMatId(nm.a);
-        if (matId == 0u) {
+        if (matId == 0u || isEntityMat(matId)) {
             return;
         }
         vec3 N = (length(nm.rgb) > 0.001) ? normalize(nm.rgb) : vec3(0.0, 1.0, 0.0);
@@ -311,13 +315,15 @@ void main() {
         vec3 incomingRad;
         if (rtTraceDetailedOpaque(originTlas, rayDir, 0.002, 256.0,
                 RT_MASK_SOLID | RT_MASK_LEAVES | RT_MASK_ENTITY, hit)) {
-            incomingRad = shadeAndCacheHit(originTlas, originCamRel, rayDir, hit, dimMode, rtFlags, rng);
+            incomingRad = shadeHitOutgoing(originTlas, originCamRel, rayDir, hit, dimMode, rtFlags, rng);
         } else {
             incomingRad = evalSkyMissRadiance(originTlas, rayDir, dimMode);
         }
         sharcAccumulate(camRelPos + params.tlasCamOffset.xyz, N, camDist, sanitizeRgb(incomingRad, 256.0));
     } else {
         // World/distant stratified probes (2,048 probes/frame on an 8..180m camera ring).
+        // Trace 1st ray to surface P1, then a cosine-hemisphere bounce from P1 to P2 (or sky)
+        // so SHaRC accumulates indirect-only incoming irradiance at P1 (matching screen probes).
         float uPhi = (float(gid.x) + nextRand(rng)) * (1.0 / 64.0);
         float uR = (float(gid.y - 32) + nextRand(rng)) * (1.0 / 32.0);
         float phi = 6.2831853 * uPhi;
@@ -331,10 +337,30 @@ void main() {
         float cosT = sqrt(max(0.0, 1.0 - sinT * sinT));
         vec3 rayDir = normalize(vec3(cos(dirPhi) * cosT, sinT, sin(dirPhi) * cosT));
 
-        RtHitInfo hit;
+        RtHitInfo hit1;
         if (rtTraceDetailedOpaque(originTlas, rayDir, 0.05, 256.0,
-                RT_MASK_SOLID | RT_MASK_LEAVES | RT_MASK_ENTITY, hit)) {
-            shadeAndCacheHit(originTlas, originCamRel, rayDir, hit, dimMode, rtFlags, rng);
+                RT_MASK_SOLID | RT_MASK_LEAVES | RT_MASK_ENTITY, hit1)) {
+            if (rtIsEntityHit(hit1.customIndex)) {
+                return;
+            }
+            vec3 p1CamRel = originCamRel + rayDir * hit1.hitT;
+            vec3 p1Tlas = originTlas + rayDir * hit1.hitT;
+            vec3 n1 = hit1.normal;
+            float p1CamDist = length(p1CamRel);
+            vec3 bounceOriginCamRel = p1CamRel + n1 * max(0.03, p1CamDist * 0.0015);
+            vec3 bounceOriginTlas = bounceOriginCamRel + params.tlasCamOffset.xyz;
+            vec3 bounceDir = sampleCosineHemisphere(n1, nextRand(rng), nextRand(rng));
+
+            RtHitInfo hit2;
+            vec3 indirectAtP1;
+            if (rtTraceDetailedOpaque(bounceOriginTlas, bounceDir, 0.005, 192.0,
+                    RT_MASK_SOLID | RT_MASK_LEAVES | RT_MASK_ENTITY, hit2)) {
+                indirectAtP1 = shadeHitOutgoing(
+                        bounceOriginTlas, bounceOriginCamRel, bounceDir, hit2, dimMode, rtFlags, rng);
+            } else {
+                indirectAtP1 = evalSkyMissRadiance(bounceOriginTlas, bounceDir, dimMode);
+            }
+            sharcAccumulate(p1Tlas, n1, p1CamDist, sanitizeRgb(indirectAtP1, 256.0));
         }
     }
 #endif

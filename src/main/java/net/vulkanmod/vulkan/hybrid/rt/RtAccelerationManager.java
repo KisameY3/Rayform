@@ -6,9 +6,10 @@ import net.vulkanmod.render.chunk.build.UploadBuffer;
 import net.vulkanmod.render.vertex.TerrainRenderType;
 import net.vulkanmod.vulkan.GpuPassProfiler;
 import net.vulkanmod.vulkan.device.DeviceManager;
+import net.vulkanmod.vulkan.hybrid.EntityPartProxyCollector;
 import net.vulkanmod.vulkan.hybrid.HybridConfig;
-import net.vulkanmod.vulkan.hybrid.ShadowMap;
 import net.vulkanmod.vulkan.memory.buffer.StorageBuffer;
+import org.lwjgl.system.MemoryStack;
 import org.lwjgl.vulkan.VkCommandBuffer;
 
 import java.util.Arrays;
@@ -30,6 +31,7 @@ public final class RtAccelerationManager {
 
     private boolean active = false;
     private boolean sharcRuntimeActive = false;
+    private boolean pendingAsReadBarrier = false;
     private boolean tlasAnchorInitialized = false;
     private double tlasAnchorX = 0.0;
     private double tlasAnchorY = 0.0;
@@ -81,6 +83,7 @@ public final class RtAccelerationManager {
         this.coloredGlassBuffer.clear();
         this.sectionVertexMetaBuffer.clearAll();
         this.tlasBuilder.resetAnchor();
+        this.pendingAsReadBarrier = false;
         this.tlasAnchorInitialized = false;
         this.tlasAnchorX = 0.0;
         this.tlasAnchorY = 0.0;
@@ -91,6 +94,7 @@ public final class RtAccelerationManager {
     public void cleanUp() {
         this.active = false;
         this.sharcRuntimeActive = false;
+        this.pendingAsReadBarrier = false;
         this.tlasAnchorInitialized = false;
         this.tlasAnchorX = 0.0;
         this.tlasAnchorY = 0.0;
@@ -233,14 +237,17 @@ public final class RtAccelerationManager {
         this.blasPool.removeAreaEntries(areaIndex, this::releaseMetaSlot);
     }
 
-    public void update(
+    /**
+     * Phase 1 (pre-{@code GBUFFER}): builds dirty terrain BLASes and syncs {@link SectionVertexMetaBuffer}.
+     * Bracketed under {@link GpuPassProfiler.Pass#RT_AS_BUILD} so {@code GBUFFER} overlaps cleanly.
+     */
+    public void updateBlas(
             VkCommandBuffer cmd,
             int frameIndex,
             ClientLevel level,
             double camX,
             double camY,
-            double camZ,
-            ShadowMap shadowMap
+            double camZ
     ) {
         if (!this.active || cmd == null) {
             return;
@@ -254,18 +261,55 @@ public final class RtAccelerationManager {
 
         GpuPassProfiler.beginCurrentPass(GpuPassProfiler.Pass.RT_AS_BUILD);
         try {
-            this.blasPool.processQueue(cmd, frameIndex, camX, camY, camZ);
+            boolean blasBuiltOnGraphics = this.blasPool.processQueue(cmd, frameIndex, camX, camY, camZ);
             this.sectionVertexMetaBuffer.syncToFrame(frameIndex);
-            int proxyCount = shadowMap != null ? shadowMap.getProxyCount() : 0;
-            long proxyPtr = shadowMap != null ? shadowMap.getProxyDataPtr() : 0L;
-            this.tlasBuilder.build(cmd, frameIndex, this.blasPool, camX, camY, camZ, proxyCount, proxyPtr);
-            this.tlasAnchorX = Math.rint((camX - this.tlasBuilder.getCamOffsetX()) / TlasBuilder.ANCHOR_SNAP_BLOCKS) * TlasBuilder.ANCHOR_SNAP_BLOCKS;
-            this.tlasAnchorY = Math.rint((camY - this.tlasBuilder.getCamOffsetY()) / TlasBuilder.ANCHOR_SNAP_BLOCKS) * TlasBuilder.ANCHOR_SNAP_BLOCKS;
-            this.tlasAnchorZ = Math.rint((camZ - this.tlasBuilder.getCamOffsetZ()) / TlasBuilder.ANCHOR_SNAP_BLOCKS) * TlasBuilder.ANCHOR_SNAP_BLOCKS;
-            this.tlasAnchorInitialized = true;
+            if (blasBuiltOnGraphics) {
+                this.pendingAsReadBarrier = true;
+            }
         } finally {
             GpuPassProfiler.endCurrentPass(GpuPassProfiler.Pass.RT_AS_BUILD);
         }
+    }
+
+    /**
+     * Phase 2 (post-{@code GBUFFER}, pre-{@code ATMO_LUTS}): builds the 0-lag per-frame TLAS
+     * incorporating articulated {@code ModelPart} OBBs captured during {@code GBUFFER} plus
+     * first-person player and offscreen fallbacks. Overlaps with {@code ATMO_LUTS} and synchronizes
+     * at the existing {@link #recordPendingAsReadBarrier} right before Window A.
+     */
+    public void buildTlas(
+            VkCommandBuffer cmd,
+            int frameIndex,
+            EntityPartProxyCollector proxyCollector,
+            double camX,
+            double camY,
+            double camZ
+    ) {
+        if (!this.active || cmd == null) {
+            return;
+        }
+        // SectionBlasPool.recordBatch already emits barrierAsBuildToCompaction (AS_BUILD_WRITE -> AS_BUILD_READ)
+        // whenever any BLAS was built or compacted on the graphics queue.
+        boolean tlasBuilt = this.tlasBuilder.build(cmd, frameIndex, this.blasPool, camX, camY, camZ, proxyCollector);
+        if (tlasBuilt) {
+            this.pendingAsReadBarrier = true;
+        }
+        this.tlasAnchorX = Math.rint((camX - this.tlasBuilder.getCamOffsetX()) / TlasBuilder.ANCHOR_SNAP_BLOCKS) * TlasBuilder.ANCHOR_SNAP_BLOCKS;
+        this.tlasAnchorY = Math.rint((camY - this.tlasBuilder.getCamOffsetY()) / TlasBuilder.ANCHOR_SNAP_BLOCKS) * TlasBuilder.ANCHOR_SNAP_BLOCKS;
+        this.tlasAnchorZ = Math.rint((camZ - this.tlasBuilder.getCamOffsetZ()) / TlasBuilder.ANCHOR_SNAP_BLOCKS) * TlasBuilder.ANCHOR_SNAP_BLOCKS;
+        this.tlasAnchorInitialized = true;
+    }
+
+    /**
+     * Emits the deferred {@code AS_BUILD -> COMPUTE | FRAGMENT} memory barrier right before Window A
+     * so {@code GBUFFER} fragment shaders do not stall on {@code RT_AS_BUILD}.
+     */
+    public void recordPendingAsReadBarrier(MemoryStack stack, VkCommandBuffer cmd) {
+        if (!this.pendingAsReadBarrier || cmd == null) {
+            return;
+        }
+        RtBufferUtil.barrierAsBuildToRead(stack, cmd);
+        this.pendingAsReadBarrier = false;
     }
 
     public boolean isActive() {
@@ -320,7 +364,7 @@ public final class RtAccelerationManager {
         if (HybridConfig.useRtPositionFetch()) {
             flags |= RtBufferUtil.RT_FLAG_POSITION_FETCH;
         }
-        if (this.coloredGlassBuffer.hasAnyGlass()) {
+        if (this.tlasBuilder.hasNearbyColoredGlass()) {
             flags |= RtBufferUtil.RT_FLAG_HAS_COLORED_GLASS;
         }
         if (HybridConfig.useRtOmm()) {

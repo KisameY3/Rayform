@@ -6,12 +6,15 @@ import net.fabricmc.fabric.api.renderer.v1.render.ItemRenderTypeGetter;
 import net.minecraft.client.renderer.OrderedSubmitNodeCollector;
 import net.minecraft.client.renderer.SubmitNodeCollection;
 import net.minecraft.client.renderer.block.model.BakedQuad;
+import net.minecraft.client.renderer.entity.state.EntityRenderState;
 import net.minecraft.client.renderer.item.ItemStackRenderState;
 import net.minecraft.client.renderer.rendertype.RenderType;
 import net.minecraft.world.item.ItemDisplayContext;
 import net.vulkanmod.render.chunk.build.frapi.accessor.AccessBatchingRenderCommandQueue;
 import net.vulkanmod.render.chunk.build.frapi.accessor.AccessRenderCommandQueue;
 import net.vulkanmod.render.chunk.build.frapi.render.MeshItemCommand;
+import net.vulkanmod.vulkan.Renderer;
+import net.vulkanmod.vulkan.hybrid.HybridConfig;
 import org.jspecify.annotations.Nullable;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
@@ -28,6 +31,16 @@ abstract class SubmitNodeCollectionMixin implements OrderedSubmitNodeCollector, 
     @Shadow private boolean wasUsed;
 
     @Unique private final List<MeshItemCommand> meshItemCommands = new ArrayList<>();
+
+    @Inject(method = "submitShadow", at = @At("HEAD"), cancellable = true)
+    private void hybridSkipVanillaShadow(PoseStack poseStack, float radius, List<EntityRenderState.ShadowPiece> pieces, CallbackInfo ci) {
+        if (HybridConfig.ENABLED) {
+            Renderer renderer = Renderer.getInstance();
+            if (renderer != null && renderer.isHybridWorldPassActive()) {
+                ci.cancel();
+            }
+        }
+    }
 
     @Inject(method = "clear()V", at = @At("RETURN"))
     public void clear(CallbackInfo ci) {
