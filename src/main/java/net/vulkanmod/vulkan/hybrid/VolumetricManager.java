@@ -96,6 +96,7 @@ public class VolumetricManager {
     private PerFrameParamBuffer paramsBuffers;
     private final ParamWriter paramWriter = new ParamWriter();
     private FrameLightingContext frameContext;
+    private RtAccelerationManager frameRtManager;
     private BlockFogManager blockFog;
 
     // Pre-allocated Beer Shadow Map ortho state (camera-relative, XZ snapped to 64m)
@@ -171,6 +172,7 @@ public class VolumetricManager {
     private ImageDescriptor fBeerShadowDesc;
     private ImageDescriptor fSkyCloudEnvDesc;
     private StorageBufferDescriptor fAtmoParamsDesc;
+    private StorageBufferDescriptor fEntityCapsulesDesc;
     private boolean froxelPipelineRtEnabled = false;
 
     // froxel_raymarch.comp
@@ -204,6 +206,7 @@ public class VolumetricManager {
     private ImageDescriptor mOutMotionDesc;
     private ImageDescriptor mCloudMetaDesc;
     private StorageBufferDescriptor mWeatherParamsDesc;
+    private StorageBufferDescriptor mEntityCapsulesDesc;
     private ImageDescriptor mOutHdrDesc;
 
     // Pre-allocated zero-alloc barrier batches
@@ -449,6 +452,7 @@ public class VolumetricManager {
         this.mOutMotionDesc = new ImageDescriptor(21, "image2D", "outMotion", VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
         this.mCloudMetaDesc = new ImageDescriptor(22, "sampler2D", "cloudMeta", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
         this.mWeatherParamsDesc = new StorageBufferDescriptor(23, "WeatherParams", VK_SHADER_STAGE_COMPUTE_BIT);
+        this.mEntityCapsulesDesc = new StorageBufferDescriptor(24, "EntityCapsulesBuf", VK_SHADER_STAGE_COMPUTE_BIT);
         this.mOutHdrDesc = new ImageDescriptor(10, "image2D", "outHdrColor", VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
 
         this.compositePipeline = ComputePipeline.builder("volumetric_composite")
@@ -476,6 +480,7 @@ public class VolumetricManager {
                 .addImageDescriptor(this.mOutMotionDesc)
                 .addImageDescriptor(this.mCloudMetaDesc)
                 .addStorageBuffer(this.mWeatherParamsDesc)
+                .addStorageBuffer(this.mEntityCapsulesDesc)
                 .addImageDescriptor(this.mOutHdrDesc)
                 .build();
     }
@@ -494,6 +499,7 @@ public class VolumetricManager {
         this.fBeerShadowDesc = new ImageDescriptor(7, "sampler2D", "beerShadowMap", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
         this.fSkyCloudEnvDesc = new ImageDescriptor(8, "sampler2D", "skyCloudEnvLUT", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
         this.fAtmoParamsDesc = new StorageBufferDescriptor(9, "AtmosphereParams", VK_SHADER_STAGE_COMPUTE_BIT);
+        this.fEntityCapsulesDesc = new StorageBufferDescriptor(10, "EntityCapsulesBuf", VK_SHADER_STAGE_COMPUTE_BIT);
 
         ComputePipeline.Builder builder = ComputePipeline.builder("froxel_inject")
                 .setShaderResource("/assets/vulkanmod/shaders/hybrid/froxel_inject.comp")
@@ -505,7 +511,8 @@ public class VolumetricManager {
                 .addImageDescriptor(this.fShadowFarDesc)
                 .addImageDescriptor(this.fBeerShadowDesc)
                 .addImageDescriptor(this.fSkyCloudEnvDesc)
-                .addStorageBuffer(this.fAtmoParamsDesc);
+                .addStorageBuffer(this.fAtmoParamsDesc)
+                .addStorageBuffer(this.fEntityCapsulesDesc);
         if (useRt) {
             this.fTlasDesc = new AccelerationStructureDescriptor(6, "tlas", VK_SHADER_STAGE_COMPUTE_BIT);
             builder.addAccelerationStructure(this.fTlasDesc);
@@ -666,6 +673,7 @@ public class VolumetricManager {
         if (paramsBuf == null || shadowMap == null || voxelWorld == null || lightGrid == null) {
             return false;
         }
+        this.frameRtManager = rtManager;
 
         Minecraft mc = Minecraft.getInstance();
         int dimMode;
@@ -800,6 +808,17 @@ public class VolumetricManager {
             WeatherSimulationManager weatherMgr,
             AtmosphereManager atmoMgr
     ) {
+        dispatchCloudRaymarchWindowA(cmd, frameIndex, gbuffer, weatherMgr, atmoMgr, null);
+    }
+
+    public void dispatchCloudRaymarchWindowA(
+            VkCommandBuffer cmd,
+            int frameIndex,
+            MrtGbuffer gbuffer,
+            WeatherSimulationManager weatherMgr,
+            AtmosphereManager atmoMgr,
+            VulkanImage beerShadowImg
+    ) {
         if (this.cloudRaymarchPipeline == null || gbuffer == null
                 || weatherMgr == null || !weatherMgr.isReady()
                 || atmoMgr == null || !atmoMgr.isReady()) {
@@ -812,9 +831,11 @@ public class VolumetricManager {
             return;
         }
 
-        VulkanImage bsmImg = (this.bsmActive && this.beerShadowMap != null)
-                ? this.beerShadowMap
-                : atmoMgr.getDummyWhiteBsm();
+        VulkanImage bsmImg = (beerShadowImg != null)
+                ? beerShadowImg
+                : ((this.bsmActive && this.beerShadowMap != null)
+                        ? this.beerShadowMap
+                        : atmoMgr.getDummyWhiteBsm());
 
         this.crVolParamsDesc.setBuffer(volBuf);
         this.crAtmoParamsDesc.setBuffer(atmoBuf);
@@ -909,14 +930,45 @@ public class VolumetricManager {
             RtAccelerationManager rtManager,
             AtmosphereManager atmoMgr
     ) {
+        VulkanImage fallbackBsm = (this.bsmActive && this.beerShadowMap != null)
+                ? this.beerShadowMap
+                : (atmoMgr != null ? atmoMgr.getDummyWhiteBsm() : null);
+        dispatchFroxelInject(cmd, frameIndex, shadowMap, voxelWorld, rtManager, atmoMgr, fallbackBsm);
+    }
+
+    public void dispatchFroxelInject(
+            VkCommandBuffer cmd,
+            int frameIndex,
+            ShadowMap shadowMap,
+            VoxelWorldManager voxelWorld,
+            RtAccelerationManager rtManager,
+            AtmosphereManager atmoMgr,
+            VulkanImage beerShadowImg
+    ) {
+        dispatchFroxelInject(cmd, frameIndex, shadowMap, voxelWorld, rtManager, atmoMgr, beerShadowImg, null);
+    }
+
+    public void dispatchFroxelInject(
+            VkCommandBuffer cmd,
+            int frameIndex,
+            ShadowMap shadowMap,
+            VoxelWorldManager voxelWorld,
+            RtAccelerationManager rtManager,
+            AtmosphereManager atmoMgr,
+            VulkanImage beerShadowImg,
+            StorageBuffer entityCapsulesBuf
+    ) {
+        this.frameRtManager = rtManager;
         StorageBuffer paramsBuf = this.paramsBuffers != null ? this.paramsBuffers.get(frameIndex) : null;
         if (paramsBuf == null || shadowMap == null || voxelWorld == null) {
             return;
         }
         int prevPing = 1 - this.ping;
-        VulkanImage bsmImg = (this.beerShadowMap != null)
-                ? this.beerShadowMap
-                : (atmoMgr != null ? atmoMgr.getDummyWhiteBsm() : getOrCreateDummyWhite2D(cmd));
+        VulkanImage bsmImg = (beerShadowImg != null)
+                ? beerShadowImg
+                : (atmoMgr != null && atmoMgr.getDummyWhiteBsm() != null
+                        ? atmoMgr.getDummyWhiteBsm()
+                        : getOrCreateDummyWhite2D(cmd));
         VulkanImage skyEnvImg = (atmoMgr != null && atmoMgr.getSkyCloudEnvLUT() != null)
                 ? atmoMgr.getSkyCloudEnvLUT()
                 : getOrCreateDummyWhite2D(cmd);
@@ -933,9 +985,13 @@ public class VolumetricManager {
         this.fBeerShadowDesc.setImage(bsmImg);
         this.fSkyCloudEnvDesc.setImage(skyEnvImg);
         this.fAtmoParamsDesc.setBuffer(atmoBuf);
+        this.fEntityCapsulesDesc.setBuffer(entityCapsulesBuf != null ? entityCapsulesBuf : paramsBuf);
         if (this.fTlasDesc != null) {
             long tlasHandle = rtManager != null ? rtManager.getCurrentTlasHandle(frameIndex) : VK_NULL_HANDLE;
             long tlasGen = rtManager != null ? rtManager.getCurrentTlasGeneration(frameIndex) : 0L;
+            if (tlasHandle == VK_NULL_HANDLE) {
+                return;
+            }
             this.fTlasDesc.setAccelerationStructure(tlasHandle, tlasGen);
         }
 
@@ -949,6 +1005,7 @@ public class VolumetricManager {
             LightGridManager lightGrid,
             RtAccelerationManager rtManager
     ) {
+        this.frameRtManager = rtManager;
         StorageBuffer paramsBuf = this.paramsBuffers != null ? this.paramsBuffers.get(frameIndex) : null;
         if (this.blockFog != null && this.blockFog.isVolumeActive() && paramsBuf != null) {
             this.blockFog.dispatchVolumeUpdate(cmd, frameIndex, paramsBuf, voxelWorld, lightGrid, rtManager);
@@ -994,10 +1051,46 @@ public class VolumetricManager {
             VoxelWorldManager voxelWorld,
             AtmosphereManager atmoMgr
     ) {
+        VulkanImage fallbackBsm = (this.bsmActive && this.beerShadowMap != null)
+                ? this.beerShadowMap
+                : (atmoMgr != null ? atmoMgr.getDummyWhiteBsm() : null);
+        dispatchBlockFogHalfMarch(cmd, frameIndex, gbuffer, shadowMap, voxelWorld, atmoMgr, fallbackBsm);
+    }
+
+    public void dispatchBlockFogHalfMarch(
+            VkCommandBuffer cmd,
+            int frameIndex,
+            MrtGbuffer gbuffer,
+            ShadowMap shadowMap,
+            VoxelWorldManager voxelWorld,
+            AtmosphereManager atmoMgr,
+            VulkanImage beerShadowImg
+    ) {
+        dispatchBlockFogHalfMarch(cmd, frameIndex, gbuffer, shadowMap, voxelWorld, atmoMgr, beerShadowImg, null);
+    }
+
+    public void dispatchBlockFogHalfMarch(
+            VkCommandBuffer cmd,
+            int frameIndex,
+            MrtGbuffer gbuffer,
+            ShadowMap shadowMap,
+            VoxelWorldManager voxelWorld,
+            AtmosphereManager atmoMgr,
+            VulkanImage beerShadowImg,
+            StorageBuffer dynLightsBuf
+    ) {
         StorageBuffer paramsBuf = this.paramsBuffers != null ? this.paramsBuffers.get(frameIndex) : null;
         if (this.blockFog != null && this.blockFog.isMarchReady() && paramsBuf != null) {
+            VulkanImage bsmImg = (beerShadowImg != null)
+                    ? beerShadowImg
+                    : (atmoMgr != null && atmoMgr.getDummyWhiteBsm() != null
+                            ? atmoMgr.getDummyWhiteBsm()
+                            : getOrCreateDummyWhite2D(cmd));
+            // Pass null as fallbackVolume3D so BlockFogManager binds its pre-cleared 1x1x1 dummyVolume3D
+            // (in SHADER_READ_ONLY_OPTIMAL) instead of froxelAccum (being written in Window B).
             this.blockFog.dispatchHalfMarch(
-                    cmd, frameIndex, paramsBuf, gbuffer, shadowMap, this.froxelAccum, voxelWorld, atmoMgr, this.beerShadowMap);
+                    cmd, frameIndex, paramsBuf, gbuffer, shadowMap, null, voxelWorld, atmoMgr, bsmImg,
+                    this.frameRtManager, dynLightsBuf);
         }
     }
 
@@ -1040,6 +1133,24 @@ public class VolumetricManager {
             StorageBuffer rippleGridBuf,
             AtmosphereManager atmosphereManager,
             WeatherSimulationManager weatherMgr
+    ) {
+        dispatchComposite(cmd, frameIndex, gbuffer, directLight, svgf, voxelWorld,
+                depthR32f, specularHalf, rippleGridBuf, atmosphereManager, weatherMgr, null);
+    }
+
+    public void dispatchComposite(
+            VkCommandBuffer cmd,
+            int frameIndex,
+            MrtGbuffer gbuffer,
+            DirectLightManager directLight,
+            SvgfDenoiserManager svgf,
+            VoxelWorldManager voxelWorld,
+            VulkanImage depthR32f,
+            VulkanImage specularHalf,
+            StorageBuffer rippleGridBuf,
+            AtmosphereManager atmosphereManager,
+            WeatherSimulationManager weatherMgr,
+            StorageBuffer entityCapsulesBuf
     ) {
         StorageBuffer paramsBuf = this.paramsBuffers != null ? this.paramsBuffers.get(frameIndex) : null;
         if (paramsBuf == null || gbuffer == null || directLight == null || svgf == null || voxelWorld == null
@@ -1098,6 +1209,7 @@ public class VolumetricManager {
             this.mOutMotionDesc.setImage(motionOut);
             this.mCloudMetaDesc.setImage(outCloudMeta);
             this.mWeatherParamsDesc.setBuffer(weatherParamsBuf);
+            this.mEntityCapsulesDesc.setBuffer(entityCapsulesBuf != null ? entityCapsulesBuf : paramsBuf);
             this.mOutHdrDesc.setImage(this.hdrColor);
 
             int fullGx = HybridResourceUtil.divUp(this.renderWidth, 8);
@@ -1382,6 +1494,7 @@ public class VolumetricManager {
         this.dummyMotionOut = HybridResourceUtil.freeImage(this.dummyMotionOut);
         this.dummyWhite2D = HybridResourceUtil.freeImage(this.dummyWhite2D);
         this.dummyWhite2DCleared = false;
+        this.frameRtManager = null;
     }
 
     public VulkanImage getHdrColor() {
@@ -1476,9 +1589,15 @@ public class VolumetricManager {
     }
 
     public VulkanImage getBlockFogVolume() {
-        return (this.blockFog != null && this.blockFog.isVolumeActive())
-                ? this.blockFog.getVolume()
-                : this.froxelAccum;
+        if (this.blockFog != null) {
+            if (this.blockFog.isVolumeActive()) {
+                return this.blockFog.getVolume();
+            }
+            if (this.blockFog.getDummyVolume3D() != null) {
+                return this.blockFog.getDummyVolume3D();
+            }
+        }
+        return this.froxelAccum;
     }
 
     public boolean isBlockFogVolumeActive() {

@@ -87,6 +87,7 @@ public class TranslucentPassManager {
     private StorageBufferDescriptor lightGridDesc;
     private StorageBufferDescriptor sectionMetaDesc;
     private StorageBufferDescriptor rippleGridDesc;
+    private StorageBufferDescriptor dynLightsDesc;
     private AccelerationStructureDescriptor tlasDesc;
     private boolean pipelineRtEnabled = false;
     private boolean pipelinePosFetchEnabled = false;
@@ -183,6 +184,7 @@ public class TranslucentPassManager {
         this.lightsDesc = new StorageBufferDescriptor(9, "EmissiveLightsBuf", VK_SHADER_STAGE_FRAGMENT_BIT);
         this.lightGridDesc = new StorageBufferDescriptor(10, "LightGridBuf", VK_SHADER_STAGE_FRAGMENT_BIT);
         this.rippleGridDesc = new StorageBufferDescriptor(19, "RainRippleGridBuf", VK_SHADER_STAGE_FRAGMENT_BIT);
+        this.dynLightsDesc = new StorageBufferDescriptor(23, "DynamicLightsBuf", VK_SHADER_STAGE_FRAGMENT_BIT);
         boolean useRt = HybridConfig.isRtActive();
         boolean usePosFetch = useRt && HybridConfig.useRtPositionFetch();
         this.pipelineRtEnabled = useRt;
@@ -198,12 +200,12 @@ public class TranslucentPassManager {
                     "HYBRID_USE_RT", "1",
                     "HYBRID_RT_POSITION_FETCH", usePosFetch ? "1" : "0"
             );
-            ssbos = new StorageBufferDescriptor[]{this.lightsDesc, this.lightGridDesc, this.sectionMetaDesc, this.rippleGridDesc};
+            ssbos = new StorageBufferDescriptor[]{this.lightsDesc, this.lightGridDesc, this.sectionMetaDesc, this.rippleGridDesc, this.dynLightsDesc};
         } else {
             this.tlasDesc = null;
             this.sectionMetaDesc = null;
             defines = Map.of("HYBRID_USE_RT", "0", "HYBRID_RT_POSITION_FETCH", "0");
-            ssbos = new StorageBufferDescriptor[]{this.lightsDesc, this.lightGridDesc, this.rippleGridDesc};
+            ssbos = new StorageBufferDescriptor[]{this.lightsDesc, this.lightGridDesc, this.rippleGridDesc, this.dynLightsDesc};
         }
 
         this.translucentPipeline = PipelineManager.createHybridPipeline(
@@ -319,6 +321,42 @@ public class TranslucentPassManager {
             AtmosphereManager atmosphereManager,
             VulkanImage beerShadowMap
     ) {
+        render(cmd, frameIndex, gbuffer, hdrColor, froxelAccum, blockFogHalf, blockFogVolume,
+                blockFogAnchorX, blockFogAnchorY, blockFogAnchorZ, blockFogVolumeActive,
+                voxelWorld, shadowMap, giManager, lightGrid, rtManager,
+                modelView, projection, camX, camY, camZ, timeSec, eyeSkyLight,
+                rippleGridBuf, rippleGridActive, rainLevel, atmosphereManager, beerShadowMap, null);
+    }
+
+    public void render(
+            VkCommandBuffer cmd,
+            int frameIndex,
+            MrtGbuffer gbuffer,
+            VulkanImage hdrColor,
+            VulkanImage froxelAccum,
+            VulkanImage blockFogHalf,
+            VulkanImage blockFogVolume,
+            float blockFogAnchorX,
+            float blockFogAnchorY,
+            float blockFogAnchorZ,
+            boolean blockFogVolumeActive,
+            VoxelWorldManager voxelWorld,
+            ShadowMap shadowMap,
+            GiManager giManager,
+            LightGridManager lightGrid,
+            RtAccelerationManager rtManager,
+            Matrix4f modelView,
+            Matrix4f projection,
+            double camX, double camY, double camZ,
+            float timeSec,
+            float eyeSkyLight,
+            StorageBuffer rippleGridBuf,
+            boolean rippleGridActive,
+            float rainLevel,
+            AtmosphereManager atmosphereManager,
+            VulkanImage beerShadowMap,
+            StorageBuffer dynLightsBuf
+    ) {
         if (!DeviceManager.dualSrcBlendSupported) {
             if (!this.warnedNoDualSrc) {
                 this.warnedNoDualSrc = true;
@@ -370,7 +408,7 @@ public class TranslucentPassManager {
             boolean prevDyn = renderer.isDynamicRenderingActive();
             beginHdrTranslucentRendering(stack, cmd, hdrColor, gbuffer.getDepth());
             try {
-                bindTranslucentTexturesAndSsbos(frameIndex, gbuffer, froxelAccum, blockFogHalf, blockFogVolume, voxelWorld, shadowMap, giManager, lightGrid, rtManager, rippleGridBuf, atmosphereManager, beerShadowMap, atlasTexView, atlasImg);
+                bindTranslucentTexturesAndSsbos(frameIndex, gbuffer, froxelAccum, blockFogHalf, blockFogVolume, voxelWorld, shadowMap, giManager, lightGrid, rtManager, rippleGridBuf, dynLightsBuf, atmosphereManager, beerShadowMap, atlasTexView, atlasImg);
                 drawTranslucentGeometry(worldRenderer, camX, camY, camZ, modelView, projection);
             } finally {
                 try {
@@ -425,6 +463,7 @@ public class TranslucentPassManager {
             LightGridManager lightGrid,
             RtAccelerationManager rtManager,
             StorageBuffer rippleGridBuf,
+            StorageBuffer dynLightsBuf,
             AtmosphereManager atmosphereManager,
             VulkanImage beerShadowMap,
             com.mojang.blaze3d.textures.GpuTextureView atlasTexView,
@@ -433,6 +472,7 @@ public class TranslucentPassManager {
         this.lightsDesc.setBuffer(lightGrid.getActiveEmissiveLightsBuffer(frameIndex));
         this.lightGridDesc.setBuffer(lightGrid.getLightGridBuffer());
         this.rippleGridDesc.setBuffer(rippleGridBuf != null ? rippleGridBuf : lightGrid.getLightGridBuffer());
+        this.dynLightsDesc.setBuffer(dynLightsBuf != null ? dynLightsBuf : lightGrid.getLightGridBuffer());
         if (this.tlasDesc != null) {
             long tlasHandle = rtManager != null ? rtManager.getCurrentTlasHandle(frameIndex) : VK_NULL_HANDLE;
             long tlasGen = rtManager != null ? rtManager.getCurrentTlasGeneration(frameIndex) : 0L;

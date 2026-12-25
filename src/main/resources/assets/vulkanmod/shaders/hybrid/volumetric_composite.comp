@@ -9,6 +9,8 @@
 #include "hybrid/params.glsl"
 #define RAIN_RIPPLE_READ_BINDING 14
 #include "hybrid/rain_ripples.glsl"
+#define HYBRID_ENTITY_CAPSULES_BINDING 24
+#include "hybrid/entity_lighting.glsl"
 
 layout (local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
@@ -92,13 +94,15 @@ vec3 sampleBlockFogUpsampled(ivec2 px, float worldDist, bool isSky) {
                         : exp(-depthDiff * 2.2);
                 weightedSum += s.rgb * (bilinear * depthWeight);
                 wSum += bilinear * depthWeight;
-                float ratio = clamp(refDist / max(s.a, 0.20), 0.0, 1.0);
-                scaledSum += (s.rgb * ratio) * bilinear;
-                scaledWeight += bilinear;
+                if (s.a <= refDist + 0.75) {
+                    float ratio = clamp(refDist / max(s.a, 0.20), 0.0, 1.0);
+                    scaledSum += (s.rgb * ratio) * bilinear;
+                    scaledWeight += bilinear;
+                }
             }
         }
     }
-    vec3 scaled = scaledSum / max(scaledWeight, 1e-6);
+    vec3 scaled = (scaledWeight > 1e-4) ? (scaledSum / scaledWeight) : vec3(0.0);
     if (isSky) {
         return (wSum > 1e-3) ? (weightedSum / wSum) : scaled;
     }
@@ -259,6 +263,7 @@ vec2 selectCloudWorldWindXZ(vec3 cloudCamRel, float hitKm) {
 // Depth/normal/material-aware 2x2 upsample of half-res denoised specular reflections.
 vec4 sampleSpecularUpsampledAt(
     vec2 uv,
+    ivec2 pxPhase,
     float centerDepth,
     vec3 centerN,
     uint centerMatId,
@@ -283,41 +288,23 @@ vec4 sampleSpecularUpsampledAt(
                 continue;
             }
 
-            ivec2 bestFull = clamp(tap * 2, ivec2(0), renderMax);
-            float bestDepth = texelFetch(gDepth, bestFull, 0).r;
-            vec4 bestNm = texelFetch(gNormalMat, bestFull, 0);
-            bool bestMatMatch = (unpackMatId(bestNm.a) == centerMatId);
-            float bestDepthDiff = abs(bestDepth - centerDepth);
-            for (int sy = 0; sy < 2; ++sy) {
-                for (int sx = 0; sx < 2; ++sx) {
-                    if (sx == 0 && sy == 0) continue;
-                    ivec2 candPx = clamp(tap * 2 + ivec2(sx, sy), ivec2(0), renderMax);
-                    float candDepth = texelFetch(gDepth, candPx, 0).r;
-                    vec4 candNm = texelFetch(gNormalMat, candPx, 0);
-                    bool candMatMatch = (unpackMatId(candNm.a) == centerMatId);
-                    float candDepthDiff = abs(candDepth - centerDepth);
-                    if ((candMatMatch && !bestMatMatch)
-                            || (candMatMatch == bestMatMatch && candDepthDiff < bestDepthDiff)) {
-                        bestFull = candPx;
-                        bestDepth = candDepth;
-                        bestNm = candNm;
-                        bestMatMatch = candMatMatch;
-                        bestDepthDiff = candDepthDiff;
-                    }
-                }
-            }
+            ivec2 subPx = clamp(tap * 2 + pxPhase, ivec2(0), renderMax);
+            float tapDepth = texelFetch(gDepth, subPx, 0).r;
+            vec4 tapNm = texelFetch(gNormalMat, subPx, 0);
+            bool tapMatMatch = (unpackMatId(tapNm.a) == centerMatId);
+            float tapDepthDiff = abs(tapDepth - centerDepth);
 
-            vec3 sN = bestNm.rgb;
+            vec3 sN = tapNm.rgb;
             float sNLen = length(sN);
             sN = (sNLen > 0.001) ? (sN / sNLen) : centerN;
 
             float bilinear = ((dx == 0) ? (1.0 - f.x) : f.x) * ((dy == 0) ? (1.0 - f.y) : f.y);
-            float relDepth = bestDepthDiff / depthScale;
+            float relDepth = tapDepthDiff / depthScale;
             float wDepth = exp(-relDepth * 6.0);
-            if (!bestMatMatch) {
+            if (!tapMatMatch) {
                 wDepth *= (centerIsPuddle ? 0.15 : 0.35);
             }
-            float nd = max(dot(centerN, sN), 0.0);
+            float nd = clamp(dot(centerN, sN), 0.0, 1.0);
             float wNorm = nd * nd * nd * nd;
             float w = bilinear * wDepth * max(wNorm, 0.02);
             accum += s * w;
@@ -339,11 +326,12 @@ vec4 sampleSpecularUpsampled(
     vec2 renderSizeF = vec2(params.renderAndGiSize.xy);
     vec2 samplePx = clamp(vec2(px) + uvOffsetPx, vec2(0.0), renderSizeF - 1.0);
     vec2 uv = (samplePx + 0.5) / renderSizeF;
+    ivec2 pxPhase = px & 1;
     float wSum;
-    vec4 res = sampleSpecularUpsampledAt(uv, centerDepth, centerN, centerMatId, centerIsPuddle, wSum);
+    vec4 res = sampleSpecularUpsampledAt(uv, pxPhase, centerDepth, centerN, centerMatId, centerIsPuddle, wSum);
     if (wSum <= 1e-5 && dot(uvOffsetPx, uvOffsetPx) > 1e-4) {
         vec2 baseUV = (vec2(px) + 0.5) / renderSizeF;
-        res = sampleSpecularUpsampledAt(baseUV, centerDepth, centerN, centerMatId, centerIsPuddle, wSum);
+        res = sampleSpecularUpsampledAt(baseUV, pxPhase, centerDepth, centerN, centerMatId, centerIsPuddle, wSum);
     }
     return res;
 }
@@ -670,9 +658,7 @@ void main() {
         // Write exact unjittered sky/cloud motion vectors for FSR 3.1.4 & DLSS temporal stability.
         ivec2 motionOutSize = imageSize(outMotion);
         if (motionOutSize.x > 1 && px.x < motionOutSize.x && px.y < motionOutSize.y) {
-            vec3 unjitRayDir = (atmo.atmoFlagsAndFrame.x == 0)
-                    ? reconstructSkyRay(atmo.invCurrUnjitteredVP, uv)
-                    : rayDir;
+            vec3 unjitRayDir = reconstructSkyRay(atmo.invCurrUnjitteredVP, uv);
             vec4 prevClipSky = atmo.prevUnjitteredVP * vec4(unjitRayDir, 0.0);
             vec2 skyPrevUV = uv;
             if (prevClipSky.w > 1e-5 && !isnan(prevClipSky.w) && !isinf(prevClipSky.w)) {
@@ -738,7 +724,24 @@ void main() {
             } else if (dimMode == 2) {
                 ambientIrr += vec3(0.024, 0.020, 0.036) * mix(0.75, 1.15, clamp(N.y * 0.5 + 0.5, 0.0, 1.0));
             }
-            diffuseHdr = albedoLinear * (sun + denoised + ambientIrr);
+            float capVis = evalCapsuleIndirectVisibility(camRelPos, N, isEntityMat(matId));
+            // denoised holds SVGF(blockIrradiance + giDiffuse) while sun is already separate.
+            // Soften capsule AO when hardware RT already traces RT_MASK_ENTITY in GI/block shadows
+            // and gently damp on bright locally block-lit surfaces to prevent double-darkening.
+            bool rtActive = (uint(params.tlasCamOffset.w + 0.5) & 1u) != 0u;
+            float baseCapVis = mix(1.0, capVis, rtActive ? 0.45 : 0.85);
+            float denoisedLum = dot(denoised, vec3(0.2126, 0.7152, 0.0722));
+            float brightBlockDamp = 1.0 / (1.0 + max(denoisedLum - 0.8, 0.0) * 0.45);
+            float denoisedCapVis = mix(1.0, baseCapVis, brightBlockDamp);
+            denoised *= denoisedCapVis;
+            ambientIrr *= baseCapVis;
+            if (matId == SPEC_MAT_ENTITY_METAL) {
+                // direct_lighting.comp already attenuated sun & blockIrradiance by (1 - 0.75) for metallic entities;
+                // gently attenuate indirect GI/ambient to match metallic energy conservation without double-darkening.
+                diffuseHdr = albedoLinear * (sun + denoised * 0.45 + ambientIrr * 0.25);
+            } else {
+                diffuseHdr = albedoLinear * (sun + denoised + ambientIrr);
+            }
 
             if (!isUnderwater && fogMode < 2) {
                 float rainWetness = clamp(params.blockFogFrac.w, 0.0, 1.0);
@@ -820,12 +823,25 @@ void main() {
                 }
                 vec3 V = -rayDir;
                 vec3 sunDir = normalize(params.sunDirAndElev.xyz);
-                float sunVis = smoothstep(0.005, 0.08, dot(sun, vec3(0.2126, 0.7152, 0.0722)));
+                float sunVis = (matId == SPEC_MAT_ENTITY_METAL)
+                        ? smoothstep(0.002, 0.025, dot(sun, vec3(0.2126, 0.7152, 0.0722)))
+                        : smoothstep(0.005, 0.08, dot(sun, vec3(0.2126, 0.7152, 0.0722)));
+                // Kaplanyan (2016) geometric specular anti-aliasing for entity seams & wet mobs (~6 ALU)
+                vec3 entNx = N;
+                vec3 entNy = N;
+                if (isEntityMat(matId)) {
+                    vec3 nRawX = texelFetch(gNormalMat, min(px + ivec2(1, 0), renderSize - 1), 0).rgb;
+                    vec3 nRawY = texelFetch(gNormalMat, min(px + ivec2(0, 1), renderSize - 1), 0).rgb;
+                    entNx = (length(nRawX) > 0.001) ? normalize(nRawX) : N;
+                    entNy = (length(nRawY) > 0.001) ? normalize(nRawY) : N;
+                }
                 if (ws.dampFilm > 0.02 || ws.meniscus > 0.02) {
                     float dryFilmAtten = 1.0 - ws.puddle;
-                    if (sunVis > 0.001) {
-                        float glintRough = mix(0.42, 0.15, ws.meniscus);
-                        float glint = evalWetGgxSunGlint(wetN, V, sunDir, glintRough);
+                    if (sunVis > 0.001 && matId != SPEC_MAT_ENTITY_METAL) {
+                        float glintRough = isEntityMat(matId)
+                                ? applyGeometricSpecularAA(mix(0.42, 0.14, ws.dampFilm), N, entNx, entNy)
+                                : mix(0.42, 0.15, ws.meniscus);
+                        float glint = evalWetGgxSunGlint(isEntityMat(matId) ? N : wetN, V, sunDir, glintRough);
                         diffuseHdr += sun * (glint * sunVis * max(ws.dampFilm, ws.meniscus) * dryFilmAtten);
                     }
                     float skyLightMask = smoothstep(0.80, 0.96, skyLight);
@@ -838,21 +854,35 @@ void main() {
                         diffuseHdr += sanitizeRgb(skySheenColor, 16.0) * (wetF * skySheenWeight);
                     }
                 }
+                // Direct sunlit metallic GGX specular highlight on metallic armor / Iron Golem / Minecart
+                if (matId == SPEC_MAT_ENTITY_METAL && sunVis > 0.001) {
+                    float metalRough = applyGeometricSpecularAA(mix(0.26, 0.10, ws.dampFilm), N, entNx, entNy);
+                    vec3 metalF0 = mix(vec3(0.04), max(albedoLinear, vec3(0.12)), 0.78);
+                    vec3 metalF = evalFresnelSchlick(clamp(dot(N, V), 0.0, 1.0), metalF0);
+                    float metalGlint = evalWetGgxSunGlint(N, V, sunDir, metalRough);
+                    // sun was attenuated by (1 - 0.75) = 0.25 in direct_lighting.comp; recover unattenuated sun radiance
+                    diffuseHdr += (sun * 4.0) * (metalGlint * sunVis) * metalF;
+                }
 
-                // Zone 4 + Metals + Polished Reflections
+                // Zone 4 + Metals + Polished + Metallic/Wet Entity Reflections
                 bool specPassEnabled = (textureSize(specularHalf, 0).x > 1);
                 float specRoughness;
                 vec3 specF0;
                 float specMetallic;
                 float specWeight;
                 if (specPassEnabled && evalSpecularMaterialWet(matId, albedoLinear, ws, specRoughness, specF0, specMetallic, specWeight)) {
+                    if (isEntityMat(matId)) {
+                        specRoughness = applyGeometricSpecularAA(specRoughness, N, entNx, entNy);
+                    }
                     vec2 specUvOffPx = rippleGrad * (ws.puddle * 14.0 * (1.0 - smoothstep(16.0, 40.0, worldDist)));
                     vec4 specSample = sampleSpecularUpsampled(px, specUvOffPx, depth, N, matId, ws.puddle > 0.02);
                     vec3 specN = needWetN ? wetN : N;
                     vec3 F = evalFresnelSchlickRoughness(clamp(dot(specN, -rayDir), 0.0, 1.0), specF0, specRoughness);
                     if (specMetallic > 0.01) {
-                        // Energy conservation: attenuate only diffuse on conductors, keep emissive untouched.
-                        diffuseHdr *= (1.0 - specMetallic * 0.65);
+                        // Energy conservation: attenuate diffuse on terrain metals (15u); matId 9u already attenuated above.
+                        if (matId != SPEC_MAT_ENTITY_METAL) {
+                            diffuseHdr *= (1.0 - specMetallic * 0.65);
+                        }
                         diffuseHdr += sanitizeRgb(specSample.rgb, 60000.0) * (F * specWeight);
                     } else if (ws.puddle > 0.02) {
                         vec3 reflMix = clamp(F * specWeight, vec3(0.0), vec3(0.96));
@@ -862,6 +892,10 @@ void main() {
                     }
                     float maxF = max(F.r, max(F.g, F.b));
                     specReactive = max(specSample.a, 0.20) * clamp(maxF * 1.4, 0.0, 0.80) * specWeight;
+                    if (isEntityMat(matId)) {
+                        // Keep tracked entity interiors temporally stable under FSR3/DLSS
+                        specReactive *= 0.25;
+                    }
                     if (ws.puddle > 0.02) {
                         float puddleReactive = clamp(ws.puddle * (0.30 + maxF * 0.50 + length(rippleGrad) * 1.4), 0.0, 0.85);
                         specReactive = max(specReactive, puddleReactive);
@@ -932,15 +966,7 @@ void main() {
             }
         }
 
-        if (fogMode == 2) {
-            hdr *= exp(-0.55 * worldDist);
-        } else if (fogMode == 3) {
-            hdr *= exp(-0.34 * worldDist);
-        } else if (fogMode == 4) {
-            hdr *= exp(-0.46 * worldDist);
-        } else if (fogMode == 5) {
-            hdr *= exp(-0.20 * worldDist);
-        } else if (isUnderwater) {
+        if (isUnderwater && fogMode < 2) {
             float absDist = (dimMode == 0) ? waterDist : worldDist;
             vec3 waterAbs = pow(vec3(0.10, 0.56, 0.94), vec3(absDist * 0.045));
             hdr *= waterAbs;
@@ -948,6 +974,7 @@ void main() {
     }
 
     bool isOverworldClear = (dimMode == 0 && fogMode == 0 && !isUnderwater);
+    float opaqueFroxelBias = 1.0;
     if (isOverworldClear) {
         float renderDistBlocks = (params.blockFogParams.z > 16.0) ? params.blockFogParams.z : 256.0;
         float fogEnd = max(renderDistBlocks - 8.0, 32.0);
@@ -1008,11 +1035,20 @@ void main() {
             }
             float effFogDist = mix(skyFogDist, min(worldDist, skyFogDist), farFade);
             fogSliceW = sqrt(clamp((effFogDist - nearD) / (farD - nearD), 0.0, 1.0));
+            opaqueFroxelBias = farFade;
         }
     }
 
+    float rawFogSliceW = fogSliceW;
+    if (!isSky) {
+        fogSliceW = max(fogSliceW - (0.5 * opaqueFroxelBias) / float(max(params.froxelSize.z, 1)), minFroxelW);
+    }
     fogSliceW = clamp(fogSliceW, minFroxelW, maxFroxelW);
     vec4 fog = texture(froxelAccum, vec3(uv, fogSliceW));
+    if (!isSky) {
+        float nearFade = smoothstep(0.0, minFroxelW, rawFogSliceW);
+        fog = mix(vec4(0.0, 0.0, 0.0, 1.0), fog, nearFade);
+    }
     hdr = hdr * fog.a + fog.rgb;
     if (!isSky && hasLightning && fogMode == 0 && !isUnderwater) {
         float fogFlashGate = max(smoothstep(0.04, 0.35, surfSkyLight), smoothstep(0.05, 0.45, eyeSkyLight));
@@ -1024,22 +1060,8 @@ void main() {
         }
     }
 
-    if (!isSky && !isOverworldClear) {
-        if (fogMode == 2) {
-            vec3 lavaCol = max(envFogLin * 1.4, vec3(0.45, 0.09, 0.015));
-            float t = exp(-max(worldDist - 1.5, 0.0) * 0.45);
-            hdr = mix(lavaCol, hdr, t);
-        } else if (fogMode == 3) {
-            vec3 snowCol = mix(vec3(0.42, 0.54, 0.68), envFogLin * 1.25, 0.5);
-            float t = exp(-max(worldDist - 2.0, 0.0) * 0.30);
-            hdr = mix(snowCol, hdr, t);
-        } else if (fogMode == 4) {
-            float t = exp(-max(worldDist - 2.5, 0.0) * 0.42);
-            hdr = mix(vec3(0.002, 0.002, 0.003), hdr, t);
-        } else if (fogMode == 5) {
-            float t = exp(-max(worldDist - 6.0, 0.0) * 0.16);
-            hdr = mix(vec3(0.004, 0.005, 0.008), hdr, t);
-        } else if (isUnderwater) {
+    if (!isSky && !isOverworldClear && fogMode < 2) {
+        if (isUnderwater) {
             float absDist = (dimMode == 0) ? waterDist : worldDist;
             float tailBlend = smoothstep(24.0, 48.0, absDist);
             if (tailBlend > 0.0) {
@@ -1080,14 +1102,17 @@ void main() {
 
     hdr = sanitizeRgb(hdr, 60000.0);
 
-    // Alpha stores FSR3 reactive mask (0.0 for static opaque; entities, specular, moving clouds, and lightning flashes get reactive weight; translucent blends on top).
+    // Alpha stores FSR3/DLSS reactive mask (0.0 for static opaque and tracked opaque entities
+    // which emit exact per-part affine motion vectors; specular, moving clouds, lightning flashes,
+    // and entity disocclusion edges/wakes in extract_reactive.comp receive reactive weight;
+    // translucent geometry blends on top).
     float flashLum = dot(flashAdded, vec3(0.2126, 0.7152, 0.0722));
     float totalLum = dot(hdr, vec3(0.2126, 0.7152, 0.0722));
     float flashReactive = (flashLum > 1e-4) ? clamp((flashLum / max(totalLum, 0.05)) * 0.85, 0.0, 0.85) : 0.0;
     float rainFogReactive = (dimMode == 0 && fogMode == 0 && !isUnderwater)
             ? clamp((1.0 - clamp(fog.a, 0.0, 1.0)) * clamp(atmo.weatherGlobal.x, 0.0, 1.0) * 0.25, 0.0, 0.25)
             : 0.0;
-    float reactive = (!isSky && matId == 8u) ? 0.55 : 0.0;
+    float reactive = 0.0;
     reactive = max(reactive, max(max(specReactive, cloudReactive), max(flashReactive, rainFogReactive)));
     imageStore(outHdrColor, px, vec4(hdr, reactive));
 }

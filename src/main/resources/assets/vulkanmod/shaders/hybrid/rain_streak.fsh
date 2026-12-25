@@ -11,6 +11,8 @@ layout (binding = 11) uniform accelerationStructureEXT tlas;
 #include "hybrid/atmosphere.glsl"
 #include "hybrid/atmosphere_physical.glsl"
 #include "hybrid/rain_common.glsl"
+#define HYBRID_DYN_LIGHTS_BINDING 15
+#include "hybrid/entity_lighting.glsl"
 
 const float HDR_CLAMP_MAX = 24.0;
 
@@ -249,6 +251,55 @@ void evalRainLightGrid(
     outDomLightDir = domLightDir;
 }
 
+void evalRainDynamicLights(
+    vec3 posCamRel,
+    vec3 viewDir,
+    bool isFar,
+    inout vec3 ioLocalBody,
+    inout vec3 ioLocalGlint,
+    inout vec3 ioDomLightDir
+) {
+    uint dynCnt = min(dynLights.meta.x, isFar ? 4u : 8u);
+    if (dynCnt == 0u) {
+        return;
+    }
+    vec3 bodyRaw = vec3(0.0);
+    vec3 glintRaw = vec3(0.0);
+    for (uint i = 0u; i < dynCnt; ++i) {
+        DynamicLight dl = dynLights.lights[i];
+        vec3 toL = dl.posCamRelAndRadius.xyz - posCamRel;
+        float dist2 = dot(toL, toL);
+        float atten = evalDynamicLightAtten(dist2, dl.posCamRelAndRadius.w);
+        if (atten <= 0.0) {
+            continue;
+        }
+        float dist = sqrt(max(dist2, 0.04));
+        vec3 L = toL / dist;
+        float vis = (dist > 1.25) ? evalVoxelLightVis(posCamRel, dl.posCamRelAndRadius.xyz, isFar) : 1.0;
+        if (vis <= 0.02) {
+            continue;
+        }
+        float cosVL = dot(viewDir, L);
+        float p1Fwd = min(12.56637 * phaseHG(cosVL, 0.58), 4.0);
+        float dxD = (cosVL + 0.743) / 0.40;
+        float p2Descartes = exp(-(dxD * dxD)) * 1.25;
+        float negCos = max(-cosVL, 0.0);
+        float p0Fresnel = 0.35 + 0.40 * (negCos * negCos);
+
+        // power in DynamicLight is emission*0.25; multiply by 4.0 to match LightGrid emission scale
+        float effAtten = (dl.colorAndPower.w * 4.0) * vis * atten;
+        vec3 col = dl.colorAndPower.rgb;
+        bodyRaw += col * (effAtten * (0.55 + 0.30 * p1Fwd + 0.25 * p2Descartes));
+        glintRaw += col * (effAtten * (0.45 + 0.65 * p1Fwd + 0.90 * p2Descartes + 0.65 * p0Fresnel));
+        float lw = effAtten * dot(col, vec3(0.2126, 0.7152, 0.0722));
+        ioDomLightDir += L * lw;
+    }
+    if (dot(bodyRaw, vec3(1.0)) > 1e-6) {
+        ioLocalBody = rainSoftKnee(ioLocalBody + rainSoftKnee(bodyRaw * 0.22, 0.28), 0.32);
+        ioLocalGlint = rainSoftKnee(ioLocalGlint + rainSoftKnee(glintRaw * 0.28, 0.16), 0.20);
+    }
+}
+
 void main() {
     // 1. Jitter-aligned 2x2 depth gather occlusion BEFORE lighting (native display resolution vs internal gDepth).
     vec2 screenUv = gl_FragCoord.xy / max(params.displaySizeAndJitter.xy, vec2(1.0));
@@ -360,6 +411,7 @@ void main() {
     vec3 localGlint;
     vec3 domLightDir;
     evalRainLightGrid(vPosCamRel, viewDir, lightChecks, isFar, localBody, localGlint, domLightDir);
+    evalRainDynamicLights(vPosCamRel, viewDir, isFar, localBody, localGlint, domLightDir);
     if (params.blockFogAnchorAndCalib.w > 0.0) {
         vec3 bfRaw = rainSampleBlockFogField(BlockFogVolume, params.blockFogAnchorAndCalib.xyz, vPosCamRel);
         vec3 bfAtDrop = rainSoftKnee(bfRaw, 0.35);

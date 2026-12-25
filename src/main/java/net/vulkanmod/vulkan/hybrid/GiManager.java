@@ -70,6 +70,7 @@ public class GiManager {
     private ImageDescriptor iSkyCloudEnvDesc;
     private ImageDescriptor iBeerShadowDesc;
     private StorageBufferDescriptor iAtmoParamsDesc;
+    private StorageBufferDescriptor iDynLightsDesc;
     private AccelerationStructureDescriptor iTlasDesc;
     private StorageBufferDescriptor iSectionMetaDesc;
 
@@ -92,6 +93,7 @@ public class GiManager {
     private ImageDescriptor gSkyCloudEnvDesc;
     private ImageDescriptor gBeerShadowDesc;
     private StorageBufferDescriptor gAtmoParamsDesc;
+    private StorageBufferDescriptor gDynLightsDesc;
     private AccelerationStructureDescriptor gTlasDesc;
     private StorageBufferDescriptor gSectionMetaDesc;
     private ImageDescriptor gBlockAtlasDesc;
@@ -176,6 +178,7 @@ public class GiManager {
         this.iSkyCloudEnvDesc = new ImageDescriptor(10, "sampler2D", "skyCloudEnvLUT", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
         this.iBeerShadowDesc = new ImageDescriptor(11, "sampler2D", "beerShadowMap", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
         this.iAtmoParamsDesc = new StorageBufferDescriptor(12, "AtmosphereParams", VK_SHADER_STAGE_COMPUTE_BIT);
+        this.iDynLightsDesc = new StorageBufferDescriptor(13, "DynamicLightsBuf", VK_SHADER_STAGE_COMPUTE_BIT);
         buildIrcPipeline();
 
         this.gParamsDesc = new StorageBufferDescriptor(0, "GiParams", VK_SHADER_STAGE_COMPUTE_BIT);
@@ -196,6 +199,7 @@ public class GiManager {
         this.gSkyCloudEnvDesc = new ImageDescriptor(20, "sampler2D", "skyCloudEnvLUT", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
         this.gBeerShadowDesc = new ImageDescriptor(21, "sampler2D", "beerShadowMap", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
         this.gAtmoParamsDesc = new StorageBufferDescriptor(22, "AtmosphereParams", VK_SHADER_STAGE_COMPUTE_BIT);
+        this.gDynLightsDesc = new StorageBufferDescriptor(23, "DynamicLightsBuf", VK_SHADER_STAGE_COMPUTE_BIT);
         buildDiffusePipeline();
 
         this.pParamsDesc = new StorageBufferDescriptor(0, "PrefilterParams", VK_SHADER_STAGE_COMPUTE_BIT);
@@ -233,7 +237,8 @@ public class GiManager {
                 .addImageDescriptor(this.iIoIrcDesc)
                 .addImageDescriptor(this.iSkyCloudEnvDesc)
                 .addImageDescriptor(this.iBeerShadowDesc)
-                .addStorageBuffer(this.iAtmoParamsDesc);
+                .addStorageBuffer(this.iAtmoParamsDesc)
+                .addStorageBuffer(this.iDynLightsDesc);
         if (useRt) {
             this.iTlasDesc = new AccelerationStructureDescriptor(7, "tlas", VK_SHADER_STAGE_COMPUTE_BIT);
             this.iSectionMetaDesc = new StorageBufferDescriptor(9, "RtSectionMetaBuf", VK_SHADER_STAGE_COMPUTE_BIT);
@@ -275,7 +280,8 @@ public class GiManager {
                 .addImageDescriptor(this.gOutGiDesc)
                 .addImageDescriptor(this.gSkyCloudEnvDesc)
                 .addImageDescriptor(this.gBeerShadowDesc)
-                .addStorageBuffer(this.gAtmoParamsDesc);
+                .addStorageBuffer(this.gAtmoParamsDesc)
+                .addStorageBuffer(this.gDynLightsDesc);
         if (useRt) {
             this.gTlasDesc = new AccelerationStructureDescriptor(15, "tlas", VK_SHADER_STAGE_COMPUTE_BIT);
             this.gSectionMetaDesc = new StorageBufferDescriptor(16, "RtSectionMetaBuf", VK_SHADER_STAGE_COMPUTE_BIT);
@@ -407,6 +413,22 @@ public class GiManager {
             AtmosphereManager atmosphereManager,
             VulkanImage beerShadowMap
     ) {
+        dispatchIrcUpdate(cmd, frameIndex, shadowMap, voxelWorld, lightGrid, rtManager,
+                skyCloudEnvLUT, atmosphereManager, beerShadowMap, null);
+    }
+
+    public void dispatchIrcUpdate(
+            VkCommandBuffer cmd,
+            int frameIndex,
+            ShadowMap shadowMap,
+            VoxelWorldManager voxelWorld,
+            LightGridManager lightGrid,
+            RtAccelerationManager rtManager,
+            VulkanImage skyCloudEnvLUT,
+            AtmosphereManager atmosphereManager,
+            VulkanImage beerShadowMap,
+            StorageBuffer dynLightsBuf
+    ) {
         StorageBuffer paramsBuf = this.paramsBuffers != null ? this.paramsBuffers.get(frameIndex) : null;
         if (paramsBuf == null || shadowMap == null || voxelWorld == null || lightGrid == null) {
             return;
@@ -427,6 +449,7 @@ public class GiManager {
         this.iSkyCloudEnvDesc.setImage(skyCloudEnvLUT != null ? skyCloudEnvLUT : shadowMap.getDepthImage());
         this.iBeerShadowDesc.setImage(bsmImg);
         this.iAtmoParamsDesc.setBuffer(atmoBuf);
+        this.iDynLightsDesc.setBuffer(dynLightsBuf != null ? dynLightsBuf : atmoBuf);
         if (this.iTlasDesc != null) {
             long tlasHandle = rtManager != null ? rtManager.getCurrentTlasHandle(frameIndex) : VK_NULL_HANDLE;
             long tlasGen = rtManager != null ? rtManager.getCurrentTlasGeneration(frameIndex) : 0L;
@@ -479,6 +502,26 @@ public class GiManager {
             AtmosphereManager atmosphereManager,
             VulkanImage beerShadowMap
     ) {
+        dispatchDiffuseAndPrefilter(cmd, frameIndex, gbuffer, shadowMap, voxelWorld, lightGrid, rtManager,
+                sharcCache, directIrradiance, blockIrradiance, skyCloudEnvLUT, atmosphereManager, beerShadowMap, null);
+    }
+
+    public void dispatchDiffuseAndPrefilter(
+            VkCommandBuffer cmd,
+            int frameIndex,
+            MrtGbuffer gbuffer,
+            ShadowMap shadowMap,
+            VoxelWorldManager voxelWorld,
+            LightGridManager lightGrid,
+            RtAccelerationManager rtManager,
+            SharcRadianceCache sharcCache,
+            VulkanImage directIrradiance,
+            VulkanImage blockIrradiance,
+            VulkanImage skyCloudEnvLUT,
+            AtmosphereManager atmosphereManager,
+            VulkanImage beerShadowMap,
+            StorageBuffer dynLightsBuf
+    ) {
         StorageBuffer paramsBuf = this.paramsBuffers != null ? this.paramsBuffers.get(frameIndex) : null;
         StorageBuffer preBuf = this.prefilterParamsBuffers != null ? this.prefilterParamsBuffers.get(frameIndex) : null;
         if (paramsBuf == null || preBuf == null || gbuffer == null || shadowMap == null || voxelWorld == null || lightGrid == null) {
@@ -511,6 +554,7 @@ public class GiManager {
         this.gSkyCloudEnvDesc.setImage(skyCloudEnvLUT != null ? skyCloudEnvLUT : shadowMap.getDepthImage());
         this.gBeerShadowDesc.setImage(bsmImg);
         this.gAtmoParamsDesc.setBuffer(atmoBuf);
+        this.gDynLightsDesc.setBuffer(dynLightsBuf != null ? dynLightsBuf : atmoBuf);
         if (this.gTlasDesc != null) {
             long tlasHandle = rtManager != null ? rtManager.getCurrentTlasHandle(frameIndex) : VK_NULL_HANDLE;
             long tlasGen = rtManager != null ? rtManager.getCurrentTlasGeneration(frameIndex) : 0L;

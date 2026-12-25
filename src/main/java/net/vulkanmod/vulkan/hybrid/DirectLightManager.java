@@ -23,8 +23,8 @@ import static org.lwjgl.vulkan.VK10.*;
  */
 public class DirectLightManager {
 
-    // DirectLightParams std430 size: 2 mat4 + 5 vec4 + 4 ivec4 (272) + mat4 shadowVP_far (64) + vec4 farShadowCamOffset (16) + vec4 tlasCamOffset (16) + mat4 cloudShadowVP (64) + vec4 cloudShadowBounds (16) = 448 bytes
-    public static final int PARAMS_BYTES = 448;
+    // DirectLightParams std430 size: 2 mat4 + 5 vec4 + 4 ivec4 (272) + mat4 shadowVP_far (64) + vec4 farShadowCamOffset (16) + vec4 tlasCamOffset (16) + mat4 cloudShadowVP (64) + vec4 cloudShadowBounds (16) + mat4 currJitteredVP (64) = 512 bytes
+    public static final int PARAMS_BYTES = 512;
 
     private int width;
     private int height;
@@ -73,8 +73,10 @@ public class DirectLightManager {
     private ImageDescriptor dVoxelAlbedoDesc;
     private ImageDescriptor dColoredShadowDesc;
     private ImageDescriptor dShadowFarDesc;
+    private StorageBufferDescriptor dDynLightsDesc;
     private AccelerationStructureDescriptor dTlasDesc;
     private boolean directPipelineRtEnabled = false;
+    private final Matrix4f identityMat = new Matrix4f().identity();
 
     private int currPing = 0;
     private int lastPrevPing = 1;
@@ -170,6 +172,7 @@ public class DirectLightManager {
         this.dVoxelAlbedoDesc = new ImageDescriptor(14, "sampler3D", "voxelAlbedoEmit", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
         this.dColoredShadowDesc = new ImageDescriptor(15, "sampler2D", "coloredShadowMap", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
         this.dShadowFarDesc = new ImageDescriptor(16, "sampler2D", "shadowMapFar", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+        this.dDynLightsDesc = new StorageBufferDescriptor(18, "DynamicLightsBuf", VK_SHADER_STAGE_COMPUTE_BIT);
         buildDirectPipeline();
     }
 
@@ -196,7 +199,8 @@ public class DirectLightManager {
                 .addImageDescriptor(this.dOutSunDesc)
                 .addImageDescriptor(this.dVoxelAlbedoDesc)
                 .addImageDescriptor(this.dColoredShadowDesc)
-                .addImageDescriptor(this.dShadowFarDesc);
+                .addImageDescriptor(this.dShadowFarDesc)
+                .addStorageBuffer(this.dDynLightsDesc);
         if (useRt) {
             this.dTlasDesc = new AccelerationStructureDescriptor(17, "tlas", VK_SHADER_STAGE_COMPUTE_BIT);
             builder.addAccelerationStructure(this.dTlasDesc);
@@ -261,6 +265,22 @@ public class DirectLightManager {
             double camX, double camY, double camZ,
             float jitterDeltaX, float jitterDeltaY
     ) {
+        return prepareParams(frameIndex, shadowMap, voxelWorld, lightGrid, rtManager,
+                invCurrMVP, this.identityMat, cameraDelta, camX, camY, camZ, jitterDeltaX, jitterDeltaY);
+    }
+
+    public boolean prepareParams(
+            int frameIndex,
+            ShadowMap shadowMap,
+            VoxelWorldManager voxelWorld,
+            LightGridManager lightGrid,
+            RtAccelerationManager rtManager,
+            Matrix4f invCurrMVP,
+            Matrix4f currJitteredVP,
+            Vector3f cameraDelta,
+            double camX, double camY, double camZ,
+            float jitterDeltaX, float jitterDeltaY
+    ) {
         StorageBuffer paramsBuf = this.paramsBuffers != null ? this.paramsBuffers.get(frameIndex) : null;
         if (this.blockIrradiance == null || this.sunIrradiance == null
                 || paramsBuf == null
@@ -268,7 +288,8 @@ public class DirectLightManager {
             return false;
         }
         writeParams(paramsBuf, shadowMap, voxelWorld, lightGrid, rtManager,
-                invCurrMVP, cameraDelta, camX, camY, camZ, jitterDeltaX, jitterDeltaY);
+                invCurrMVP, currJitteredVP != null ? currJitteredVP : this.identityMat,
+                cameraDelta, camX, camY, camZ, jitterDeltaX, jitterDeltaY);
         return true;
     }
 
@@ -324,6 +345,19 @@ public class DirectLightManager {
             RtAccelerationManager rtManager,
             VulkanImage beerShadowMap
     ) {
+        dispatchDirectLighting(cmd, frameIndex, gbuffer, shadowMap, voxelWorld, rtManager, beerShadowMap, null);
+    }
+
+    public void dispatchDirectLighting(
+            VkCommandBuffer cmd,
+            int frameIndex,
+            MrtGbuffer gbuffer,
+            ShadowMap shadowMap,
+            VoxelWorldManager voxelWorld,
+            RtAccelerationManager rtManager,
+            VulkanImage beerShadowMap,
+            StorageBuffer dynLightsBuf
+    ) {
         StorageBuffer paramsBuf = this.paramsBuffers != null ? this.paramsBuffers.get(frameIndex) : null;
         if (paramsBuf == null || gbuffer == null || shadowMap == null || voxelWorld == null) {
             return;
@@ -348,6 +382,7 @@ public class DirectLightManager {
         this.dVoxelAlbedoDesc.setImage(voxelWorld.getVoxelAlbedoEmit());
         this.dColoredShadowDesc.setImage(shadowMap.getColoredShadowImage());
         this.dShadowFarDesc.setImage(shadowMap.getFarDepthImage() != null ? shadowMap.getFarDepthImage() : shadowMap.getDepthImage());
+        this.dDynLightsDesc.setBuffer(dynLightsBuf != null ? dynLightsBuf : paramsBuf);
         if (this.dTlasDesc != null) {
             long tlasHandle = rtManager != null ? rtManager.getCurrentTlasHandle(frameIndex) : VK_NULL_HANDLE;
             long tlasGen = rtManager != null ? rtManager.getCurrentTlasGeneration(frameIndex) : 0L;
@@ -379,6 +414,7 @@ public class DirectLightManager {
             LightGridManager lightGrid,
             RtAccelerationManager rtManager,
             Matrix4f invCurrMVP,
+            Matrix4f currJitteredVP,
             Vector3f cameraDelta,
             double camX, double camY, double camZ,
             float jitterDeltaX, float jitterDeltaY
@@ -454,6 +490,8 @@ public class DirectLightManager {
                         this.cloudShadowOriginZ,
                         this.cloudShadowHalfExtent,
                         this.cloudShadowActive ? 1.0f : 0.0f)
+                // offset 448: currJitteredVP (for screen-space contact shadows against gDepth)
+                .putMat4(currJitteredVP)
                 .finish(PARAMS_BYTES);
     }
 

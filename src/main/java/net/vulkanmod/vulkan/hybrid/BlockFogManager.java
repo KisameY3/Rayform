@@ -71,6 +71,8 @@ public class BlockFogManager {
     private VulkanImage volume;
     private VulkanImage meta;
     private VulkanImage halfFog;
+    private VulkanImage dummyVolume3D;
+    private boolean dummyVolume3DInitialized = false;
 
     private ComputePipeline updatePipeline;
     private StorageBufferDescriptor uParamsDesc;
@@ -94,6 +96,9 @@ public class BlockFogManager {
     private ImageDescriptor mVoxelOccDesc;
     private ImageDescriptor mBeerShadowDesc;
     private StorageBufferDescriptor mAtmoParamsDesc;
+    private StorageBufferDescriptor mDynLightsDesc;
+    private AccelerationStructureDescriptor mTlasDesc;
+    private boolean marchPipelineRtEnabled = false;
 
     private StorageBuffer dummyAtmoParams;
     private boolean dummyAtmoParamsCleared = false;
@@ -120,6 +125,7 @@ public class BlockFogManager {
     }
 
     private void createImages() {
+        ensureDummyVolume3D();
         if (HybridConfig.BLOCK_FOG_ENABLED) {
             ensureVolumeImages();
         }
@@ -128,6 +134,19 @@ public class BlockFogManager {
         this.halfFogInitialized = false;
         this.wasBlockFogEnabled = HybridConfig.BLOCK_FOG_ENABLED;
         this.hasPrevCell = false;
+    }
+
+    private void ensureDummyVolume3D() {
+        if (this.dummyVolume3D == null) {
+            this.dummyVolume3D = VulkanImage.builder(1, 1, 1)
+                    .setName("Hybrid BlockFogDummy3D")
+                    .setFormat(VK_FORMAT_B10G11R11_UFLOAT_PACK32)
+                    .setUsage(VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT)
+                    .setLinearFiltering(true)
+                    .setClamp(false)
+                    .createVulkanImage();
+            this.dummyVolume3DInitialized = false;
+        }
     }
 
     private void ensureVolumeImages() {
@@ -186,8 +205,16 @@ public class BlockFogManager {
         this.mVoxelOccDesc = new ImageDescriptor(5, "usampler3D", "voxelOccupancy", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
         this.mBeerShadowDesc = new ImageDescriptor(6, "sampler2D", "beerShadowMap", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
         this.mAtmoParamsDesc = new StorageBufferDescriptor(7, "AtmosphereParams", VK_SHADER_STAGE_COMPUTE_BIT);
+        this.mDynLightsDesc = new StorageBufferDescriptor(9, "DynamicLightsBuf", VK_SHADER_STAGE_COMPUTE_BIT);
+        buildMarchPipeline();
+    }
 
-        this.marchPipeline = ComputePipeline.builder("block_fog_march")
+    private void buildMarchPipeline() {
+        this.marchPipeline = HybridResourceUtil.cleanUpPipeline(this.marchPipeline);
+        boolean useRt = HybridConfig.isRtActive();
+        this.marchPipelineRtEnabled = useRt;
+
+        ComputePipeline.Builder builder = ComputePipeline.builder("block_fog_march")
                 .setShaderResource("/assets/vulkanmod/shaders/hybrid/block_fog_march.comp")
                 .addStorageBuffer(this.mParamsDesc)
                 .addImageDescriptor(this.mDepthDesc)
@@ -197,7 +224,16 @@ public class BlockFogManager {
                 .addImageDescriptor(this.mVoxelOccDesc)
                 .addImageDescriptor(this.mBeerShadowDesc)
                 .addStorageBuffer(this.mAtmoParamsDesc)
-                .build();
+                .addStorageBuffer(this.mDynLightsDesc);
+        if (useRt) {
+            this.mTlasDesc = new AccelerationStructureDescriptor(8, "tlas", VK_SHADER_STAGE_COMPUTE_BIT);
+            builder.addAccelerationStructure(this.mTlasDesc);
+            builder.setShaderDefines(Map.of("HYBRID_USE_RT", "1"));
+        } else {
+            this.mTlasDesc = null;
+            builder.setShaderDefines(Map.of("HYBRID_USE_RT", "0"));
+        }
+        this.marchPipeline = builder.build();
     }
 
     private void buildUpdatePipeline() {
@@ -228,8 +264,12 @@ public class BlockFogManager {
     }
 
     public void rebuildPipelinesForRt() {
-        if (this.updatePipelineRtEnabled != HybridConfig.isRtActive()) {
+        boolean wantRt = HybridConfig.isRtActive();
+        if (this.updatePipelineRtEnabled != wantRt) {
             buildUpdatePipeline();
+        }
+        if (this.marchPipelineRtEnabled != wantRt) {
+            buildMarchPipeline();
         }
     }
 
@@ -287,6 +327,16 @@ public class BlockFogManager {
     ) {
         if (this.halfFog == null) {
             return;
+        }
+        ensureDummyVolume3D();
+        if (!this.dummyVolume3DInitialized && this.dummyVolume3D != null && cmd != null) {
+            try (MemoryStack stack = stackPush()) {
+                batchTransitionToGeneralForClear(cmd, stack, this.dummyVolume3D);
+                clearImage(cmd, stack, this.dummyVolume3D, 0.0f);
+                this.clearReadBatch[0] = this.dummyVolume3D;
+                VulkanImage.batchTransitionToShaderRead(stack, cmd, this.clearReadBatch);
+            }
+            this.dummyVolume3DInitialized = true;
         }
         if (!HybridConfig.BLOCK_FOG_ENABLED) {
             if (this.wasBlockFogEnabled) {
@@ -356,6 +406,9 @@ public class BlockFogManager {
         if (this.uTlasDesc != null) {
             long tlasHandle = rtManager != null ? rtManager.getCurrentTlasHandle(frameIndex) : VK_NULL_HANDLE;
             long tlasGen = rtManager != null ? rtManager.getCurrentTlasGeneration(frameIndex) : 0L;
+            if (tlasHandle == VK_NULL_HANDLE) {
+                return;
+            }
             this.uTlasDesc.setAccelerationStructure(tlasHandle, tlasGen);
         }
 
@@ -387,11 +440,46 @@ public class BlockFogManager {
             AtmosphereManager atmosphereManager,
             VulkanImage beerShadowMap
     ) {
+        dispatchHalfMarch(cmd, frameIndex, paramsBuf, gbuffer, shadowMap, fallbackVolume3D, voxelWorld,
+                atmosphereManager, beerShadowMap, null);
+    }
+
+    public void dispatchHalfMarch(
+            VkCommandBuffer cmd,
+            int frameIndex,
+            StorageBuffer paramsBuf,
+            MrtGbuffer gbuffer,
+            ShadowMap shadowMap,
+            VulkanImage fallbackVolume3D,
+            VoxelWorldManager voxelWorld,
+            AtmosphereManager atmosphereManager,
+            VulkanImage beerShadowMap,
+            RtAccelerationManager rtManager
+    ) {
+        dispatchHalfMarch(cmd, frameIndex, paramsBuf, gbuffer, shadowMap, fallbackVolume3D, voxelWorld,
+                atmosphereManager, beerShadowMap, rtManager, null);
+    }
+
+    public void dispatchHalfMarch(
+            VkCommandBuffer cmd,
+            int frameIndex,
+            StorageBuffer paramsBuf,
+            MrtGbuffer gbuffer,
+            ShadowMap shadowMap,
+            VulkanImage fallbackVolume3D,
+            VoxelWorldManager voxelWorld,
+            AtmosphereManager atmosphereManager,
+            VulkanImage beerShadowMap,
+            RtAccelerationManager rtManager,
+            StorageBuffer dynLightsBuf
+    ) {
         if (!isMarchReady() || paramsBuf == null || gbuffer == null || shadowMap == null || shadowMap.getDepthImage() == null
                 || voxelWorld == null || voxelWorld.getVoxelOccupancy() == null) {
             return;
         }
-        VulkanImage volImg = (isVolumeActive() && this.volume != null) ? this.volume : fallbackVolume3D;
+        VulkanImage volImg = (isVolumeActive() && this.volume != null)
+                ? this.volume
+                : (this.dummyVolume3D != null ? this.dummyVolume3D : fallbackVolume3D);
         if (volImg == null) {
             return;
         }
@@ -408,6 +496,15 @@ public class BlockFogManager {
         this.mVoxelOccDesc.setImage(voxelWorld.getVoxelOccupancy());
         this.mBeerShadowDesc.setImage(bsmImg);
         this.mAtmoParamsDesc.setBuffer(atmoBuf);
+        this.mDynLightsDesc.setBuffer(dynLightsBuf != null ? dynLightsBuf : atmoBuf);
+        if (this.mTlasDesc != null) {
+            long tlasHandle = rtManager != null ? rtManager.getCurrentTlasHandle(frameIndex) : VK_NULL_HANDLE;
+            long tlasGen = rtManager != null ? rtManager.getCurrentTlasGeneration(frameIndex) : 0L;
+            if (tlasHandle == VK_NULL_HANDLE) {
+                return;
+            }
+            this.mTlasDesc.setAccelerationStructure(tlasHandle, tlasGen);
+        }
 
         int gx = HybridResourceUtil.divUp(this.giWidth, 8);
         int gy = HybridResourceUtil.divUp(this.giHeight, 8);
@@ -539,12 +636,18 @@ public class BlockFogManager {
         return this.halfFog;
     }
 
+    public VulkanImage getDummyVolume3D() {
+        return this.dummyVolume3D;
+    }
+
     public void cleanUp() {
         this.updatePipeline = HybridResourceUtil.cleanUpPipeline(this.updatePipeline);
         this.marchPipeline = HybridResourceUtil.cleanUpPipeline(this.marchPipeline);
         this.volume = HybridResourceUtil.freeImage(this.volume);
         this.meta = HybridResourceUtil.freeImage(this.meta);
         this.halfFog = HybridResourceUtil.freeImage(this.halfFog);
+        this.dummyVolume3D = HybridResourceUtil.freeImage(this.dummyVolume3D);
+        this.dummyVolume3DInitialized = false;
         if (this.dummyAtmoParams != null) {
             this.dummyAtmoParams.scheduleFree();
             this.dummyAtmoParams = null;

@@ -141,6 +141,7 @@ public final class RtSpecularManager {
     private StorageBufferDescriptor tSharcResolvedDesc;
     private ImageDescriptor tBeerShadowDesc;
     private StorageBufferDescriptor tAtmoParamsDesc;
+    private StorageBufferDescriptor tDynLightsDesc;
 
     private ComputePipeline denoisePipeline;
     private StorageBufferDescriptor dParamsDesc;
@@ -298,6 +299,7 @@ public final class RtSpecularManager {
         this.tSharcResolvedDesc = new StorageBufferDescriptor(21, "SharcResolvedBuf", VK_SHADER_STAGE_COMPUTE_BIT);
         this.tBeerShadowDesc = new ImageDescriptor(22, "sampler2D", "beerShadowMap", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
         this.tAtmoParamsDesc = new StorageBufferDescriptor(23, "AtmosphereParams", VK_SHADER_STAGE_COMPUTE_BIT);
+        this.tDynLightsDesc = new StorageBufferDescriptor(24, "DynamicLightsBuf", VK_SHADER_STAGE_COMPUTE_BIT);
 
         this.dParamsDesc = new StorageBufferDescriptor(0, "SpecularParams", VK_SHADER_STAGE_COMPUTE_BIT);
         this.dDepthDesc = new ImageDescriptor(1, "sampler2D", "gDepth", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
@@ -378,7 +380,8 @@ public final class RtSpecularManager {
                 .addImageDescriptor(this.tVoxelSupermaskDesc)
                 .addStorageBuffer(this.tTileListDesc)
                 .addImageDescriptor(this.tBeerShadowDesc)
-                .addStorageBuffer(this.tAtmoParamsDesc);
+                .addStorageBuffer(this.tAtmoParamsDesc)
+                .addStorageBuffer(this.tDynLightsDesc);
 
         if (useRt) {
             traceBuilder
@@ -521,6 +524,36 @@ public final class RtSpecularManager {
             float jitterDeltaY,
             boolean cameraCut
     ) {
+        return prepareParams(
+                cmd, frameIndex, shadowMap, voxelWorld, lightGrid, rtManager, ctx,
+                invCurrMVP, currJitteredVP, prevUnjitteredVP, cameraDelta,
+                camX, camY, camZ, timeSec,
+                jitterDeltaX, jitterDeltaY, 0.0f, 0.0f, cameraCut
+        );
+    }
+
+    public boolean prepareParams(
+            VkCommandBuffer cmd,
+            int frameIndex,
+            ShadowMap shadowMap,
+            VoxelWorldManager voxelWorld,
+            LightGridManager lightGrid,
+            RtAccelerationManager rtManager,
+            FrameLightingContext ctx,
+            Matrix4f invCurrMVP,
+            Matrix4f currJitteredVP,
+            Matrix4f prevUnjitteredVP,
+            Vector3f cameraDelta,
+            double camX,
+            double camY,
+            double camZ,
+            float timeSec,
+            float jitterDeltaX,
+            float jitterDeltaY,
+            float prevJitterX,
+            float prevJitterY,
+            boolean cameraCut
+    ) {
         this.preparedThisFrame = false;
         if (cmd == null) {
             return false;
@@ -545,9 +578,7 @@ public final class RtSpecularManager {
 
         int dimMode = ctx != null ? ctx.dimMode : EnvironmentState.DIM_OVERWORLD;
         float rainWetness = ctx != null ? ctx.rainWetness : 0.0f;
-        boolean hasSkyLight = ctx != null ? ctx.hasSkyLight : (dimMode == EnvironmentState.DIM_OVERWORLD);
         boolean isUnderwater = ctx != null && ctx.isUnderwater;
-        float nightVision = ctx != null ? ctx.nightVisionScale : 0.0f;
 
         if (dimMode != this.prevDimMode) {
             this.prevDimMode = dimMode;
@@ -563,7 +594,7 @@ public final class RtSpecularManager {
                 invCurrMVP, currJitteredVP, prevUnjitteredVP, cameraDelta,
                 camX, camY, camZ, timeSec,
                 rainWetness, dimMode, validHistory, isUnderwater,
-                jitterDeltaX, jitterDeltaY, hasSkyLight, nightVision
+                jitterDeltaX, jitterDeltaY, prevJitterX, prevJitterY
         );
 
         this.preparedThisFrame = true;
@@ -730,6 +761,27 @@ public final class RtSpecularManager {
             AtmosphereManager atmosphereManager,
             VulkanImage beerShadowMap
     ) {
+        render(cmd, frameIndex, gbuffer, directLight, svgf, shadowMap, voxelWorld, lightGrid,
+                gi, rtManager, sharcCache, skyCloudEnvLUT, atmosphereManager, beerShadowMap, null);
+    }
+
+    public void render(
+            VkCommandBuffer cmd,
+            int frameIndex,
+            MrtGbuffer gbuffer,
+            DirectLightManager directLight,
+            SvgfDenoiserManager svgf,
+            ShadowMap shadowMap,
+            VoxelWorldManager voxelWorld,
+            LightGridManager lightGrid,
+            GiManager gi,
+            RtAccelerationManager rtManager,
+            SharcRadianceCache sharcCache,
+            VulkanImage skyCloudEnvLUT,
+            AtmosphereManager atmosphereManager,
+            VulkanImage beerShadowMap,
+            StorageBuffer dynLightsBuf
+    ) {
         if (!isActive() || !this.preparedThisFrame) {
             this.preparedThisFrame = false;
             return;
@@ -834,6 +886,7 @@ public final class RtSpecularManager {
                             : this.dummyZero);
             this.tBeerShadowDesc.setImage(bsmImg);
             this.tAtmoParamsDesc.setBuffer(atmoBuf);
+            this.tDynLightsDesc.setBuffer(dynLightsBuf != null ? dynLightsBuf : this.dummyAtmoParams);
 
             if (this.pipelinesUseRt) {
                 long tlasHandle = rtManager != null ? rtManager.getCurrentTlasHandle(frameIndex) : VK_NULL_HANDLE;
@@ -913,8 +966,8 @@ public final class RtSpecularManager {
             boolean isUnderwater,
             float jitterDeltaX,
             float jitterDeltaY,
-            boolean hasSkyLight,
-            float nightVision
+            float prevJitterX,
+            float prevJitterY
     ) {
         Vector3f sunDir = shadowMap.getSunDirection();
         Vector3f sunColor = shadowMap.getSunColor();
@@ -975,8 +1028,8 @@ public final class RtSpecularManager {
                         packedFlags)
                 // offset 256: renderAndHalfSize
                 .putIVec4(this.renderWidth, this.renderHeight, this.halfWidth, this.halfHeight)
-                // offset 272: jitterDeltaAndEnv (.xy = jitterDelta, .z = hasSkyLight, .w = nightVision)
-                .putVec4(jitterDeltaX, jitterDeltaY, hasSkyLight ? 1.0f : 0.0f, nightVision)
+                // offset 272: jitterDeltaAndEnv (.xy = jitterDelta, .zw = prevJitter for prevUnjitteredVP)
+                .putVec4(jitterDeltaX, jitterDeltaY, prevJitterX, prevJitterY)
                 // offset 288: prevUnjitteredVP
                 .putMat4(prevUnjitteredVP)
                 // offset 352: hizSizeAndFlags (hizW, hizH, mipCount, tileCountX | (tileCountY << 16))

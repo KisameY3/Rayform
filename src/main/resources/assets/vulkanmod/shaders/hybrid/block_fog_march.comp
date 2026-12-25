@@ -1,10 +1,17 @@
 #version 460
 #extension GL_GOOGLE_include_directive : enable
+#if defined(HYBRID_USE_RT) && HYBRID_USE_RT
+#extension GL_EXT_ray_query : require
+layout (binding = 8) uniform accelerationStructureEXT tlas;
+#endif
 
+#include "hybrid/rt_common.glsl"
 #include "hybrid/common.glsl"
 #include "hybrid/voxel_geom.glsl"
 #include "hybrid/clouds_common.glsl"
 #include "hybrid/params.glsl"
+#define HYBRID_DYN_LIGHTS_BINDING 9
+#include "hybrid/entity_lighting.glsl"
 
 // Half-resolution near-field march of the world-anchored block-fog light field
 // (see block_fog_volume_update.comp). The ray is reconstructed from the jittered
@@ -65,11 +72,73 @@ float evalVolumetricCaustics(vec2 p, float t) {
     return clamp(ridge * ridge, 0.0, 1.0);
 }
 
+bool isSolidFogBlocker(ivec3 vCoord) {
+    if (any(lessThan(vCoord, ivec3(0))) || any(greaterThanEqual(vCoord, ivec3(128)))) {
+        return false;
+    }
+    ivec3 tc = (vCoord + params.voxelOriginMod.xyz) & 127;
+    uint occ = texelFetch(voxelOccupancy, tc, 0).r;
+    if (occ == 0u) {
+        return false;
+    }
+    uint vtype = occ >> 28u;
+    return (vtype == 1u || vtype == 4u || vtype == 5u || vtype == 8u);
+}
+
 // Hardware trilinear + REPEAT sampling of the world-anchored volume.
 vec3 sampleBlockFogField(vec3 camRelBlocks) {
     vec3 q = params.blockFogAnchor.xyz + camRelBlocks * 2.0;
     vec3 uv = vec3(q.x * (1.0 / 128.0), q.y * (1.0 / 64.0), q.z * (1.0 / 128.0));
     return texture(blockFogVolume, uv).rgb;
+}
+
+// Clamps the trilinear footprint strictly inside the current voxel's 2x2x2 half-block sub-cells
+// whenever any adjacent or diagonal neighbor in the trilinear direction is a solid/partial blocker
+// (prevents hardware VK_FILTER_LINEAR bleed across walls, diagonal hill steps, and slabs/stairs).
+vec3 sampleBlockFogFieldClamped(vec3 camRelBlocks, vec3 posWin, ivec3 vCoord, bool inVoxWin, uint centerVType) {
+    vec3 clampedPos = camRelBlocks;
+    if (inVoxWin) {
+        if (centerVType == 5u || centerVType == 8u) {
+            vec3 clampedWin = clamp(posWin, vec3(vCoord) + 0.25, vec3(vCoord) + 0.75);
+            clampedPos = camRelBlocks + (clampedWin - posWin);
+        } else {
+            vec3 frac = posWin - vec3(vCoord);
+            int sx = (frac.x < 0.25) ? -1 : ((frac.x > 0.75) ? 1 : 0);
+            int sy = (frac.y < 0.25) ? -1 : ((frac.y > 0.75) ? 1 : 0);
+            int sz = (frac.z < 0.25) ? -1 : ((frac.z > 0.75) ? 1 : 0);
+            if ((sx | sy | sz) != 0) {
+                bool blockX = (sx != 0) && isSolidFogBlocker(vCoord + ivec3(sx, 0, 0));
+                bool blockY = (sy != 0) && isSolidFogBlocker(vCoord + ivec3(0, sy, 0));
+                bool blockZ = (sz != 0) && isSolidFogBlocker(vCoord + ivec3(0, 0, sz));
+                if (!blockX && !blockY && sx != 0 && sy != 0 && isSolidFogBlocker(vCoord + ivec3(sx, sy, 0))) {
+                    blockX = true;
+                    blockY = true;
+                }
+                if (!blockX && !blockZ && sx != 0 && sz != 0 && isSolidFogBlocker(vCoord + ivec3(sx, 0, sz))) {
+                    blockX = true;
+                    blockZ = true;
+                }
+                if (!blockY && !blockZ && sy != 0 && sz != 0 && isSolidFogBlocker(vCoord + ivec3(0, sy, sz))) {
+                    blockY = true;
+                    blockZ = true;
+                }
+                if (!blockX && !blockY && !blockZ && sx != 0 && sy != 0 && sz != 0
+                        && isSolidFogBlocker(vCoord + ivec3(sx, sy, sz))) {
+                    blockX = true;
+                    blockY = true;
+                    blockZ = true;
+                }
+                if (blockX || blockY || blockZ) {
+                    vec3 clampedWin = posWin;
+                    if (blockX) clampedWin.x = clamp(clampedWin.x, float(vCoord.x) + 0.25, float(vCoord.x) + 0.75);
+                    if (blockY) clampedWin.y = clamp(clampedWin.y, float(vCoord.y) + 0.25, float(vCoord.y) + 0.75);
+                    if (blockZ) clampedWin.z = clamp(clampedWin.z, float(vCoord.z) + 0.25, float(vCoord.z) + 0.75);
+                    clampedPos = camRelBlocks + (clampedWin - posWin);
+                }
+            }
+        }
+    }
+    return sampleBlockFogField(clampedPos);
 }
 
 void main() {
@@ -123,11 +192,12 @@ void main() {
     // in open ocean while staying 0.0 in sealed caves — never gate on MC eyeSkyLight).
     float shaftGate = doUwShafts ? 1.0 : 0.0;
 
+    vec3 sunDir = vec3(0.0, 1.0, 0.0);
     vec3 refrSun = vec3(0.0, -1.0, 0.0);
     float hg = 0.0;
     float ign = 0.5;
     if (shaftGate > 0.001) {
-        vec3 sunDir = normalize(params.sunDirAndElev.xyz);
+        sunDir = normalize(params.sunDirAndElev.xyz);
         vec3 rawRefr = refract(-sunDir, vec3(0.0, 1.0, 0.0), 1.0 / 1.2);
         refrSun = (length(rawRefr) > 0.1) ? normalize(rawRefr) : -sunDir;
         hg = min(phaseHG(dot(rayDir, -refrSun), 0.68) * 12.56637, 6.5);
@@ -158,62 +228,128 @@ void main() {
     float dt = tEnd / float(MARCH_STEPS);
     vec3 accum = vec3(0.0);
     float transmittance = 1.0;
+    bool hitSolidBf = false;
 
     for (int i = 0; i < MARCH_STEPS; ++i) {
-        if (hasBlockFog) {
+        if (hasBlockFog && !hitSolidBf) {
             // Deterministic midpoint quadrature: step center (i + 0.5) / MARCH_STEPS.
-            vec3 pos = rayOrigin + rayDir * ((float(i) + 0.5) * dt);
-            float worldY = params.camWorldPosAndTime.y + pos.y;
-            bool posInWater = (dimMode == 0) ? isVoxelWater(pos, underwater) : underwater;
-
-            float density;
-            float stepCalib = params.blockFogParams.x;
-            if (posInWater) {
-                density = UNDERWATER_DENSITY;
-                stepCalib *= UNDERWATER_CALIBRATION;
-            } else if (dimMode == 1) {
-                float heightMask = exp(-max(worldY - 32.0, 0.0) * 0.022);
-                density = 0.0045 + 0.0035 * heightMask;
-            } else if (dimMode == 2) {
-                density = 0.0022;
+            float stepDist = (float(i) + 0.5) * dt;
+            vec3 pos = rayOrigin + rayDir * stepDist;
+            vec3 posWin = pos + params.voxelCamOffset.xyz;
+            ivec3 vCoord = ivec3(floor(posWin));
+            bool inVoxWin = all(greaterThanEqual(posWin, vec3(0.0))) && all(lessThan(posWin, vec3(128.0)));
+            uint centerVType = 0u;
+            bool posInWater = underwater;
+            if (inVoxWin) {
+                ivec3 tc = (vCoord + params.voxelOriginMod.xyz) & 127;
+                uint occ = texelFetch(voxelOccupancy, tc, 0).r;
+                centerVType = occ >> 28u;
+                if (dimMode == 0) {
+                    posInWater = isVoxelWaterOcc(occ);
+                }
+            }
+            if (centerVType == 1u || centerVType == 4u) {
+                if (stepDist > 0.25) {
+                    hitSolidBf = true;
+                }
             } else {
-                float heightMask = exp(-max(worldY - 62.0, 0.0) * 0.045);
-                density = 0.00065 + 0.0014 * heightMask;
-            }
+                float worldY = params.camWorldPosAndTime.y + pos.y;
 
-            // Fade out well before the toroidal wrap seam (2x2x4 +Z limit = +30.0m) so stale cells never leak in.
-            vec3 margin = vec3(29.0, 13.5, 29.0) - abs(pos);
-            float edgeFade = smoothstep(0.0, 4.0, min(margin.x, min(margin.y, margin.z)));
-            if (edgeFade > 0.0) {
-                vec3 field = sampleBlockFogField(pos) * edgeFade;
-                accum += transmittance * field * (density * dt * INV_4PI * stepCalib);
+                float density;
+                float stepCalib = params.blockFogParams.x;
+                if (posInWater) {
+                    density = UNDERWATER_DENSITY;
+                    stepCalib *= UNDERWATER_CALIBRATION;
+                } else if (dimMode == 1) {
+                    float heightMask = exp(-max(worldY - 32.0, 0.0) * 0.022);
+                    density = 0.0045 + 0.0035 * heightMask;
+                } else if (dimMode == 2) {
+                    density = 0.0022;
+                } else {
+                    float heightMask = exp(-max(worldY - 62.0, 0.0) * 0.045);
+                    density = 0.00065 + 0.0014 * heightMask;
+                }
+
+                // Fade out well before the toroidal wrap seam (2x2x4 +Z limit = +30.0m) so stale cells never leak in.
+                vec3 margin = vec3(29.0, 13.5, 29.0) - abs(pos);
+                float edgeFade = smoothstep(0.0, 4.0, min(margin.x, min(margin.y, margin.z)));
+                if (edgeFade > 0.0) {
+                    vec3 field = sampleBlockFogFieldClamped(pos, posWin, vCoord, inVoxWin, centerVType) * edgeFade;
+                    accum += transmittance * field * (density * dt * INV_4PI * stepCalib);
+                }
+                // Zero-lag analytic dynamic entity light in-scatter (held torches, Blazes, fireballs, burning mobs)
+                uint dynCnt = min(dynLights.meta.x, 32u);
+                if (dynCnt > 0u) {
+                    vec3 dynField = vec3(0.0);
+                    for (uint dlIdx = 0u; dlIdx < dynCnt; ++dlIdx) {
+                        DynamicLight dl = dynLights.lights[dlIdx];
+                        float fogStr = dl.fogAndFlags.x;
+                        float fogRad = dl.fogAndFlags.y;
+                        if (fogStr <= 0.0 || fogRad <= 0.0) {
+                            continue;
+                        }
+                        vec3 toL = dl.posCamRelAndRadius.xyz - pos;
+                        float dist2 = dot(toL, toL);
+                        float r2 = fogRad * fogRad;
+                        if (dist2 >= r2) {
+                            continue;
+                        }
+                        float win = 1.0 - dist2 / r2;
+                        float atten = (win * win) / (dist2 + 0.65);
+                        vec3 L = toL * inversesqrt(max(dist2, 1e-4));
+                        float hgDyn = 0.55 + 0.45 * min(phaseHG(dot(rayDir, L), 0.55) * 12.56637, 4.0);
+                        bool isHeld = (uint(dl.fogAndFlags.w + 0.5) & DYN_LIGHT_FLAG_PLAYER_HELD) != 0u;
+                        float nearFade = isHeld ? smoothstep(0.35, 1.35, stepDist) : 1.0;
+                        dynField += dl.colorAndPower.rgb * (dl.colorAndPower.w * fogStr * atten * hgDyn * nearFade);
+                    }
+                    float dynLum = dot(dynField, vec3(0.2126, 0.7152, 0.0722));
+                    if (dynLum > 1e-6) {
+                        dynField *= (6.0 / dynLum) * tanh(dynLum / 6.0);
+                        accum += transmittance * dynField * (density * dt * INV_4PI * stepCalib);
+                    }
+                }
+                transmittance *= exp(-density * dt);
             }
-            transmittance *= exp(-density * dt);
         }
 
         if (shaftGate > 0.001 && uwShaftEnd > 0.05) {
             float uDist = (float(i) + ign) * shaftDt;
             vec3 uPos = rayOrigin + rayDir * uDist;
-            vec4 sc = params.shadowVP * vec4(uPos, 1.0);
-            if (sc.w > 1e-4) {
-                vec3 ndc = sc.xyz / sc.w;
-                if (max(abs(ndc.x), abs(ndc.y)) < 1.0 && ndc.z > 0.0 && ndc.z < 1.0) {
-                    vec2 suv = vec2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
-                    float mapZ = texture(shadowMap, suv).r;
-                    float sunVis = (mapZ < 0.99999 && (ndc.z - 0.00065) <= mapZ) ? 1.0 : 0.0;
-                    if (sunVis > 0.5 && atmo.cloudShadowBounds.w > 0.5) {
-                        sunVis *= sampleBeerShadowMap(beerShadowMap, atmo.cloudShadowVP, uPos, atmo.cloudShadowBounds);
+            float sunVis = 0.0;
+            bool hasSunSample = false;
+#if defined(HYBRID_USE_RT) && HYBRID_USE_RT
+            if ((uint(params.tlasCamOffset.w + 0.5) & (RT_FLAG_ACTIVE | RT_FLAG_FULL_SUN)) == (RT_FLAG_ACTIVE | RT_FLAG_FULL_SUN)) {
+                sunVis = rtIsOccludedOpaque(
+                    uPos + params.tlasCamOffset.xyz, sunDir, 0.05, 192.0,
+                    RT_MASK_SOLID | RT_MASK_LEAVES | RT_MASK_ENTITY) ? 0.0 : 1.0;
+                hasSunSample = true;
+            }
+#endif
+            if (!hasSunSample) {
+                vec4 sc = params.shadowVP * vec4(uPos, 1.0);
+                if (sc.w > 1e-4) {
+                    vec3 ndc = sc.xyz / sc.w;
+                    if (max(abs(ndc.x), abs(ndc.y)) < 1.0 && ndc.z > 0.0 && ndc.z < 1.0) {
+                        vec2 suv = vec2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+                        float mapZ = texture(shadowMap, suv).r;
+                        sunVis = (mapZ < 0.99999 && (ndc.z - 0.00065) <= mapZ) ? 1.0 : 0.0;
+                        hasSunSample = true;
                     }
-                    if (sunVis > 0.01) {
-                        vec3 wPos = params.camWorldPosAndTime.xyz + uPos;
-                        vec2 cUV = wPos.xz - (-refrSun.xz / max(-refrSun.y, 0.25)) * wPos.y;
-                        float caust = evalVolumetricCaustics(cUV, params.camWorldPosAndTime.w);
-                        float caust3 = 0.28 + 2.4 * (caust * caust * caust);
-                        vec3 uwAtt = pow(vec3(0.10, 0.56, 0.94), vec3(uDist * 0.04)) * exp(-UNDERWATER_DENSITY * uDist);
-                        float distNorm = 1.0 / max(3.5, uDist * 0.16);
-                        accum += vec3(0.18, 0.68, 1.00) * params.sunColorAndIntensity.rgb
-                                * (params.sunColorAndIntensity.w * caust3 * hg * distNorm * shaftGate * shaftDt * 0.036 * sunVis) * uwAtt;
-                    }
+                }
+            }
+            if (hasSunSample) {
+                if (sunVis > 0.5 && atmo.cloudShadowBounds.w > 0.5) {
+                    sunVis *= sampleBeerShadowMap(beerShadowMap, atmo.cloudShadowVP, uPos, atmo.cloudShadowBounds);
+                }
+                if (sunVis > 0.01) {
+                    vec3 wPos = params.camWorldPosAndTime.xyz + uPos;
+                    vec2 cUV = wPos.xz - (-refrSun.xz / max(-refrSun.y, 0.25)) * wPos.y;
+                    float caust = evalVolumetricCaustics(cUV, params.camWorldPosAndTime.w);
+                    float caust3 = 0.28 + 2.4 * (caust * caust * caust);
+                    vec3 uwAtt = pow(vec3(0.10, 0.56, 0.94), vec3(uDist * 0.04)) * exp(-UNDERWATER_DENSITY * uDist);
+                    float distNorm = 1.0 / max(3.5, uDist * 0.16);
+                    accum += vec3(0.18, 0.68, 1.00) * params.sunColorAndIntensity.rgb
+                            * (params.sunColorAndIntensity.w * caust3 * hg * distNorm * shaftGate * shaftDt * 0.036 * sunVis) * uwAtt;
                 }
             }
         }

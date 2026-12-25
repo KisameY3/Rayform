@@ -809,6 +809,45 @@ public final class VoxelBlockClassifier {
         return profile != null ? VoxelSectionData.packFogParams(profile.strength(), profile.radius()) : 0;
     }
 
+    /**
+     * Zero-allocation lookup of calibrated emissive RGB24 color and packed block-fog parameters
+     * for an emissive {@link Block} (used by {@link DynamicEntityLightManager} for held/dropped
+     * {@code BlockItem}s so dynamic lights match placed block emitters).
+     *
+     * @param outRgbFog length &gt;= 2 scratch array: {@code [0] = rgb24}, {@code [1] = packedFogParams}
+     */
+    public static void lookupDynamicBlockEmissive(Block block, BlockState defaultState, int[] outRgbFog) {
+        if (block == null || outRgbFog == null || outRgbFog.length < 2) {
+            return;
+        }
+        Integer override = EMISSIVE_COLOR_OVERRIDES.get(block);
+        int rgb24;
+        if (override != null) {
+            rgb24 = override;
+        } else if (defaultState != null) {
+            int col = defaultState.getMapColor(EmptyBlockGetter.INSTANCE, BlockPos.ZERO).col & 0x00FFFFFF;
+            rgb24 = (col != 0) ? col : 0xFFCC77;
+        } else {
+            rgb24 = 0xFFCC77;
+        }
+        outRgbFog[0] = rgb24;
+
+        FogProfile profile = FOG_PROFILES.get(block);
+        if (profile == null) {
+            if (block == Blocks.LAVA) {
+                profile = LAVA_FOG;
+            } else if (block instanceof AbstractCandleBlock) {
+                profile = CANDLE_FOG;
+            }
+        }
+        if (profile != null) {
+            outRgbFog[1] = VoxelSectionData.packFogParams(profile.strength(), profile.radius());
+        } else {
+            int em = defaultState != null ? defaultState.getLightEmission() : 0;
+            outRgbFog[1] = (em >= 10) ? VoxelSectionData.packFogParams(0.15f, 9.0f) : 0;
+        }
+    }
+
     private static boolean isSeeThroughTransparent(BlockState state) {
         if (state.getLightBlock() != 0 || state.canOcclude()) {
             return false;

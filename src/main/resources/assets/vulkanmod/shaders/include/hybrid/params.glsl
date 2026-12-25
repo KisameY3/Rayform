@@ -4,7 +4,7 @@
 // Canonical std430 SSBO parameter block field definitions.
 // Keep byte offsets in lockstep with the Java manager PARAMS_BYTES constants.
 
-// DirectLightManager.PARAMS_BYTES = 448
+// DirectLightManager.PARAMS_BYTES = 512
 #define HYBRID_DIRECT_LIGHT_PARAMS_FIELDS \
     mat4 invCurrMVP; \
     mat4 shadowVP; \
@@ -21,7 +21,8 @@
     vec4 farShadowCamOffset; \
     vec4 tlasCamOffset; \
     mat4 cloudShadowVP; \
-    vec4 cloudShadowBounds;
+    vec4 cloudShadowBounds; \
+    mat4 currJitteredVP;
 
 // GiManager.PARAMS_BYTES = 352
 #define HYBRID_GI_PARAMS_FIELDS \
