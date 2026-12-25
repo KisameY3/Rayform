@@ -168,7 +168,7 @@ public class SpirvPipeline {
             }
         }
 
-        remainingInputs.remove("_hybridSkyLight");
+        remainingInputs.removeIf(name -> name.startsWith("_hybrid"));
         if (!remainingInputs.isEmpty()) {
             Initializer.LOGGER.error("Shader expects inputs which are not being provided: {}", remainingInputs);
         }

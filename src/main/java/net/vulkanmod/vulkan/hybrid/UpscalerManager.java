@@ -86,7 +86,7 @@ public class UpscalerManager {
         this.depthR32f = HybridResourceUtil.createComputeTarget2D(
                 "Hybrid UpscalerDepthR32f", fsrInputW, fsrInputH, VK_FORMAT_R32_SFLOAT, false, true);
 
-        boolean needReactiveMask = (this.activeMode == NativeUpscaler.MODE_FSR3);
+        boolean needReactiveMask = (this.activeMode == NativeUpscaler.MODE_FSR3 || this.activeMode == NativeUpscaler.MODE_DLSS);
         int reactiveW = needReactiveMask ? this.renderWidth : 1;
         int reactiveH = needReactiveMask ? this.renderHeight : 1;
         this.reactiveMask = VulkanImage.builder(reactiveW, reactiveH)
@@ -137,6 +137,7 @@ public class UpscalerManager {
         this.erMotionDesc = new ImageDescriptor(4, "sampler2D", "gMotion", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
         this.extractReactivePipeline = ComputePipeline.builder("extract_reactive")
                 .setShaderResource("/assets/vulkanmod/shaders/hybrid/extract_reactive.comp")
+                .setPushConstantSize(16)
                 .addImageDescriptor(this.erInHdrDesc)
                 .addImageDescriptor(this.erOutReactiveDesc)
                 .addImageDescriptor(this.erNormalDesc)
@@ -305,6 +306,8 @@ public class UpscalerManager {
             VulkanImage hdrColor,
             float jitterX,
             float jitterY,
+            float jitterDeltaX,
+            float jitterDeltaY,
             float fovVerticalRad,
             boolean cameraCut
     ) {
@@ -342,12 +345,13 @@ public class UpscalerManager {
                 boolean depthTransitioned = false;
                 boolean hdrTransitioned = false;
                 boolean motionTransitioned = false;
+                boolean reactiveTransitioned = false;
                 boolean upscaledTransitioned = false;
                 try {
                     long reactiveImg = 0L;
                     long reactiveView = 0L;
                     int reactiveFmt = VK_FORMAT_UNDEFINED;
-                    if (!isDlss && this.reactiveMask != null && this.extractReactivePipeline != null
+                    if (this.reactiveMask != null && this.extractReactivePipeline != null
                             && this.reactiveMask.width == this.renderWidth && this.reactiveMask.height == this.renderHeight) {
                         ensureComputeReadLayout(stack, cmd, hdrColor, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
                         ensureComputeReadLayout(stack, cmd, gbuffer.getMotion(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
@@ -368,7 +372,15 @@ public class UpscalerManager {
                         this.erMotionDesc.setImage(gbuffer.getMotion());
                         int rx = HybridResourceUtil.divUp(this.renderWidth, 8);
                         int ry = HybridResourceUtil.divUp(this.renderHeight, 8);
-                        this.extractReactivePipeline.dispatch(cmd, frameIndex, rx, ry, 1);
+                        this.extractReactivePipeline.bind(cmd, frameIndex);
+                        this.extractReactivePipeline.pushConstantsFloat4(
+                                cmd,
+                                reset ? 0.0f : jitterDeltaX,
+                                reset ? 0.0f : jitterDeltaY,
+                                reset ? 0.0f : 1.0f,
+                                0.0f
+                        );
+                        this.extractReactivePipeline.dispatch(cmd, rx, ry, 1);
 
                         transitionToLayout(
                                 stack, cmd, this.reactiveMask,
@@ -376,8 +388,9 @@ public class UpscalerManager {
                                 VK_ACCESS_2_SHADER_WRITE_BIT_KHR,
                                 VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR,
                                 VK_ACCESS_2_SHADER_READ_BIT_KHR,
-                                VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+                                inputLayout
                         );
+                        reactiveTransitioned = isDlss;
                         reactiveImg = this.reactiveMask.getId();
                         reactiveView = this.reactiveMask.getImageView();
                         reactiveFmt = this.reactiveMask.format;
@@ -433,6 +446,10 @@ public class UpscalerManager {
                         this.upscaledHdr.setCurrentLayout(VK_IMAGE_LAYOUT_GENERAL);
                     }
                     if (isDlss) {
+                        if (reactiveTransitioned && this.reactiveMask != null) {
+                            this.reactiveMask.setCurrentLayout(VK_IMAGE_LAYOUT_GENERAL);
+                            restoreFromNativeToShaderRead(stack, cmd, this.reactiveMask);
+                        }
                         if (hdrTransitioned) {
                             hdrColor.setCurrentLayout(VK_IMAGE_LAYOUT_GENERAL);
                             restoreFromNativeToShaderRead(stack, cmd, hdrColor);

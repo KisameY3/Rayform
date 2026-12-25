@@ -3,6 +3,7 @@ package net.vulkanmod.vulkan.shader.descriptor;
 import net.vulkanmod.vulkan.memory.buffer.BufferSlice;
 import net.vulkanmod.vulkan.shader.layout.AlignedStruct;
 import net.vulkanmod.vulkan.shader.layout.Uniform;
+import org.lwjgl.system.MemoryUtil;
 
 import java.util.List;
 
@@ -15,6 +16,8 @@ public class UBO extends AlignedStruct implements Descriptor {
     public final BufferSlice bufferSlice;
     private boolean useGlobalBuffer;
     private boolean update;
+    private long rawCopyPtr = 0L;
+    private int rawCopySize = 0;
 
     public UBO(String name, int binding, int stages, int size, List<Uniform.Info> infoList) {
         super(infoList, size);
@@ -66,5 +69,30 @@ public class UBO extends AlignedStruct implements Descriptor {
 
     public void setUpdate(boolean update) {
         this.update = update;
+    }
+
+    public void setRawCopySource(long ptr, int size) {
+        this.rawCopyPtr = ptr;
+        this.rawCopySize = size;
+    }
+
+    public void clearRawCopySource() {
+        this.rawCopyPtr = 0L;
+        this.rawCopySize = 0;
+    }
+
+    @Override
+    public void update(long ptr) {
+        if (this.rawCopyPtr != 0L) {
+            int copyBytes = Math.min(Math.max(this.rawCopySize, 0), this.size);
+            if (copyBytes > 0) {
+                MemoryUtil.memCopy(this.rawCopyPtr, ptr, copyBytes);
+            }
+            if (copyBytes < this.size) {
+                MemoryUtil.memSet(ptr + copyBytes, 0, this.size - copyBytes);
+            }
+            return;
+        }
+        super.update(ptr);
     }
 }

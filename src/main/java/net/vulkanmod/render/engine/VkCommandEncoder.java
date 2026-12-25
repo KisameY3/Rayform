@@ -11,6 +11,7 @@ import com.mojang.blaze3d.platform.NativeImage;
 import com.mojang.blaze3d.systems.CommandEncoder;
 import com.mojang.blaze3d.systems.GpuQuery;
 import com.mojang.blaze3d.systems.RenderPass;
+import com.mojang.blaze3d.textures.FilterMode;
 import com.mojang.blaze3d.textures.GpuTexture;
 import com.mojang.blaze3d.textures.GpuTextureView;
 import com.mojang.blaze3d.vertex.VertexFormat;
@@ -26,6 +27,9 @@ import net.vulkanmod.vulkan.VRenderSystem;
 import net.vulkanmod.vulkan.Vulkan;
 import net.vulkanmod.vulkan.device.DeviceManager;
 import net.vulkanmod.vulkan.framebuffer.Framebuffer;
+import net.vulkanmod.vulkan.hybrid.ForwardEntityPassManager;
+import net.vulkanmod.vulkan.hybrid.HybridConfig;
+import net.vulkanmod.vulkan.hybrid.HybridWorldRenderer;
 import net.vulkanmod.vulkan.memory.MemoryManager;
 import net.vulkanmod.vulkan.memory.buffer.Buffer;
 import net.vulkanmod.vulkan.memory.buffer.StagingBuffer;
@@ -36,6 +40,7 @@ import net.vulkanmod.vulkan.shader.Pipeline;
 import net.vulkanmod.vulkan.shader.descriptor.ImageDescriptor;
 import net.vulkanmod.vulkan.shader.descriptor.UBO;
 import net.vulkanmod.vulkan.texture.ImageUtil;
+import net.vulkanmod.vulkan.texture.SamplerManager;
 import net.vulkanmod.vulkan.texture.VTextureSelector;
 import net.vulkanmod.vulkan.texture.VulkanImage;
 import net.vulkanmod.vulkan.util.VUtil;
@@ -58,8 +63,26 @@ public class VkCommandEncoder implements CommandEncoder {
     private static final Logger LOGGER = LogUtils.getLogger();
     private final VkGpuDevice device;
 
+    // Subtle negative depth bias for opaque entities in the hybrid MRT pass so flat feet/bases
+    // sitting <= 1 mm above terrain blocks (e.g. ChickenModel feet at y = blockTopY + 0.001 m)
+    // never Z-fight against the ground plane under half-res Halton(2,3) jitter + infinite far plane.
+    // Reused identically (biasMode = 1) by armor_entity_glint / entity_glint so VK_COMPARE_OP_EQUAL
+    // matches biased opaque armor/entity depth bit-for-bit without leaking onto transparent pixels.
+    private static final float HYBRID_ENTITY_DEPTH_BIAS_SLOPE = -1.0f;
+    private static final float HYBRID_ENTITY_DEPTH_BIAS_CONSTANT = -8.0f;
+    // Slightly stronger negative depth bias for LEQUAL coplanar forward HDR entity overlays (EYES,
+    // ENTITY_TRANSLUCENT_EMISSIVE, ENERGY_SWIRL, ARMOR_TRANSLUCENT, BREEZE_WIND) replayed onto gDepth
+    // so they always pass depth test cleanly over the biased opaque entity body without clipping walls.
+    private static final float HYBRID_FWD_OVERLAY_DEPTH_BIAS_SLOPE = -1.05f;
+    private static final float HYBRID_FWD_OVERLAY_DEPTH_BIAS_CONSTANT = -10.0f;
+
     @Nullable
     private RenderPipeline lastPipeline;
+    private int lastHybridBiasMode;
+    private final IdentityHashMap<RenderPipeline, Boolean> hybridOpaqueEntityCache = new IdentityHashMap<>();
+    private final IdentityHashMap<RenderPipeline, Boolean> hybridEntityPixelArtCache = new IdentityHashMap<>();
+    private final IdentityHashMap<RenderPipeline, Boolean> hybridForwardOverlayCache = new IdentityHashMap<>();
+    private final IdentityHashMap<RenderPipeline, Boolean> hybridGlintCache = new IdentityHashMap<>();
     private boolean inRenderPass;
 
     @Nullable
@@ -107,7 +130,7 @@ public class VkCommandEncoder implements CommandEncoder {
                     GlStateManager._clear(j);
                 }
 
-                return new VkRenderPass(this, depthTexture != null, true);
+                return new VkRenderPass(this, depthTexture != null, true, true);
             }
 
             if (colorAttachmentView.isClosed()) {
@@ -141,7 +164,7 @@ public class VkCommandEncoder implements CommandEncoder {
 
                 GlStateManager._viewport(0, 0, colorAttachmentView.getWidth(0), colorAttachmentView.getHeight(0));
                 this.lastPipeline = null;
-                return new VkRenderPass(this, depthTexture != null, true);
+                return new VkRenderPass(this, depthTexture != null, true, false);
             }
         }
 
@@ -260,6 +283,11 @@ public class VkCommandEncoder implements CommandEncoder {
 
     @Override
     public void clearDepthTexture(GpuTexture depthAttachment, double clearDepth) {
+        Renderer renderer = Renderer.getInstance();
+        if (renderer != null && renderer.isHybridHandPassActive()) {
+            // Native-res handDepth was already cleared to 1.0 when opening the upscaledHdr dynamic rendering pass.
+            return;
+        }
         if (this.inRenderPass) {
             throw new IllegalStateException("Close the existing render pass before creating a new one!");
         }
@@ -290,6 +318,8 @@ public class VkCommandEncoder implements CommandEncoder {
                     throw new IllegalArgumentException(
                             "Cannot write more data than this buffer can hold (attempting to write " + size + " bytes at offset " + gpuBufferSlice.offset() + " to " + gpuBufferSlice.length() + " slice size)"
                     );
+                } else if (vkGpuBuffer.hasCpuShadow()) {
+                    vkGpuBuffer.writeCpuShadow(gpuBufferSlice.offset(), byteBuffer);
                 } else {
                     long dstOffset = gpuBufferSlice.offset();
 
@@ -640,21 +670,26 @@ public class VkCommandEncoder implements CommandEncoder {
     public GpuFence createFence() {
         if (this.inRenderPass) {
             throw new IllegalStateException("Close the existing render pass before performing additional commands");
-        } else {
-//            throw new UnsupportedOperationException();
-            // TODO
-            return new GpuFence() {
-                @Override
-                public void close() {
+        }
+        Renderer renderer = Renderer.getInstance();
+        final long targetSerial = (renderer != null) ? renderer.getLastSubmittedFrameSerial() : 0L;
+        return new GpuFence() {
+            private boolean closed;
 
-                }
+            @Override
+            public void close() {
+                this.closed = true;
+            }
 
-                @Override
-                public boolean awaitCompletion(long l) {
+            @Override
+            public boolean awaitCompletion(long timeoutNanos) {
+                if (this.closed || targetSerial <= 0L) {
                     return true;
                 }
-            };
-        }
+                Renderer r = Renderer.getInstance();
+                return r == null || r.awaitFrameSerial(targetSerial, timeoutNanos);
+            }
+        };
     }
 
     @Override
@@ -726,8 +761,15 @@ public class VkCommandEncoder implements CommandEncoder {
                             VkGpuBuffer gpuBuffer1 = (VkGpuBuffer) gpuBufferSlice.buffer();
 
                             UBO ubo = pipeline.getUBO(blockBinding);
-                            ubo.setUseGlobalBuffer(false);
-                            ubo.getBufferSlice().set(gpuBuffer1.buffer, gpuBufferSlice.offset(), (int) gpuBufferSlice.length());
+                            if (gpuBuffer1.hasCpuShadow()) {
+                                ubo.setRawCopySource(gpuBuffer1.getCpuShadowPtr() + gpuBufferSlice.offset(), (int) gpuBufferSlice.length());
+                                ubo.setUseGlobalBuffer(true);
+                                ubo.setUpdate(true);
+                            } else {
+                                ubo.clearRawCopySource();
+                                ubo.setUseGlobalBuffer(false);
+                                ubo.getBufferSlice().set(gpuBuffer1.buffer, gpuBufferSlice.offset(), (int) gpuBufferSlice.length());
+                            }
                         }
                     });
 
@@ -740,6 +782,18 @@ public class VkCommandEncoder implements CommandEncoder {
     }
 
     protected void executeDraw(VkRenderPass renderPass, int vertexOffset, int firstIndex, int vertexCount, @Nullable VertexFormat.IndexType indexType, int instanceCount) {
+        if (HybridConfig.ENABLED && renderPass.isMainTarget() && renderPass.pipeline != null && renderPass.pipeline.getBlendFunction().isPresent()) {
+            Renderer renderer = Renderer.getInstance();
+            if (renderer != null && renderer.isHybridWorldPassActive() && !renderer.isHybridHandPassActive()
+                    && VkGpuDevice.shouldDeferToForwardPass(renderPass.pipeline)) {
+                HybridWorldRenderer hybrid = renderer.getHybridWorldRenderer();
+                ForwardEntityPassManager fwdMgr = (hybrid != null) ? hybrid.getForwardEntityPassManager() : null;
+                if (fwdMgr != null && !fwdMgr.isReplaying()
+                        && fwdMgr.recordEncoderDraw(renderPass, vertexOffset, firstIndex, vertexCount, indexType, instanceCount)) {
+                    return;
+                }
+            }
+        }
         if (this.trySetup(renderPass)) {
             if (GlRenderPass.VALIDATION) {
                 if (indexType != null) {
@@ -852,6 +906,7 @@ public class VkCommandEncoder implements CommandEncoder {
 
             // In case uniform buffer is not set, fallback to global buffer
             if (gpuBufferSlice == null) {
+                ubo.clearRawCopySource();
                 ubo.setUseGlobalBuffer(true);
                 ubo.setUpdate(true);
                 continue;
@@ -860,9 +915,21 @@ public class VkCommandEncoder implements CommandEncoder {
             VkGpuBuffer gpuBuffer = (VkGpuBuffer) gpuBufferSlice.buffer();
 
             assert ubo != null;
-            ubo.setUseGlobalBuffer(false);
-            ubo.getBufferSlice().set(gpuBuffer.buffer, gpuBufferSlice.offset(), (int) gpuBufferSlice.length());
+            if (gpuBuffer.hasCpuShadow()) {
+                ubo.setRawCopySource(gpuBuffer.getCpuShadowPtr() + gpuBufferSlice.offset(), (int) gpuBufferSlice.length());
+                ubo.setUseGlobalBuffer(true);
+                ubo.setUpdate(true);
+            } else {
+                ubo.clearRawCopySource();
+                ubo.setUseGlobalBuffer(false);
+                ubo.getBufferSlice().set(gpuBuffer.buffer, gpuBufferSlice.offset(), (int) gpuBufferSlice.length());
+            }
         }
+
+        Renderer renderer = Renderer.getInstance();
+        boolean useEntityLinearFilter = renderer != null
+                && (renderer.isHybridWorldPassActive() || renderer.isHybridHandPassActive())
+                && isHybridEntityPixelArt(renderPipeline);
 
         for (ImageDescriptor imageDescriptor : pipeline.getImageDescriptors()) {
             String uniformName = imageDescriptor.name;
@@ -882,7 +949,29 @@ public class VkCommandEncoder implements CommandEncoder {
             GlStateManager._activeTexture(33984 + samplerIndex);
             GlStateManager._bindTexture(gpuTexture.id);
 
-            gpuTexture.getVulkanImage().setSampler(textureSampler.sampler().getId());
+            VkSampler origSampler = textureSampler.sampler();
+            long samplerId = origSampler.getId();
+            if (useEntityLinearFilter
+                    && "Sampler0".equals(uniformName)
+                    && origSampler.getMinFilter() == FilterMode.NEAREST
+                    && origSampler.getMagFilter() == FilterMode.NEAREST) {
+                // Entity MRT shaders apply sampleNearestUV pixel-art AA (matching terrain_gbuffer.fsh),
+                // which requires LINEAR hardware filtering to anti-alias subpixel texel edges for FSR3/DLSS.
+                float maxLod = Math.max(0.0f, (float) (gpuTexture.getVulkanImage().mipLevels - 1));
+                samplerId = SamplerManager.getSampler(
+                        VkConst.of(origSampler.getAddressModeU()),
+                        VkConst.of(origSampler.getAddressModeV()),
+                        VK_FILTER_LINEAR,
+                        VK_FILTER_LINEAR,
+                        VK_SAMPLER_MIPMAP_MODE_LINEAR,
+                        maxLod,
+                        false,
+                        1.0f,
+                        -1
+                );
+            }
+
+            gpuTexture.getVulkanImage().setSampler(samplerId);
         }
 
     }
@@ -903,9 +992,93 @@ public class VkCommandEncoder implements CommandEncoder {
         return true;
     }
 
+    private boolean isHybridOpaqueEntity(RenderPipeline renderPipeline) {
+        Boolean cached = this.hybridOpaqueEntityCache.get(renderPipeline);
+        if (cached != null) {
+            return cached;
+        }
+        boolean result = VkGpuDevice.isHybridOpaqueEntityPipeline(renderPipeline);
+        this.hybridOpaqueEntityCache.put(renderPipeline, result ? Boolean.TRUE : Boolean.FALSE);
+        return result;
+    }
+
+    private boolean isHybridEntityPixelArt(RenderPipeline renderPipeline) {
+        Boolean cached = this.hybridEntityPixelArtCache.get(renderPipeline);
+        if (cached != null) {
+            return cached;
+        }
+        boolean result = VkGpuDevice.isHybridEntityPixelArtPipeline(renderPipeline);
+        this.hybridEntityPixelArtCache.put(renderPipeline, result ? Boolean.TRUE : Boolean.FALSE);
+        return result;
+    }
+
+    private boolean isHybridForwardOverlay(RenderPipeline renderPipeline) {
+        Boolean cached = this.hybridForwardOverlayCache.get(renderPipeline);
+        if (cached != null) {
+            return cached;
+        }
+        boolean result = VkGpuDevice.isHybridForwardOverlayPipeline(renderPipeline);
+        this.hybridForwardOverlayCache.put(renderPipeline, result ? Boolean.TRUE : Boolean.FALSE);
+        return result;
+    }
+
+    private boolean isHybridGlint(RenderPipeline renderPipeline) {
+        Boolean cached = this.hybridGlintCache.get(renderPipeline);
+        if (cached != null) {
+            return cached;
+        }
+        boolean result = VkGpuDevice.isHybridGlintPipeline(renderPipeline);
+        this.hybridGlintCache.put(renderPipeline, result ? Boolean.TRUE : Boolean.FALSE);
+        return result;
+    }
+
+    public void invalidateCachedPipelineState() {
+        this.lastPipeline = null;
+        this.lastHybridBiasMode = 0;
+    }
+
+    private static void applyHybridDepthBias(int biasMode) {
+        switch (biasMode) {
+            case 1 -> {
+                GlStateManager._polygonOffset(HYBRID_ENTITY_DEPTH_BIAS_SLOPE, HYBRID_ENTITY_DEPTH_BIAS_CONSTANT);
+                GlStateManager._enablePolygonOffset();
+            }
+            case 2 -> {
+                GlStateManager._polygonOffset(HYBRID_FWD_OVERLAY_DEPTH_BIAS_SLOPE, HYBRID_FWD_OVERLAY_DEPTH_BIAS_CONSTANT);
+                GlStateManager._enablePolygonOffset();
+            }
+            default -> GlStateManager._disablePolygonOffset();
+        }
+    }
+
     public void applyPipelineState(RenderPipeline renderPipeline) {
-        if (this.lastPipeline != renderPipeline) {
+        applyPipelineState(renderPipeline, null);
+    }
+
+    public void applyPipelineState(RenderPipeline renderPipeline, @Nullable String renderTypeName) {
+        Renderer renderer = Renderer.getInstance();
+        int hybridBiasMode = 0;
+        if (renderer != null
+                && renderPipeline.getDepthBiasConstant() == 0.0F
+                && renderPipeline.getDepthBiasScaleFactor() == 0.0F) {
+            if (renderer.isHybridWorldPassActive() && isHybridOpaqueEntity(renderPipeline)) {
+                hybridBiasMode = 1;
+            } else if (renderer.getActiveTargetSignature() == 3
+                    && !renderer.isHybridHandPassActive()) {
+                if (isHybridGlint(renderPipeline)) {
+                    // Exact depth-bias parity for VK_COMPARE_OP_EQUAL:
+                    // - armor_entity_glint / entity_glint match biased opaque armor/entity gDepth (-1.0, -8.0)
+                    // - glint / glint_translucent match unbiased ITEM_ENTITY_TRANSLUCENT_CULL gDepth (0.0, 0.0)
+                    hybridBiasMode = VkGpuDevice.isHybridEntityGlintRenderType(renderTypeName) ? 1 : 0;
+                } else if (isHybridForwardOverlay(renderPipeline)) {
+                    hybridBiasMode = 2;
+                }
+            }
+        }
+
+        if (this.lastPipeline != renderPipeline || this.lastHybridBiasMode != hybridBiasMode) {
             this.lastPipeline = renderPipeline;
+            this.lastHybridBiasMode = hybridBiasMode;
             if (renderPipeline.getDepthTestFunction() != DepthTestFunction.NO_DEPTH_TEST) {
                 GlStateManager._enableDepthTest();
                 GlStateManager._depthFunc(GlConst.toGl(renderPipeline.getDepthTestFunction()));
@@ -935,7 +1108,9 @@ public class VkCommandEncoder implements CommandEncoder {
             GlStateManager._polygonMode(1032, GlConst.toGl(renderPipeline.getPolygonMode()));
             GlStateManager._depthMask(renderPipeline.isWriteDepth());
             GlStateManager._colorMask(renderPipeline.isWriteColor(), renderPipeline.isWriteColor(), renderPipeline.isWriteColor(), renderPipeline.isWriteAlpha());
-            if (renderPipeline.getDepthBiasConstant() == 0.0F && renderPipeline.getDepthBiasScaleFactor() == 0.0F) {
+            if (hybridBiasMode != 0) {
+                applyHybridDepthBias(hybridBiasMode);
+            } else if (renderPipeline.getDepthBiasConstant() == 0.0F && renderPipeline.getDepthBiasScaleFactor() == 0.0F) {
                 GlStateManager._disablePolygonOffset();
             } else {
                 GlStateManager._polygonOffset(renderPipeline.getDepthBiasScaleFactor(), renderPipeline.getDepthBiasConstant());
@@ -952,6 +1127,10 @@ public class VkCommandEncoder implements CommandEncoder {
             }
 
             VRenderSystem.setPrimitiveTopologyGL(GlConst.toGl(renderPipeline.getVertexFormatMode()));
+        } else if (hybridBiasMode != 0 && !VRenderSystem.isPolygonOffsetEnabled()) {
+            // Re-apply after a command-buffer dynamic state reset (e.g. new frame or flushCmds)
+            // when the same entity pipeline happens to be bound first again.
+            applyHybridDepthBias(hybridBiasMode);
         }
     }
 

@@ -17,6 +17,7 @@ import org.lwjgl.vulkan.VkPipelineShaderStageCreateInfo;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.ByteBuffer;
+import java.nio.FloatBuffer;
 import java.nio.IntBuffer;
 import java.nio.LongBuffer;
 import java.nio.charset.StandardCharsets;
@@ -110,6 +111,22 @@ public class ComputePipeline extends Pipeline {
         }
         try (MemoryStack stack = stackPush()) {
             IntBuffer buf = stack.mallocInt(4);
+            buf.put(0, x);
+            buf.put(1, y);
+            buf.put(2, z);
+            buf.put(3, w);
+            vkCmdPushConstants(commandBuffer, this.pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, buf);
+        }
+    }
+
+    public void pushConstantsFloat4(VkCommandBuffer commandBuffer, float x, float y, float z, float w) {
+        if (this.rawPushConstantSize != 16) {
+            throw new IllegalArgumentException(
+                    "ComputePipeline '%s' expected %d push constant bytes, got 16"
+                            .formatted(this.name, this.rawPushConstantSize));
+        }
+        try (MemoryStack stack = stackPush()) {
+            FloatBuffer buf = stack.mallocFloat(4);
             buf.put(0, x);
             buf.put(1, y);
             buf.put(2, z);

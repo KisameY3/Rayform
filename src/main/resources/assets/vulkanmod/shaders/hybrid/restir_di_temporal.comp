@@ -178,8 +178,13 @@ void main() {
 
             float expectedPrevDist = length(camRelPos + params.cameraDeltaAndLightCnt.xyz);
             float relDistErr = abs(expectedPrevDist - prevDist) / max(expectedPrevDist, 1.0);
+            float motionPx = length(motion * vec2(size));
+            float maxRelDistErr = isEntityMat(matId)
+                    ? mix(0.14, 0.30, smoothstep(0.5, 5.0, motionPx))
+                    : 0.12;
+            float minNormDot = isEntityMat(matId) ? 0.78 : 0.80;
 
-            if (prevDist > 0.0 && prevDist < 1e6 && relDistErr < 0.12 && dot(N, prevN) > 0.80 && sameMatClass(matId, prevMatId)) {
+            if (prevDist > 0.0 && prevDist < 1e6 && relDistErr < maxRelDistErr && dot(N, prevN) > minNormDot && sameMatClass(matId, prevMatId)) {
                 uvec4 pState = texelFetch(resStatePrev, prevPx, 0);
                 uvec2 pStats = texelFetch(resStatsPrev, prevPx, 0).xy;
                 vec4 pColorM = unpackUnorm4x8(pStats.x);

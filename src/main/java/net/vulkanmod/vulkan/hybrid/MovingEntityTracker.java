@@ -1,10 +1,23 @@
 package net.vulkanmod.vulkan.hybrid;
 
 import it.unimi.dsi.fastutil.ints.Int2ObjectOpenHashMap;
+import net.minecraft.client.DeltaTracker;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.util.Mth;
+import net.minecraft.world.TickRateManager;
+import net.minecraft.world.entity.AreaEffectCloud;
+import net.minecraft.world.entity.Display;
 import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.ExperienceOrb;
+import net.minecraft.world.entity.LivingEntity;
+import net.minecraft.world.entity.animal.allay.Allay;
+import net.minecraft.world.entity.animal.squid.GlowSquid;
+import net.minecraft.world.entity.animal.squid.Squid;
+import net.minecraft.world.entity.boss.enderdragon.EndCrystal;
+import net.minecraft.world.entity.monster.Blaze;
+import net.minecraft.world.entity.monster.MagmaCube;
+import net.minecraft.world.entity.monster.Vex;
 import net.minecraft.world.phys.AABB;
 import net.vulkanmod.vulkan.util.MappedBuffer;
 import org.lwjgl.system.MemoryUtil;
@@ -12,25 +25,36 @@ import org.lwjgl.system.MemoryUtil;
 import java.util.Arrays;
 
 /**
- * Tracks moving entities near the camera across frames to emit per-entity motion vectors
- * with zero steady-state heap allocations.
+ * Tracks moving entities near the camera across frames to emit per-entity rigid motion vectors
+ * (translation + yaw rotation) and self-lit entity flags with zero steady-state heap allocations.
+ * Acts as fallback for non-{@code ModelPart} entities and entities exceeding the per-part slot cap.
  */
 public final class MovingEntityTracker {
 
     public static final int MAX_TRACKED_ENTITIES = 32;
     private static final double MAX_DIST_SQ = 48.0 * 48.0;
     private static final double MIN_MOVE_SQ = 1e-8;
+    private static final float MIN_YAW_RAD = 1e-4f;
+    private static final double TELEPORT_DIST_SQ = 16.0;
+    private static final double AABB_PAD_XZ = 0.45;
+    private static final double AABB_PAD_Y_MIN = 0.25;
+    private static final double AABB_PAD_Y_MAX = 0.45;
+    private static final double SQUID_AABB_PAD_XZ = 1.65;
+    private static final double SQUID_AABB_PAD_Y_MIN = 1.45;
+    private static final double SQUID_AABB_PAD_Y_MAX = 1.45;
     private static final int INITIAL_POS_POOL = 64;
 
-    private static final class PrevPos {
+    private static final class PrevState {
         double x;
         double y;
         double z;
+        float yawDeg;
 
-        void set(double x, double y, double z) {
+        void set(double x, double y, double z, float yawDeg) {
             this.x = x;
             this.y = y;
             this.z = z;
+            this.yawDeg = yawDeg;
         }
     }
 
@@ -39,12 +63,16 @@ public final class MovingEntityTracker {
         float minX, minY, minZ;
         float maxX, maxY, maxZ;
         float dx, dy, dz;
+        float dYawRad;
+        float selfLit;
 
         void set(
                 double dist2,
                 float minX, float minY, float minZ,
                 float maxX, float maxY, float maxZ,
-                float dx, float dy, float dz
+                float dx, float dy, float dz,
+                float dYawRad,
+                boolean selfLit
         ) {
             this.dist2 = dist2;
             this.minX = minX;
@@ -56,13 +84,15 @@ public final class MovingEntityTracker {
             this.dx = dx;
             this.dy = dy;
             this.dz = dz;
+            this.dYawRad = dYawRad;
+            this.selfLit = selfLit ? 1.0f : 0.0f;
         }
     }
 
     private final MovingEntityEntry[] topEntries = new MovingEntityEntry[MAX_TRACKED_ENTITIES];
-    private Int2ObjectOpenHashMap<PrevPos> prevEntityPositions = new Int2ObjectOpenHashMap<>(INITIAL_POS_POOL);
-    private Int2ObjectOpenHashMap<PrevPos> currEntityPositions = new Int2ObjectOpenHashMap<>(INITIAL_POS_POOL);
-    private PrevPos[] freeStack = new PrevPos[INITIAL_POS_POOL];
+    private Int2ObjectOpenHashMap<PrevState> prevEntityStates = new Int2ObjectOpenHashMap<>(INITIAL_POS_POOL);
+    private Int2ObjectOpenHashMap<PrevState> currEntityStates = new Int2ObjectOpenHashMap<>(INITIAL_POS_POOL);
+    private PrevState[] freeStack = new PrevState[INITIAL_POS_POOL];
     private int freeTop = 0;
 
     public MovingEntityTracker() {
@@ -70,14 +100,30 @@ public final class MovingEntityTracker {
             this.topEntries[i] = new MovingEntityEntry();
         }
         for (int i = 0; i < INITIAL_POS_POOL; i++) {
-            this.freeStack[i] = new PrevPos();
+            this.freeStack[i] = new PrevState();
         }
         this.freeTop = INITIAL_POS_POOL;
     }
 
+    public static boolean isSelfLitEntity(Entity entity) {
+        if (entity == null) {
+            return false;
+        }
+        if (entity instanceof GlowSquid glowSquid) {
+            return entity.displayFireAnimation()
+                    || DynamicEntityLightManager.evalGlowSquidGlowFactor(glowSquid.getDarkTicksRemaining()) > 0.0f;
+        }
+        return entity.displayFireAnimation()
+                || entity instanceof Blaze
+                || entity instanceof MagmaCube
+                || entity instanceof Allay
+                || entity instanceof Vex
+                || entity instanceof EndCrystal;
+    }
+
     public void reset() {
-        releaseAll(this.prevEntityPositions);
-        releaseAll(this.currEntityPositions);
+        releaseAll(this.prevEntityStates);
+        releaseAll(this.currEntityStates);
     }
 
     public void update(
@@ -90,9 +136,11 @@ public final class MovingEntityTracker {
     ) {
         Minecraft mc = Minecraft.getInstance();
         float partialTick = (mc != null && mc.getDeltaTracker() != null)
-                ? mc.getDeltaTracker().getGameTimeDeltaPartialTick(false)
+                ? mc.getDeltaTracker().getGameTimeDeltaPartialTick(true)
                 : 0.0f;
-        update(level, camX, camY, camZ, partialTick, metaBuf, entitiesBuf);
+        boolean firstPerson = mc != null && mc.options != null && mc.options.getCameraType().isFirstPerson();
+        Entity cameraEntity = mc != null ? mc.getCameraEntity() : null;
+        update(level, camX, camY, camZ, partialTick, firstPerson, cameraEntity, metaBuf, entitiesBuf);
     }
 
     public void update(
@@ -101,6 +149,8 @@ public final class MovingEntityTracker {
             double camY,
             double camZ,
             float partialTick,
+            boolean firstPerson,
+            Entity cameraEntity,
             MappedBuffer metaBuf,
             MappedBuffer entitiesBuf
     ) {
@@ -108,22 +158,36 @@ public final class MovingEntityTracker {
             return;
         }
         if (level == null || !HybridConfig.ENABLED) {
-            releaseAll(this.prevEntityPositions);
+            releaseAll(this.prevEntityStates);
             MemoryUtil.memPutFloat(metaBuf.ptr, 0.0f);
             return;
         }
+
+        Minecraft mc = Minecraft.getInstance();
+        DeltaTracker deltaTracker = (mc != null) ? mc.getDeltaTracker() : null;
+        TickRateManager tickRateManager = level.tickRateManager();
 
         int count = 0;
         int farthestIdx = 0;
         double farthestDist2 = -1.0;
 
         for (Entity entity : level.entitiesForRendering()) {
-            if (entity == null || entity.isRemoved()) {
+            if (entity == null
+                    || entity.isRemoved()
+                    || entity.isSpectator()
+                    || entity instanceof ExperienceOrb
+                    || entity instanceof AreaEffectCloud
+                    || entity instanceof Display
+                    || (firstPerson && entity == cameraEntity)) {
                 continue;
             }
-            double ex = Mth.lerp(partialTick, entity.xo, entity.getX());
-            double ey = Mth.lerp(partialTick, entity.yo, entity.getY());
-            double ez = Mth.lerp(partialTick, entity.zo, entity.getZ());
+            float entPartialTick = (deltaTracker != null && tickRateManager != null)
+                    ? deltaTracker.getGameTimeDeltaPartialTick(!tickRateManager.isEntityFrozen(entity))
+                    : partialTick;
+
+            double ex = Mth.lerp(entPartialTick, entity.xOld, entity.getX());
+            double ey = Mth.lerp(entPartialTick, entity.yOld, entity.getY());
+            double ez = Mth.lerp(entPartialTick, entity.zOld, entity.getZ());
             double rx = ex - camX;
             double ry = ey - camY;
             double rz = ez - camZ;
@@ -132,23 +196,43 @@ public final class MovingEntityTracker {
                 continue;
             }
 
+            float yawDeg = computeEntityYawDeg(entity, entPartialTick);
+            boolean selfLit = isSelfLitEntity(entity);
+
             int id = entity.getId();
-            PrevPos prev = this.prevEntityPositions.remove(id);
+            PrevState prev = this.prevEntityStates.remove(id);
+            double dx = 0.0;
+            double dy = 0.0;
+            double dz = 0.0;
+            float dYawRad = 0.0f;
             if (prev == null) {
-                if (!this.currEntityPositions.containsKey(id)) {
-                    this.currEntityPositions.put(id, acquirePrevPos(ex, ey, ez));
+                if (!this.currEntityStates.containsKey(id)) {
+                    this.currEntityStates.put(id, acquirePrevState(ex, ey, ez, yawDeg));
                 }
-                continue;
-            }
+                if (!selfLit) {
+                    continue;
+                }
+            } else {
+                dx = ex - prev.x;
+                dy = ey - prev.y;
+                dz = ez - prev.z;
+                float dYawDeg = wrapDegrees(yawDeg - prev.yawDeg);
+                dYawRad = (float) Math.toRadians(dYawDeg);
+                prev.set(ex, ey, ez, yawDeg);
+                this.currEntityStates.put(id, prev);
 
-            double dx = ex - prev.x;
-            double dy = ey - prev.y;
-            double dz = ez - prev.z;
-            prev.set(ex, ey, ez);
-            this.currEntityPositions.put(id, prev);
-
-            if (dx * dx + dy * dy + dz * dz < MIN_MOVE_SQ) {
-                continue;
+                double moveSq = dx * dx + dy * dy + dz * dz;
+                if (moveSq > TELEPORT_DIST_SQ) {
+                    dx = 0.0;
+                    dy = 0.0;
+                    dz = 0.0;
+                    dYawRad = 0.0f;
+                    if (!selfLit) {
+                        continue;
+                    }
+                } else if (moveSq < MIN_MOVE_SQ && Math.abs(dYawRad) < MIN_YAW_RAD && !selfLit) {
+                    continue;
+                }
             }
 
             int slot;
@@ -164,17 +248,23 @@ public final class MovingEntityTracker {
             double bxOff = ex - entity.getX();
             double byOff = ey - entity.getY();
             double bzOff = ez - entity.getZ();
+            boolean isSquid = entity instanceof Squid;
+            double padXZ = isSquid ? SQUID_AABB_PAD_XZ : AABB_PAD_XZ;
+            double padYMin = isSquid ? SQUID_AABB_PAD_Y_MIN : AABB_PAD_Y_MIN;
+            double padYMax = isSquid ? SQUID_AABB_PAD_Y_MAX : AABB_PAD_Y_MAX;
             this.topEntries[slot].set(
                     dist2,
-                    (float) (bb.minX + bxOff - camX - 0.25),
-                    (float) (bb.minY + byOff - camY - 0.25),
-                    (float) (bb.minZ + bzOff - camZ - 0.25),
-                    (float) (bb.maxX + bxOff - camX + 0.25),
-                    (float) (bb.maxY + byOff - camY + 0.25),
-                    (float) (bb.maxZ + bzOff - camZ + 0.25),
+                    (float) (bb.minX + bxOff - camX - padXZ),
+                    (float) (bb.minY + byOff - camY - padYMin),
+                    (float) (bb.minZ + bzOff - camZ - padXZ),
+                    (float) (bb.maxX + bxOff - camX + padXZ),
+                    (float) (bb.maxY + byOff - camY + padYMax),
+                    (float) (bb.maxZ + bzOff - camZ + padXZ),
                     (float) dx,
                     (float) dy,
-                    (float) dz
+                    (float) dz,
+                    dYawRad,
+                    selfLit
             );
 
             if (count == MAX_TRACKED_ENTITIES) {
@@ -190,6 +280,17 @@ public final class MovingEntityTracker {
             }
         }
 
+        // Insertion-sort topEntries ascending by distance so closer entities always win FS AABB lookup.
+        for (int i = 1; i < count; i++) {
+            MovingEntityEntry key = this.topEntries[i];
+            int j = i - 1;
+            while (j >= 0 && this.topEntries[j].dist2 > key.dist2) {
+                this.topEntries[j + 1] = this.topEntries[j];
+                j--;
+            }
+            this.topEntries[j + 1] = key;
+        }
+
         long entPtr = entitiesBuf.ptr;
         for (int i = 0; i < count; i++) {
             MovingEntityEntry e = this.topEntries[i];
@@ -197,11 +298,11 @@ public final class MovingEntityTracker {
             MemoryUtil.memPutFloat(base, e.minX);
             MemoryUtil.memPutFloat(base + 4L, e.minY);
             MemoryUtil.memPutFloat(base + 8L, e.minZ);
-            MemoryUtil.memPutFloat(base + 12L, 0.0f);
+            MemoryUtil.memPutFloat(base + 12L, e.dYawRad);
             MemoryUtil.memPutFloat(base + 16L, e.maxX);
             MemoryUtil.memPutFloat(base + 20L, e.maxY);
             MemoryUtil.memPutFloat(base + 24L, e.maxZ);
-            MemoryUtil.memPutFloat(base + 28L, 0.0f);
+            MemoryUtil.memPutFloat(base + 28L, e.selfLit);
             MemoryUtil.memPutFloat(base + 32L, e.dx);
             MemoryUtil.memPutFloat(base + 36L, e.dy);
             MemoryUtil.memPutFloat(base + 40L, e.dz);
@@ -214,39 +315,61 @@ public final class MovingEntityTracker {
         MemoryUtil.memPutFloat(metaPtr + 8L, 0.0f);
         MemoryUtil.memPutFloat(metaPtr + 12L, 0.0f);
 
-        // Return any expired / out-of-range previous entity positions to the free stack.
-        releaseAll(this.prevEntityPositions);
+        // Return any expired / out-of-range previous entity states to the free stack.
+        releaseAll(this.prevEntityStates);
 
-        Int2ObjectOpenHashMap<PrevPos> tmp = this.prevEntityPositions;
-        this.prevEntityPositions = this.currEntityPositions;
-        this.currEntityPositions = tmp;
+        Int2ObjectOpenHashMap<PrevState> tmp = this.prevEntityStates;
+        this.prevEntityStates = this.currEntityStates;
+        this.currEntityStates = tmp;
     }
 
-    private PrevPos acquirePrevPos(double x, double y, double z) {
-        PrevPos pos = (this.freeTop > 0) ? this.freeStack[--this.freeTop] : new PrevPos();
-        if (this.freeTop >= 0 && this.freeTop < this.freeStack.length && this.freeStack[this.freeTop] == pos) {
+    private static float computeEntityYawDeg(Entity entity, float partialTick) {
+        if (entity instanceof LivingEntity living) {
+            return lerpAngleDeg(partialTick, living.yBodyRotO, living.yBodyRot);
+        }
+        return lerpAngleDeg(partialTick, entity.yRotO, entity.getYRot());
+    }
+
+    static float wrapDegrees(float deg) {
+        float r = deg % 360.0f;
+        if (r >= 180.0f) {
+            r -= 360.0f;
+        }
+        if (r < -180.0f) {
+            r += 360.0f;
+        }
+        return r;
+    }
+
+    private static float lerpAngleDeg(float t, float startDeg, float endDeg) {
+        return startDeg + t * wrapDegrees(endDeg - startDeg);
+    }
+
+    private PrevState acquirePrevState(double x, double y, double z, float yawDeg) {
+        PrevState state = (this.freeTop > 0) ? this.freeStack[--this.freeTop] : new PrevState();
+        if (this.freeTop >= 0 && this.freeTop < this.freeStack.length && this.freeStack[this.freeTop] == state) {
             this.freeStack[this.freeTop] = null;
         }
-        pos.set(x, y, z);
-        return pos;
+        state.set(x, y, z, yawDeg);
+        return state;
     }
 
-    private void releasePrevPos(PrevPos pos) {
-        if (pos == null) {
+    private void releasePrevState(PrevState state) {
+        if (state == null) {
             return;
         }
         if (this.freeTop >= this.freeStack.length) {
             this.freeStack = Arrays.copyOf(this.freeStack, this.freeStack.length * 2);
         }
-        this.freeStack[this.freeTop++] = pos;
+        this.freeStack[this.freeTop++] = state;
     }
 
-    private void releaseAll(Int2ObjectOpenHashMap<PrevPos> map) {
+    private void releaseAll(Int2ObjectOpenHashMap<PrevState> map) {
         if (map.isEmpty()) {
             return;
         }
-        for (PrevPos p : map.values()) {
-            releasePrevPos(p);
+        for (PrevState p : map.values()) {
+            releasePrevState(p);
         }
         map.clear();
     }

@@ -99,7 +99,7 @@ void main() {
     vec4 centerNm = texelFetch(gNormalMat, px, 0);
     f16vec3 nRaw = f16vec3(centerNm.rgb);
     uint currMatId = unpackMatId(centerNm.a);
-    bool currIsEntity = (currMatId == 8u);
+    bool currIsEntity = isEntityMat(currMatId);
     float16_t nLen2 = dot(nRaw, nRaw);
     f16vec3 N = (nLen2 > 1e-4hf) ? (nRaw * inversesqrt(nLen2)) : f16vec3(0.0hf, 1.0hf, 0.0hf);
 
@@ -121,9 +121,11 @@ void main() {
     float pm1 = 0.0;
     float prevVar = 0.0;
     vec2 motion = vec2(0.0);
+    float motionPx = 0.0;
 
     if (params.flags.y != 0) {
         motion = texelFetch(gMotion, px, 0).xy;
+        motionPx = length(motion * vec2(renderSize));
         // HybridWorldRenderer applies ndcJitter = (-2*jx/W, +2*jy/H) with inverted-Y viewport
         // (uv.x = 0.5*ndc.x + 0.5, uv.y = 0.5 - 0.5*ndc.y), so jittered screen UV is shifted by
         // (-j/size): s_curr = u_curr - j_curr/size, s_prev = u_prev - j_prev/size.
@@ -145,7 +147,9 @@ void main() {
                 vec3 camRelPos = reconstructCamRelPos(params.invCurrMVP, uv, depth);
                 expectedPrevDist = length(camRelPos + params.cameraDelta.xyz);
             }
-            float distTol = currIsEntity ? (max(expectedPrevDist, 0.5) * 0.035) : (max(expectedPrevDist, 1.0) * 0.10);
+            float entDistTol = max(max(expectedPrevDist, 0.5) * clamp(0.10 + motionPx * 0.025, 0.10, 0.30), 0.15);
+            float distTol = currIsEntity ? entDistTol : (max(expectedPrevDist, 1.0) * 0.10);
+            float16_t minNormDot = currIsEntity ? 0.78hf : 0.85hf;
 
             for (int dy = 0; dy <= 1; ++dy) {
                 float16_t py = (dy == 0) ? (1.0hf - pf.y) : pf.y;
@@ -160,11 +164,11 @@ void main() {
                     }
                     vec4 prevNm = texelFetch(prevNormalHistory, pp, 0);
                     uint prevMatId = unpackMatId(prevNm.a);
-                    if ((prevMatId == 8u) != currIsEntity) {
+                    if (isEntityMat(prevMatId) != currIsEntity) {
                         continue;
                     }
                     f16vec3 prevN = f16vec3(prevNm.rgb);
-                    if (dot(N, prevN) < 0.85hf) {
+                    if (dot(N, prevN) < minNormDot) {
                         continue;
                     }
 
@@ -216,7 +220,11 @@ void main() {
             if (nbDist > 1e8 || abs(nbDist - currDist) > clampDistTol) {
                 continue;
             }
-            f16vec3 nbNRaw = f16vec3(texelFetch(gNormalMat, np, 0).rgb);
+            vec4 nbNm = texelFetch(gNormalMat, np, 0);
+            if (isEntityMat(unpackMatId(nbNm.a)) != currIsEntity) {
+                continue;
+            }
+            f16vec3 nbNRaw = f16vec3(nbNm.rgb);
             float16_t nbNLen2 = dot(nbNRaw, nbNRaw);
             f16vec3 nbN = (nbNLen2 > 1e-4hf) ? (nbNRaw * inversesqrt(nbNLen2)) : f16vec3(0.0hf);
             if (dot(N, nbN) <= 0.80hf) {
@@ -264,12 +272,14 @@ void main() {
             }
         }
 
-        float maxHist = currIsEntity ? 4.0 : 64.0;
+        float entSpeedT = smoothstep(0.5, 5.0, motionPx);
+        float maxHist = currIsEntity ? mix(20.0, 10.0, entSpeedT) : 64.0;
         historyLen = min(prevLen + 1.0, maxHist);
-        float motionPx = length(motion) * float(max(renderSize.x, renderSize.y));
-        float minAlpha = currIsEntity ? 0.30 : ((motionPx < 0.25 && historyLen >= 8.0) ? 0.04 : 0.06);
+        float minAlpha = currIsEntity
+                ? mix(0.08, 0.16, entSpeedT)
+                : ((motionPx < 0.25 && historyLen >= 8.0) ? 0.04 : 0.06);
         float16_t alpha = float16_t(max(1.0 / historyLen, minAlpha));
-        float alphaMom = max(1.0 / historyLen, currIsEntity ? 0.25 : 0.04);
+        float alphaMom = max(1.0 / historyLen, currIsEntity ? mix(0.08, 0.16, entSpeedT) : 0.04);
 
         accumIrrad = mix(prevIrrad, filteredCurr, alpha);
         m1 = mix(prevMoments.x, filteredCurrLum, alphaMom);

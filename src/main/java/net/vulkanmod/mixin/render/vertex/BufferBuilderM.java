@@ -13,6 +13,10 @@ import org.joml.Matrix4f;
 import org.joml.Vector3fc;
 import org.lwjgl.system.MemoryUtil;
 import org.spongepowered.asm.mixin.*;
+import org.spongepowered.asm.mixin.injection.At;
+import org.spongepowered.asm.mixin.injection.Inject;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
 @Mixin(BufferBuilder.class)
 public abstract class BufferBuilderM
@@ -21,6 +25,7 @@ public abstract class BufferBuilderM
     @Shadow private boolean fastFormat;
     @Shadow private boolean fullFormat;
     @Shadow private VertexFormat format;
+    @Shadow private long vertexPointer;
 
     @Shadow protected abstract long beginVertex();
 
@@ -29,7 +34,33 @@ public abstract class BufferBuilderM
 
     @Shadow protected abstract long beginElement(VertexFormatElement vertexFormatElement);
 
+    @Unique private int normalPaddingOffset = -1;
+
     private long ptr;
+
+    @Inject(method = "<init>", at = @At("TAIL"))
+    private void initNormalPaddingOffset(ByteBufferBuilder buffer, VertexFormat.Mode mode, VertexFormat format, CallbackInfo ci) {
+        if (format != null && format.contains(VertexFormatElement.NORMAL)) {
+            int padOff = format.getOffset(VertexFormatElement.NORMAL) + 3;
+            boolean hasPadding = (padOff < format.getVertexSize());
+            if (hasPadding) {
+                for (VertexFormatElement elem : format.getElements()) {
+                    if (elem != VertexFormatElement.NORMAL && format.getOffset(elem) == padOff) {
+                        hasPadding = false;
+                        break;
+                    }
+                }
+            }
+            this.normalPaddingOffset = hasPadding ? padOff : -1;
+        }
+    }
+
+    @Inject(method = "setNormal", at = @At("TAIL"))
+    private void clearNormalTagByte(float x, float y, float z, CallbackInfoReturnable<VertexConsumer> cir) {
+        if (this.normalPaddingOffset >= 0 && this.vertexPointer != -1L) {
+            MemoryUtil.memPutByte(this.vertexPointer + this.normalPaddingOffset, (byte) 0);
+        }
+    }
 
     public void vertex(float x, float y, float z, int packedColor, float u, float v, int overlay, int light, int packedNormal) {
         this.ptr = this.beginVertex();
