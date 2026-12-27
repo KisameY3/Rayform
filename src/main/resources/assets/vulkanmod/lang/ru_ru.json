@@ -1,0 +1,20 @@
+{
+  "vulkanmod.options.perfHud.mode": "Панель производительности",
+  "vulkanmod.options.perfHud.mode.off": "Выкл",
+  "vulkanmod.options.perfHud.mode.compact": "Компактный",
+  "vulkanmod.options.perfHud.mode.standard": "Стандартный",
+  "vulkanmod.options.perfHud.mode.detailed": "Подробный",
+  "vulkanmod.options.perfHud.mode.tooltip": "Показывает FPS, график времени кадра, распределение GPU/CPU и память в реальном времени. Горячие клавиши: Alt+F9 — вкл/выкл, Alt+Shift+F9 — переключить режим.",
+  "vulkanmod.options.perfHud.corner": "Позиция панели",
+  "vulkanmod.options.perfHud.corner.topLeft": "Сверху слева",
+  "vulkanmod.options.perfHud.corner.topRight": "Сверху справа",
+  "vulkanmod.options.perfHud.corner.tooltip": "Угол экрана, в котором закреплена панель производительности.",
+  "vulkanmod.options.perfHud.opacity": "Непрозрачность панели",
+  "vulkanmod.options.perfHud.opacity.tooltip": "Непрозрачность фона панели производительности.",
+  "vulkanmod.options.perfHud.scale": "Масштаб панели",
+  "vulkanmod.options.perfHud.scale.tooltip": "Масштаб отображения панели производительности в процентах.",
+  "vulkanmod.options.perfHud.refreshMs": "Интервал обновления",
+  "vulkanmod.options.perfHud.refreshMs.tooltip": "Интервал обновления числовых показателей в миллисекундах. Графики обновляются каждый кадр.",
+  "vulkanmod.options.perfHud.showInF3": "Показывать в F3",
+  "vulkanmod.options.perfHud.showInF3.tooltip": "Не скрывать панель производительности при открытом экране отладки F3."
+}

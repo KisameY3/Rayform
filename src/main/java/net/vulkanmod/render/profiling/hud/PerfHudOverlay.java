@@ -1,0 +1,691 @@
+package net.vulkanmod.render.profiling.hud;
+
+import net.minecraft.client.Minecraft;
+import net.minecraft.client.gui.Font;
+import net.minecraft.client.gui.GuiGraphics;
+import org.joml.Matrix3x2fStack;
+
+/**
+ * Modern dark-glass real-time Performance Metrics HUD overlay supporting
+ * {@link PerfHudMode#COMPACT}, {@link PerfHudMode#STANDARD}, and {@link PerfHudMode#DETAILED}
+ * layouts in both Hybrid Path Tracing and Raster modes.
+ *
+ * <p>All panel backgrounds, borders, dividers, graphs, bars, and histograms are batched into
+ * a single {@link MetricsBatchRenderer} pass (1 Vulkan draw call) before rendering pre-formatted
+ * text with explicit non-zero ARGB alpha. Steady-state frames between {@link PerfHudConfig#REFRESH_MS}
+ * ticks perform zero heap allocations.</p>
+ */
+public final class PerfHudOverlay {
+
+    public static PerfHudOverlay INSTANCE;
+
+    private static final float SCREEN_MARGIN = 6.0f;
+
+    private static final float COMPACT_W = 232.0f;
+    private static final float COMPACT_H = 82.0f;
+    private static final float STANDARD_W = 304.0f;
+    private static final float DETAILED_W = 344.0f;
+
+    // Dark-glass palette (all text colors carry explicit non-zero ARGB alpha)
+    private static final int BG_BASE_RGB = 0x0B0E14;
+    private static final int GRAPH_BG_RGB = 0x06080C;
+    private static final int BORDER_COLOR = 0x28FFFFFF;
+    private static final int GRAPH_BORDER_COLOR = 0x22FFFFFF;
+    private static final int DIVIDER_COLOR = 0x20FFFFFF;
+    private static final int BAR_TRACK_COLOR = 0x5518202C;
+
+    private static final int TEXT_PRIMARY = 0xFFF1F5F9;
+    private static final int TEXT_SECONDARY = 0xFFB8C2D1;
+    private static final int TEXT_MUTED = 0xFF8A95A8;
+    private static final int TEXT_NESTED = 0xFF94A3B8;
+    private static final int TEXT_GRAPH_LABEL = 0xBB94A3B8;
+
+    private static final int CURVE_FRAME_AREA_TOP = 0x4238BDF8;
+    private static final int CURVE_FRAME_AREA_BOT = 0x080B1220;
+    private static final int CURVE_FRAME_LINE = 0xFFF1F5F9;
+    private static final int CURVE_SPIKE_PIP = 0xFFF87171;
+    private static final int CURVE_GPU_LINE = 0xFFFBBF24;
+    private static final int CURVE_CPU_LINE = 0xFF38BDF8;
+    private static final int REF_70_FPS_COLOR = 0x664ADE80;
+    private static final int REF_60_FPS_COLOR = 0x66FBBF24;
+
+    private static final int CPU_BAR_ACTIVE_COLOR = 0xFF38BDF8;
+    private static final int CPU_BAR_WAIT_COLOR = 0xFFA78BFA;
+
+    private static final int[] GPU_GROUP_COLORS = new int[FrameMetricsRing.GPU_GROUP_COUNT];
+    static {
+        for (int i = 0; i < FrameMetricsRing.GPU_GROUP_COUNT; i++) {
+            GPU_GROUP_COLORS[i] = FrameMetricsRing.GpuPassGroup.VALUES[i].argbColor;
+        }
+    }
+
+    private static final int[] HIST_BUCKET_COLORS = {
+            0xFF34D399, // <8ms
+            0xFF4ADE80, // 8-14.3ms
+            0xFFFBBF24, // 14.3-16.7ms
+            0xFFFB923C, // 16.7-25ms
+            0xFFF87171  // >25ms
+    };
+
+    private final Minecraft minecraft;
+    private final MetricsBatchRenderer batch = new MetricsBatchRenderer();
+    private final MetricsSnapshot snapshot = new MetricsSnapshot();
+
+    public PerfHudOverlay(Minecraft minecraft) {
+        this.minecraft = minecraft;
+    }
+
+    public static void createInstance(Minecraft minecraft) {
+        INSTANCE = new PerfHudOverlay(minecraft);
+    }
+
+    public MetricsSnapshot getSnapshot() {
+        return this.snapshot;
+    }
+
+    public void render(GuiGraphics guiGraphics) {
+        PerfHudMode mode = PerfHudConfig.MODE;
+        if (mode == PerfHudMode.OFF || PerfHudConfig.isSuppressedByBench() || guiGraphics == null) {
+            return;
+        }
+
+        Font font = (this.minecraft != null) ? this.minecraft.font : null;
+        if (font == null) {
+            return;
+        }
+
+        this.snapshot.updateIfDue(this.minecraft);
+
+        float panelW = computePanelWidth(mode);
+        float panelH = computePanelHeight(mode);
+
+        int guiW = guiGraphics.guiWidth();
+        int guiH = guiGraphics.guiHeight();
+        float scale = PerfHudConfig.SCALE_PERCENT / 100.0f;
+
+        // Shrink gracefully if the viewport is smaller than the scaled panel
+        float maxW = Math.max(64.0f, guiW - SCREEN_MARGIN * 2.0f);
+        float maxH = Math.max(64.0f, guiH - SCREEN_MARGIN * 2.0f);
+        if (panelW * scale > maxW) {
+            scale = maxW / panelW;
+        }
+        if (panelH * scale > maxH) {
+            scale = Math.min(scale, maxH / panelH);
+        }
+
+        float scaledW = panelW * scale;
+        float scaledH = panelH * scale;
+
+        float panelX;
+        if (PerfHudConfig.CORNER == PerfHudCorner.TOP_RIGHT) {
+            panelX = Math.max(SCREEN_MARGIN, guiW - SCREEN_MARGIN - scaledW);
+        } else {
+            panelX = SCREEN_MARGIN;
+        }
+        panelX = Math.max(SCREEN_MARGIN, Math.min(panelX, Math.max(SCREEN_MARGIN, guiW - SCREEN_MARGIN - scaledW)));
+        float panelY = SCREEN_MARGIN;
+
+        int bgAlpha = Math.round(PerfHudConfig.OPACITY * 2.55f);
+        int panelBg = MetricsBatchRenderer.withAlpha(BG_BASE_RGB, bgAlpha);
+        int graphBg = MetricsBatchRenderer.withAlpha(GRAPH_BG_RGB, Math.min(240, bgAlpha + 26));
+
+        Matrix3x2fStack pose = guiGraphics.pose();
+        pose.pushMatrix();
+        pose.translate(panelX, panelY);
+        pose.scale(scale, scale);
+
+        // Pass 1: Single batched Vulkan draw call for all vector geometry
+        this.batch.begin(guiGraphics);
+        switch (mode) {
+            case COMPACT -> emitCompactGeometry(panelW, panelH, panelBg, graphBg);
+            case STANDARD -> emitStandardGeometry(panelW, panelH, panelBg, graphBg);
+            case DETAILED -> emitDetailedGeometry(panelW, panelH, panelBg, graphBg);
+            default -> {
+            }
+        }
+        this.batch.flush(guiGraphics);
+
+        // Pass 2: Crisp pre-formatted text drawn on top of the vector layer
+        switch (mode) {
+            case COMPACT -> emitCompactText(guiGraphics, font, panelW);
+            case STANDARD -> emitStandardText(guiGraphics, font, panelW);
+            case DETAILED -> emitDetailedText(guiGraphics, font, panelW);
+            default -> {
+            }
+        }
+
+        pose.popMatrix();
+    }
+
+    // -------------------------------------------------------------------------
+    // Dynamic Panel Sizing
+    // -------------------------------------------------------------------------
+
+    private float computePanelWidth(PerfHudMode mode) {
+        return switch (mode) {
+            case COMPACT -> COMPACT_W;
+            case STANDARD -> STANDARD_W;
+            case DETAILED -> DETAILED_W;
+            default -> 0.0f;
+        };
+    }
+
+    private float computePanelHeight(PerfHudMode mode) {
+        return switch (mode) {
+            case COMPACT -> COMPACT_H;
+            case STANDARD -> computeStandardHeight();
+            case DETAILED -> computeDetailedHeight();
+            default -> 0.0f;
+        };
+    }
+
+    private float computeStandardHeight() {
+        float y = 34.0f; // top accent + 2 header rows + divider
+        y += 52.0f + 6.0f; // timeline graph + gap
+
+        if (this.snapshot.gpuProfilerSupported) {
+            y += 12.0f; // GPU Pipeline header
+            y += 7.0f + 4.0f; // stacked bar + gap
+            y += this.snapshot.standardTopPassCount * 11.0f;
+            y += 6.0f; // divider + gap
+        }
+
+        // Memory (VRAM + Heap) + Scene summary + bottom padding
+        y += 11.0f + 11.0f + 11.0f + 6.0f;
+        return y;
+    }
+
+    private float computeDetailedHeight() {
+        float y = 34.0f; // top accent + 2 header rows + divider
+        y += 44.0f + 6.0f; // timeline graph + gap
+
+        if (this.snapshot.gpuProfilerSupported) {
+            y += 11.0f; // GPU Passes header
+            y += 6.0f + 4.0f; // stacked bar + gap
+            int passRows = (this.snapshot.activeGpuPassCount + 1) >>> 1;
+            y += passRows * 10.0f;
+            y += 6.0f; // divider + gap
+        }
+
+        // CPU stages (header + 5 rows of 2 columns + divider)
+        y += 11.0f + 5 * 10.0f + 6.0f;
+
+        // Frametime histogram (header + 16px bars + 10px labels + divider)
+        y += 10.0f + 16.0f + 11.0f + 6.0f;
+
+        // Memory side-by-side (VRAM left, Heap right: text + bar + divider)
+        y += 10.0f + 6.0f + 6.0f;
+
+        // Engine / Hybrid telemetry footer
+        y += 10.0f; // sceneLine2
+        y += 10.0f; // engineLine1
+        if (this.snapshot.hybridEnabled && !this.snapshot.engineLine2.isEmpty()) {
+            y += 10.0f;
+        }
+        if (!this.snapshot.gpuNameLine.isEmpty()) {
+            y += 10.0f;
+        }
+        y += 5.0f; // bottom padding
+        return y;
+    }
+
+    // -------------------------------------------------------------------------
+    // COMPACT Layout (232 x 82)
+    // -------------------------------------------------------------------------
+
+    private void emitCompactGeometry(float w, float h, int panelBg, int graphBg) {
+        MetricsSnapshot s = this.snapshot;
+        FrameMetricsRing ring = FrameMetricsRing.getInstance();
+
+        this.batch.addPanel(0f, 0f, w, h, panelBg, BORDER_COLOR, s.statusAccentColor, 2f);
+
+        float gx = 7f;
+        float gy = 20f;
+        float gw = w - 14f;
+        float gh = 42f;
+        float maxY = Math.max(1.0f, s.summary.yAxisMaxMs);
+
+        this.batch.addRect(gx, gy, gw, gh, graphBg);
+        this.batch.addOutline(gx, gy, gw, gh, 1f, GRAPH_BORDER_COLOR);
+
+        emitReferenceLines(gx + 1f, gy + 1f, gw - 2f, gh - 2f, maxY);
+
+        int cpuCount = ring.getCpuCount();
+        if (cpuCount >= 2) {
+            float[] frameRing = ring.getFrameTimeRing();
+            int cpuCur = ring.getCpuCursor();
+            this.batch.addAreaFill(
+                    frameRing, cpuCount, cpuCur,
+                    gx + 1f, gy + 1f, gw - 2f, gh - 2f,
+                    maxY, CURVE_FRAME_AREA_TOP, CURVE_FRAME_AREA_BOT
+            );
+            this.batch.addPolyline(
+                    frameRing, cpuCount, cpuCur,
+                    gx + 1f, gy + 1f, gw - 2f, gh - 2f,
+                    maxY, 1.3f, CURVE_FRAME_LINE, CURVE_SPIKE_PIP
+            );
+        }
+    }
+
+    private void emitCompactText(GuiGraphics g, Font font, float w) {
+        MetricsSnapshot s = this.snapshot;
+
+        // Header row: FPS + ms/1% + [BOTTLENECK] [MODE]
+        g.drawString(font, s.fpsMainText, 7, 6, s.fpsTextColor, false);
+        int subX = 7 + font.width(s.fpsMainText) + 5;
+        g.drawString(font, s.compactSubText, subX, 6, TEXT_SECONDARY, false);
+
+        int modeW = font.width(s.modeBadge);
+        int modeX = (int) w - 7 - modeW;
+        g.drawString(font, s.modeBadge, modeX, 6, s.modeBadgeColor, false);
+
+        int bnW = font.width(s.bottleneckBadge);
+        int bnX = modeX - bnW - 3;
+        if (bnX > subX + font.width(s.compactSubText) + 2) {
+            g.drawString(font, s.bottleneckBadge, bnX, 6, s.bottleneckColor, false);
+        }
+
+        // Graph top-right Y max scale label
+        int maxW = font.width(s.graphMaxLabel);
+        g.drawString(font, s.graphMaxLabel, (int) w - 9 - maxW, 22, TEXT_GRAPH_LABEL, false);
+
+        // Bottom strip
+        g.drawString(font, s.compactBottomText, 7, 67, TEXT_SECONDARY, false);
+    }
+
+    // -------------------------------------------------------------------------
+    // STANDARD Layout (304 x dynamic ~182..224)
+    // -------------------------------------------------------------------------
+
+    private void emitStandardGeometry(float w, float h, int panelBg, int graphBg) {
+        MetricsSnapshot s = this.snapshot;
+        FrameMetricsRing ring = FrameMetricsRing.getInstance();
+
+        float pad = 8f;
+        float iw = w - pad * 2f;
+
+        this.batch.addPanel(0f, 0f, w, h, panelBg, BORDER_COLOR, s.statusAccentColor, 2f);
+        this.batch.addHLine(pad, 30f, iw, 1f, DIVIDER_COLOR);
+
+        // Dual-curve timeline graph
+        float gy = 34f;
+        float gh = 52f;
+        emitTimelineGraph(ring, pad, gy, iw, gh, graphBg, Math.max(1.0f, s.summary.yAxisMaxMs));
+
+        // Inline legend color dots inside top-left of graph
+        this.batch.addColorDot(pad + 6f, gy + 6f, 2f, CURVE_FRAME_LINE);
+        this.batch.addColorDot(pad + 34f, gy + 6f, 2f, CURVE_GPU_LINE);
+        this.batch.addColorDot(pad + 64f, gy + 6f, 2f, CURVE_CPU_LINE);
+
+        float y = gy + gh + 6f;
+
+        // GPU Pipeline section
+        if (s.gpuProfilerSupported) {
+            y += 12f; // header text row
+            this.batch.addStackedBar(
+                    pad, y, iw, 7f,
+                    s.summary.avgGpuGroupMs, GPU_GROUP_COLORS,
+                    FrameMetricsRing.GPU_GROUP_COUNT, s.gpuStackedTotalMs, BAR_TRACK_COLOR
+            );
+            y += 11f;
+
+            float barScale = Math.max(Math.max(s.summary.avgGpuMs, s.maxActivePassMs), 0.1f);
+            float barX = pad + 98f;
+            float barW = 104f;
+            for (int i = 0; i < s.standardTopPassCount; i++) {
+                int idx = s.standardTopPassIndices[i];
+                MetricsSnapshot.GpuPassEntry entry = s.activeGpuPasses[idx];
+                this.batch.addColorDot(pad + 3f, y + 4f, 2.2f, entry.color);
+                this.batch.addProgressBar(barX, y + 2f, barW, 5f, entry.avgMs / barScale, BAR_TRACK_COLOR, entry.color);
+                y += 11f;
+            }
+            this.batch.addHLine(pad, y + 2f, iw, 1f, DIVIDER_COLOR);
+            y += 6f;
+        }
+
+        // Memory progress bars (right side of VRAM & Heap rows)
+        float memBarX = pad + 174f;
+        float memBarW = iw - 174f;
+        this.batch.addProgressBar(memBarX, y + 2f, memBarW, 5.5f, s.vramFraction, BAR_TRACK_COLOR, s.vramBarColor);
+        y += 11f;
+        this.batch.addProgressBar(memBarX, y + 2f, memBarW, 5.5f, s.heapFraction, BAR_TRACK_COLOR, s.heapBarColor);
+    }
+
+    private void emitStandardText(GuiGraphics g, Font font, float w) {
+        MetricsSnapshot s = this.snapshot;
+        int pad = 8;
+        int right = (int) w - pad;
+
+        // Header row 1
+        g.drawString(font, s.fpsMainText, pad, 6, s.fpsTextColor, false);
+        int subX = pad + font.width(s.fpsMainText) + 6;
+        g.drawString(font, s.fpsSubText, subX, 6, TEXT_SECONDARY, false);
+        g.drawString(font, s.modeBadge, right - font.width(s.modeBadge), 6, s.modeBadgeColor, false);
+
+        // Header row 2
+        g.drawString(font, s.bottleneckBadge, pad, 18, s.bottleneckColor, false);
+        int detX = pad + font.width(s.bottleneckBadge) + 5;
+        g.drawString(font, s.headerDetailText, detX, 18, TEXT_MUTED, false);
+
+        // Graph legend & Y-scale label
+        g.drawString(font, "Frm", pad + 10, 36, TEXT_GRAPH_LABEL, false);
+        g.drawString(font, "GPU", pad + 38, 36, TEXT_GRAPH_LABEL, false);
+        g.drawString(font, "CPU", pad + 68, 36, TEXT_GRAPH_LABEL, false);
+        g.drawString(font, s.graphMaxLabel, right - 2 - font.width(s.graphMaxLabel), 36, TEXT_GRAPH_LABEL, false);
+
+        int y = 92;
+
+        // GPU Pipeline section
+        if (s.gpuProfilerSupported) {
+            g.drawString(font, "GPU Pipeline", pad, y, TEXT_MUTED, false);
+            g.drawString(font, s.gpuTotalLabel, right - font.width(s.gpuTotalLabel), y, CURVE_GPU_LINE, false);
+            y += 23; // 12 header + 7 stacked bar + 4 gap
+
+            for (int i = 0; i < s.standardTopPassCount; i++) {
+                int idx = s.standardTopPassIndices[i];
+                g.drawString(font, s.passLabels[idx], pad + 9, y, TEXT_PRIMARY, false);
+
+                String pct = s.passPctTexts[idx];
+                int pctX = right - font.width(pct);
+                g.drawString(font, pct, pctX, y, TEXT_MUTED, false);
+
+                String ms = s.passMsTexts[idx];
+                int msX = right - 26 - font.width(ms);
+                g.drawString(font, ms, msX, y, TEXT_SECONDARY, false);
+                y += 11;
+            }
+            y += 6;
+        }
+
+        // Memory rows
+        g.drawString(font, s.vramLineText, pad, y, TEXT_PRIMARY, false);
+        y += 11;
+        g.drawString(font, s.heapLineText, pad, y, TEXT_SECONDARY, false);
+        y += 11;
+
+        // Scene summary line
+        g.drawString(font, s.sceneLine1, pad, y, TEXT_MUTED, false);
+    }
+
+    // -------------------------------------------------------------------------
+    // DETAILED Layout (344 x dynamic up to ~366)
+    // -------------------------------------------------------------------------
+
+    private void emitDetailedGeometry(float w, float h, int panelBg, int graphBg) {
+        MetricsSnapshot s = this.snapshot;
+        FrameMetricsRing ring = FrameMetricsRing.getInstance();
+
+        float pad = 8f;
+        float iw = w - pad * 2f;
+        float colGap = 8f;
+        float colW = (iw - colGap) * 0.5f; // 160px per column
+        float col0X = pad;
+        float col1X = pad + colW + colGap;
+
+        this.batch.addPanel(0f, 0f, w, h, panelBg, BORDER_COLOR, s.statusAccentColor, 2f);
+        this.batch.addHLine(pad, 30f, iw, 1f, DIVIDER_COLOR);
+
+        // Dual-curve timeline graph
+        float gy = 34f;
+        float gh = 44f;
+        emitTimelineGraph(ring, pad, gy, iw, gh, graphBg, Math.max(1.0f, s.summary.yAxisMaxMs));
+        this.batch.addColorDot(pad + 6f, gy + 6f, 2f, CURVE_FRAME_LINE);
+        this.batch.addColorDot(pad + 34f, gy + 6f, 2f, CURVE_GPU_LINE);
+        this.batch.addColorDot(pad + 64f, gy + 6f, 2f, CURVE_CPU_LINE);
+
+        float y = gy + gh + 6f;
+
+        // Full 2-column GPU pass matrix
+        if (s.gpuProfilerSupported) {
+            y += 11f; // section header
+            this.batch.addStackedBar(
+                    pad, y, iw, 6f,
+                    s.summary.avgGpuGroupMs, GPU_GROUP_COLORS,
+                    FrameMetricsRing.GPU_GROUP_COUNT, s.gpuStackedTotalMs, BAR_TRACK_COLOR
+            );
+            y += 10f;
+
+            float barScale = Math.max(Math.max(s.summary.avgGpuMs, s.maxActivePassMs), 0.1f);
+            int passCount = s.activeGpuPassCount;
+            int passRows = (passCount + 1) >>> 1;
+            for (int r = 0; r < passRows; r++) {
+                float rowY = y + r * 10f;
+                int leftIdx = r * 2;
+                emitDetailedPassCellGeo(col0X, rowY, s.activeGpuPasses[leftIdx], barScale);
+                int rightIdx = leftIdx + 1;
+                if (rightIdx < passCount) {
+                    emitDetailedPassCellGeo(col1X, rowY, s.activeGpuPasses[rightIdx], barScale);
+                }
+            }
+            y += passRows * 10f;
+            this.batch.addHLine(pad, y + 2f, iw, 1f, DIVIDER_COLOR);
+            y += 6f;
+        }
+
+        // CPU Stage Breakdown (2 columns x 5 rows)
+        y += 11f; // header row
+        float cpuBarScale = Math.max(s.summary.avgFrameMs, 1.0f);
+        for (int r = 0; r < 5; r++) {
+            float rowY = y + r * 10f;
+            emitCpuSpanBar(col0X, rowY, r, s.cpuSpanMs[r], cpuBarScale);
+            emitCpuSpanBar(col1X, rowY, r + 5, s.cpuSpanMs[r + 5], cpuBarScale);
+        }
+        y += 50f;
+        this.batch.addHLine(pad, y + 2f, iw, 1f, DIVIDER_COLOR);
+        y += 6f;
+
+        // Frametime distribution histogram (5 buckets)
+        y += 10f; // header
+        this.batch.addHistogram(
+                s.summary.histogramBuckets, s.summary.sampleCount, HIST_BUCKET_COLORS,
+                pad, y, iw, 16f, BAR_TRACK_COLOR
+        );
+        y += 16f + 11f; // bars + bucket labels
+        this.batch.addHLine(pad, y + 2f, iw, 1f, DIVIDER_COLOR);
+        y += 6f;
+
+        // Memory side-by-side (VRAM left, Heap right)
+        y += 10f; // text labels row
+        this.batch.addProgressBar(col0X, y, colW, 5f, s.vramFraction, BAR_TRACK_COLOR, s.vramBarColor);
+        this.batch.addProgressBar(col1X, y, colW, 5f, s.heapFraction, BAR_TRACK_COLOR, s.heapBarColor);
+        y += 6f;
+        this.batch.addHLine(pad, y + 2f, iw, 1f, DIVIDER_COLOR);
+    }
+
+    private void emitDetailedPassCellGeo(float cellX, float rowY, MetricsSnapshot.GpuPassEntry entry, float barScale) {
+        int color = entry.nested ? MetricsBatchRenderer.withAlpha(entry.color, 175) : entry.color;
+        this.batch.addColorDot(cellX + 2.5f, rowY + 4f, 1.8f, color);
+        this.batch.addProgressBar(cellX + 82f, rowY + 2.5f, 40f, 4f, entry.avgMs / barScale, BAR_TRACK_COLOR, color);
+    }
+
+    private void emitCpuSpanBar(float cellX, float rowY, int spanIdx, float ms, float scale) {
+        boolean active = CpuFrameTimings.CpuSpan.VALUES[spanIdx].activeCpu;
+        int color = active ? CPU_BAR_ACTIVE_COLOR : CPU_BAR_WAIT_COLOR;
+        this.batch.addProgressBar(cellX + 56f, rowY + 2.5f, 66f, 4f, ms / scale, BAR_TRACK_COLOR, color);
+    }
+
+    private void emitDetailedText(GuiGraphics g, Font font, float w) {
+        MetricsSnapshot s = this.snapshot;
+        int pad = 8;
+        int right = (int) w - pad;
+        int iw = (int) w - pad * 2;
+        int colGap = 8;
+        int colW = (iw - colGap) / 2; // 160
+        int col0X = pad;
+        int col1X = pad + colW + colGap;
+
+        // Header row 1
+        g.drawString(font, s.fpsMainText, pad, 6, s.fpsTextColor, false);
+        int subX = pad + font.width(s.fpsMainText) + 6;
+        g.drawString(font, s.fpsSubText, subX, 6, TEXT_SECONDARY, false);
+        g.drawString(font, s.modeBadge, right - font.width(s.modeBadge), 6, s.modeBadgeColor, false);
+
+        // Header row 2
+        g.drawString(font, s.bottleneckBadge, pad, 18, s.bottleneckColor, false);
+        int detX = pad + font.width(s.bottleneckBadge) + 5;
+        g.drawString(font, s.headerDetailText, detX, 18, TEXT_MUTED, false);
+
+        // Graph legend & Y-scale
+        g.drawString(font, "Frm", pad + 10, 36, TEXT_GRAPH_LABEL, false);
+        g.drawString(font, "GPU", pad + 38, 36, TEXT_GRAPH_LABEL, false);
+        g.drawString(font, "CPU", pad + 68, 36, TEXT_GRAPH_LABEL, false);
+        g.drawString(font, s.graphMaxLabel, right - 2 - font.width(s.graphMaxLabel), 36, TEXT_GRAPH_LABEL, false);
+
+        int y = 84;
+
+        // GPU pass matrix
+        if (s.gpuProfilerSupported) {
+            g.drawString(font, "GPU Passes", pad, y, TEXT_MUTED, false);
+            if (!s.gpuOverlapNote.isEmpty()) {
+                int ovX = pad + font.width("GPU Passes") + 5;
+                g.drawString(font, s.gpuOverlapNote, ovX, y, TEXT_NESTED, false);
+            }
+            g.drawString(font, s.gpuTotalLabel, right - font.width(s.gpuTotalLabel), y, CURVE_GPU_LINE, false);
+            y += 21; // 11 header + 6 stacked bar + 4 gap
+
+            int passCount = s.activeGpuPassCount;
+            int passRows = (passCount + 1) >>> 1;
+            for (int r = 0; r < passRows; r++) {
+                int rowY = y + r * 10;
+                int leftIdx = r * 2;
+                emitDetailedPassCellText(g, font, col0X, colW, rowY, leftIdx);
+                int rightIdx = leftIdx + 1;
+                if (rightIdx < passCount) {
+                    emitDetailedPassCellText(g, font, col1X, colW, rowY, rightIdx);
+                }
+            }
+            y += passRows * 10 + 6;
+        }
+
+        // CPU stages
+        g.drawString(font, "CPU Stages", pad, y, TEXT_MUTED, false);
+        g.drawString(font, s.cpuSummaryLabel, right - font.width(s.cpuSummaryLabel), y, CURVE_CPU_LINE, false);
+        y += 11;
+
+        for (int r = 0; r < 5; r++) {
+            int rowY = y + r * 10;
+            emitCpuSpanText(g, font, col0X, colW, rowY, r);
+            emitCpuSpanText(g, font, col1X, colW, rowY, r + 5);
+        }
+        y += 50 + 6;
+
+        // Frametime distribution histogram
+        g.drawString(font, "Frametime Distribution", pad, y, TEXT_MUTED, false);
+        y += 10 + 17; // header + 16px bars + 1px gap
+
+        int bucketCount = FrameMetricsRing.HISTOGRAM_BUCKET_COUNT;
+        float histGap = 2.0f;
+        float barW = (iw - histGap * (bucketCount - 1)) / bucketCount;
+        for (int b = 0; b < bucketCount; b++) {
+            String lbl = s.histBucketTexts[b];
+            float centerX = pad + b * (barW + histGap) + barW * 0.5f;
+            int tx = Math.round(centerX - font.width(lbl) * 0.5f);
+            g.drawString(font, lbl, tx, y, HIST_BUCKET_COLORS[b], false);
+        }
+        y += 10 + 6;
+
+        // Memory side-by-side labels
+        g.drawString(font, s.vramShortText, col0X, y, TEXT_PRIMARY, false);
+        g.drawString(font, s.heapLineText, col1X, y, TEXT_SECONDARY, false);
+        y += 10 + 6 + 6;
+
+        // Engine / Hybrid telemetry footer
+        g.drawString(font, s.sceneLine2, pad, y, TEXT_SECONDARY, false);
+        y += 10;
+        g.drawString(font, s.engineLine1, pad, y, TEXT_MUTED, false);
+        y += 10;
+        if (s.hybridEnabled && !s.engineLine2.isEmpty()) {
+            g.drawString(font, s.engineLine2, pad, y, TEXT_MUTED, false);
+            y += 10;
+        }
+        if (!s.gpuNameLine.isEmpty()) {
+            g.drawString(font, s.gpuNameLine, pad, y, TEXT_NESTED, false);
+        }
+    }
+
+    private void emitDetailedPassCellText(GuiGraphics g, Font font, int cellX, int colW, int rowY, int idx) {
+        MetricsSnapshot s = this.snapshot;
+        boolean nested = s.activeGpuPasses[idx].nested;
+        int nameColor = nested ? TEXT_NESTED : TEXT_PRIMARY;
+        g.drawString(font, s.passLabels[idx], cellX + 7, rowY, nameColor, false);
+
+        String ms = s.passShortMsTexts[idx];
+        int msX = cellX + colW - font.width(ms);
+        g.drawString(font, ms, msX, rowY, nested ? TEXT_MUTED : TEXT_SECONDARY, false);
+    }
+
+    private void emitCpuSpanText(GuiGraphics g, Font font, int cellX, int colW, int rowY, int spanIdx) {
+        MetricsSnapshot s = this.snapshot;
+        boolean active = CpuFrameTimings.CpuSpan.VALUES[spanIdx].activeCpu;
+        g.drawString(font, MetricsSnapshot.CPU_SHORT_LABELS[spanIdx], cellX, rowY, active ? TEXT_PRIMARY : TEXT_NESTED, false);
+
+        String ms = s.cpuSpanTexts[spanIdx];
+        int msX = cellX + colW - font.width(ms);
+        g.drawString(font, ms, msX, rowY, TEXT_SECONDARY, false);
+    }
+
+    // -------------------------------------------------------------------------
+    // Shared Graph Helpers
+    // -------------------------------------------------------------------------
+
+    private void emitTimelineGraph(
+            FrameMetricsRing ring,
+            float x, float y, float w, float h,
+            int graphBg, float maxY
+    ) {
+        this.batch.addRect(x, y, w, h, graphBg);
+        this.batch.addOutline(x, y, w, h, 1f, GRAPH_BORDER_COLOR);
+
+        float ix = x + 1f;
+        float iy = y + 1f;
+        float iw = w - 2f;
+        float ih = h - 2f;
+
+        emitReferenceLines(ix, iy, iw, ih, maxY);
+
+        int cpuCount = ring.getCpuCount();
+        if (cpuCount >= 2) {
+            float[] frameRing = ring.getFrameTimeRing();
+            float[] cpuRing = ring.getCpuActiveRing();
+            int cpuCur = ring.getCpuCursor();
+
+            this.batch.addAreaFill(
+                    frameRing, cpuCount, cpuCur,
+                    ix, iy, iw, ih,
+                    maxY, CURVE_FRAME_AREA_TOP, CURVE_FRAME_AREA_BOT
+            );
+            this.batch.addPolyline(
+                    cpuRing, cpuCount, cpuCur,
+                    ix, iy, iw, ih,
+                    maxY, 1.15f, CURVE_CPU_LINE, 0
+            );
+            this.batch.addPolyline(
+                    frameRing, cpuCount, cpuCur,
+                    ix, iy, iw, ih,
+                    maxY, 1.3f, CURVE_FRAME_LINE, CURVE_SPIKE_PIP
+            );
+        }
+
+        int gpuCount = ring.getGpuCount();
+        if (gpuCount >= 2) {
+            this.batch.addPolyline(
+                    ring.getGpuTotalRing(), gpuCount, ring.getGpuCursor(),
+                    ix, iy, iw, ih,
+                    maxY, 1.2f, CURVE_GPU_LINE, 0
+            );
+        }
+    }
+
+    private void emitReferenceLines(float x, float y, float w, float h, float maxY) {
+        // 14.3ms (~70 FPS target)
+        if (14.3f <= maxY) {
+            float y70 = y + h * (1.0f - (14.3f / maxY));
+            this.batch.addDashedHLine(x, y70, w, 4f, 3f, 1f, REF_70_FPS_COLOR);
+        }
+        // 16.7ms (~60 FPS target)
+        if (16.7f <= maxY) {
+            float y60 = y + h * (1.0f - (16.7f / maxY));
+            this.batch.addDashedHLine(x, y60, w, 4f, 3f, 1f, REF_60_FPS_COLOR);
+        }
+    }
+}

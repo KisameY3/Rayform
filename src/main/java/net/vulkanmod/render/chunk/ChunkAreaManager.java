@@ -1,11 +1,13 @@
 package net.vulkanmod.render.chunk;
 
 import net.minecraft.util.Mth;
+import net.vulkanmod.render.chunk.buffer.AreaBuffer;
 import net.vulkanmod.render.chunk.buffer.DrawBuffers;
 import net.vulkanmod.render.chunk.frustum.FrustumOctree;
 import net.vulkanmod.render.chunk.frustum.VFrustum;
 import net.vulkanmod.render.chunk.util.CircularIntList;
 import net.vulkanmod.render.chunk.util.Util;
+import net.vulkanmod.render.vertex.TerrainRenderType;
 import org.joml.Vector3i;
 
 public class ChunkAreaManager {
@@ -211,6 +213,61 @@ public class ChunkAreaManager {
         for (ChunkArea chunkArea : this.chunkAreasArr) {
             chunkArea.free();
         }
+    }
+
+    private static final TerrainRenderType[] RENDER_TYPES = TerrainRenderType.values();
+
+    public static final class ChunkMemStats {
+        public long vbUsedMB;
+        public long vbSizeMB;
+        public long ibUsedMB;
+        public long ibSizeMB;
+        public long fragMB;
+        public int allocatedAreas;
+    }
+
+    public void fillNumericStats(ChunkMemStats out) {
+        if (out == null) {
+            return;
+        }
+        long vbSize = 0L;
+        long ibSize = 0L;
+        long frag = 0L;
+        long vbUsed = 0L;
+        long ibUsed = 0L;
+        int count = 0;
+
+        for (ChunkArea chunkArea : this.chunkAreasArr) {
+            DrawBuffers drawBuffers = chunkArea.drawBuffers;
+            if (drawBuffers.isAllocated()) {
+                var vertexBuffers = drawBuffers.getVertexBuffers();
+                for (TerrainRenderType type : RENDER_TYPES) {
+                    AreaBuffer buffer = vertexBuffers.get(type);
+                    if (buffer != null) {
+                        vbSize += buffer.getSize();
+                        vbUsed += buffer.getUsed();
+                        frag += buffer.fragmentation();
+                    }
+                }
+
+                AreaBuffer indexBuffer = drawBuffers.getIndexBuffer();
+                if (indexBuffer != null) {
+                    ibSize += indexBuffer.getSize();
+                    ibUsed += indexBuffer.getUsed();
+                    frag += indexBuffer.fragmentation();
+                }
+
+                count++;
+            }
+        }
+
+        final long div = 1024L * 1024L;
+        out.vbSizeMB = vbSize / div;
+        out.vbUsedMB = vbUsed / div;
+        out.ibSizeMB = ibSize / div;
+        out.ibUsedMB = ibUsed / div;
+        out.fragMB = frag / div;
+        out.allocatedAreas = count;
     }
 
     public String[] getStats() {

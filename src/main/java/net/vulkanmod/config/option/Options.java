@@ -11,6 +11,9 @@ import net.vulkanmod.config.gui.*;
 import net.vulkanmod.config.video.*;
 import net.vulkanmod.render.chunk.WorldRenderer;
 import net.vulkanmod.render.chunk.build.light.LightMode;
+import net.vulkanmod.render.profiling.hud.PerfHudConfig;
+import net.vulkanmod.render.profiling.hud.PerfHudCorner;
+import net.vulkanmod.render.profiling.hud.PerfHudMode;
 import net.vulkanmod.render.vertex.TerrainRenderType;
 import net.vulkanmod.vulkan.Renderer;
 import net.vulkanmod.vulkan.device.DeviceManager;
@@ -421,6 +424,73 @@ public abstract class Options {
     }
 
     public static OptionBlock[] getOtherOpts() {
+        var perfHudModeOption = new CyclingOption<>(
+                Component.translatable("vulkanmod.options.perfHud.mode"),
+                PerfHudMode.values(),
+                PerfHudConfig::setMode,
+                () -> PerfHudConfig.MODE)
+                .setTranslator(v -> Component.translatable(switch (v) {
+                    case OFF -> "vulkanmod.options.perfHud.mode.off";
+                    case COMPACT -> "vulkanmod.options.perfHud.mode.compact";
+                    case STANDARD -> "vulkanmod.options.perfHud.mode.standard";
+                    case DETAILED -> "vulkanmod.options.perfHud.mode.detailed";
+                }))
+                .setTooltip(v -> Component.translatable("vulkanmod.options.perfHud.mode.tooltip"));
+
+        var perfHudCornerOption = new CyclingOption<>(
+                Component.translatable("vulkanmod.options.perfHud.corner"),
+                PerfHudCorner.values(),
+                PerfHudConfig::setCorner,
+                () -> PerfHudConfig.CORNER)
+                .setTranslator(v -> Component.translatable(switch (v) {
+                    case TOP_LEFT -> "vulkanmod.options.perfHud.corner.topLeft";
+                    case TOP_RIGHT -> "vulkanmod.options.perfHud.corner.topRight";
+                }))
+                .setTooltip(v -> Component.translatable("vulkanmod.options.perfHud.corner.tooltip"))
+                .setActivationFn(() -> perfHudModeOption.getNewValue() != PerfHudMode.OFF);
+
+        var perfHudOpacityOption = new RangeOption(
+                Component.translatable("vulkanmod.options.perfHud.opacity"),
+                PerfHudConfig.MIN_OPACITY, PerfHudConfig.MAX_OPACITY, 5,
+                v -> Component.literal(v + "%"),
+                PerfHudConfig::setOpacity,
+                () -> Math.clamp(PerfHudConfig.OPACITY, PerfHudConfig.MIN_OPACITY, PerfHudConfig.MAX_OPACITY))
+                .setTooltip(v -> Component.translatable("vulkanmod.options.perfHud.opacity.tooltip"))
+                .setActivationFn(() -> perfHudModeOption.getNewValue() != PerfHudMode.OFF);
+
+        var perfHudScaleOption = new RangeOption(
+                Component.translatable("vulkanmod.options.perfHud.scale"),
+                PerfHudConfig.MIN_SCALE_PERCENT, PerfHudConfig.MAX_SCALE_PERCENT, 5,
+                v -> Component.literal(v + "%"),
+                PerfHudConfig::setScalePercent,
+                () -> Math.clamp(PerfHudConfig.SCALE_PERCENT, PerfHudConfig.MIN_SCALE_PERCENT, PerfHudConfig.MAX_SCALE_PERCENT))
+                .setTooltip(v -> Component.translatable("vulkanmod.options.perfHud.scale.tooltip"))
+                .setActivationFn(() -> perfHudModeOption.getNewValue() != PerfHudMode.OFF);
+
+        var perfHudRefreshOption = new RangeOption(
+                Component.translatable("vulkanmod.options.perfHud.refreshMs"),
+                PerfHudConfig.MIN_REFRESH_MS, PerfHudConfig.MAX_REFRESH_MS, 50,
+                v -> Component.literal(v + "ms"),
+                PerfHudConfig::setRefreshMs,
+                () -> Math.clamp(PerfHudConfig.REFRESH_MS, PerfHudConfig.MIN_REFRESH_MS, PerfHudConfig.MAX_REFRESH_MS))
+                .setTooltip(v -> Component.translatable("vulkanmod.options.perfHud.refreshMs.tooltip"))
+                .setActivationFn(() -> perfHudModeOption.getNewValue() != PerfHudMode.OFF);
+
+        var perfHudShowInF3Option = new SwitchOption(
+                Component.translatable("vulkanmod.options.perfHud.showInF3"),
+                PerfHudConfig::setShowInF3,
+                () -> PerfHudConfig.SHOW_IN_F3)
+                .setTooltip(v -> Component.translatable("vulkanmod.options.perfHud.showInF3.tooltip"))
+                .setActivationFn(() -> perfHudModeOption.getNewValue() != PerfHudMode.OFF);
+
+        perfHudModeOption.setOnChange(() -> {
+            perfHudCornerOption.updateActiveState();
+            perfHudOpacityOption.updateActiveState();
+            perfHudScaleOption.updateActiveState();
+            perfHudRefreshOption.updateActiveState();
+            perfHudShowInF3Option.updateActiveState();
+        });
+
         return new OptionBlock[]{
                 new OptionBlock("", new Option<?>[]{
                         new RangeOption(Component.translatable("vulkanmod.options.builderThreads"),
@@ -444,6 +514,14 @@ public abstract class Options {
                         new SwitchOption(Component.translatable("vulkanmod.options.textureAnimations"),
                                 v -> config.textureAnimations = v,
                                 () -> config.textureAnimations)
+                }),
+                new OptionBlock("", new Option<?>[]{
+                        perfHudModeOption,
+                        perfHudCornerOption,
+                        perfHudOpacityOption,
+                        perfHudScaleOption,
+                        perfHudRefreshOption,
+                        perfHudShowInF3Option
                 }),
                 new OptionBlock("", new Option<?>[]{
                         new SwitchOption(Component.translatable("vulkanmod.options.wayland"),
@@ -523,11 +601,13 @@ public abstract class Options {
                 .setTooltip(v -> Component.translatable("vulkanmod.options.hybrid.blockFog.tooltip"))
                 .setImpact(PerformanceImpact.MEDIUM);
 
+        int blockFogMin = Math.round(HybridConfig.BLOCK_FOG_CALIBRATION_MIN);
+        int blockFogMax = Math.round(HybridConfig.BLOCK_FOG_CALIBRATION_MAX);
         var blockFogCalibrationOption = new RangeOption(Component.translatable("vulkanmod.options.hybrid.blockFogCalibration"),
-                0, 400, 5,
+                blockFogMin, blockFogMax, 8,
                 v -> Component.literal(String.valueOf(v)),
                 v -> HybridConfig.setBlockFogCalibration((float) v),
-                () -> Math.clamp(Math.round(HybridConfig.BLOCK_FOG_CALIBRATION), 0, 400))
+                () -> Math.clamp(Math.round(HybridConfig.BLOCK_FOG_CALIBRATION), blockFogMin, blockFogMax))
                 .setTooltip(v -> Component.translatable("vulkanmod.options.hybrid.blockFogCalibration.tooltip"))
                 .setImpact(PerformanceImpact.LOW)
                 .setActivationFn(blockFogOption::getNewValue);

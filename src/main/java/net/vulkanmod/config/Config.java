@@ -59,7 +59,17 @@ public class Config {
     public boolean hybridCloudShadows = true;
     public boolean hybridAtmoAsync = false;
 
+    public String perfHudMode = "OFF";
+    public String perfHudCorner = "TOP_LEFT";
+    public int perfHudOpacity = 75;
+    public int perfHudScale = 85;
+    public int perfHudRefreshMs = 200;
+    public boolean perfHudShowInF3 = false;
+
     public void write() {
+        if (CONFIG_PATH == null) {
+            return;
+        }
         Path parent = CONFIG_PATH.getParent();
         if (parent != null && !Files.exists(parent)) {
             try {

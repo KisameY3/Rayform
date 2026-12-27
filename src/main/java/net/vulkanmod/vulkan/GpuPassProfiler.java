@@ -1,6 +1,8 @@
 package net.vulkanmod.vulkan;
 
 import net.vulkanmod.Initializer;
+import net.vulkanmod.render.profiling.hud.FrameMetricsRing;
+import net.vulkanmod.render.profiling.hud.PerfHudConfig;
 import net.vulkanmod.vulkan.device.DeviceManager;
 import net.vulkanmod.vulkan.hybrid.HybridConfig;
 import net.vulkanmod.vulkan.queue.Queue;
@@ -33,16 +35,17 @@ public class GpuPassProfiler {
         VOXEL_UPLOAD,
         LIGHT_GRID,
         RT_AS_BUILD,
+        TLAS_BUILD,
         ATMO_LUTS,
         DIRECT_LIGHT,
-        IRC_UPDATE,
+        WINDOW_A,
+        WINDOW_B,
         DIFFUSE_GI,
         SVGF_DENOISE,
         RT_SPECULAR,
         CLOUDS_FOG,
         CLOUD_MARCH,
         CLOUD_RESOLVE,
-        BLOCK_FOG,
         TRANSLUCENT,
         RAIN_SIM,
         RAIN_RENDER,
@@ -75,7 +78,9 @@ public class GpuPassProfiler {
     private final int[] sampleCount = new int[PASS_COUNT];
     private final double[] rollingSum = new double[PASS_COUNT];
     private final double[] rollingAvgMs = new double[PASS_COUNT];
+    private final double[] lastSampleMs = new double[PASS_COUNT];
     private final long[] lastRecordedFrame = new long[PASS_COUNT];
+    private final float[] tmpGpuGroups = new float[FrameMetricsRing.GPU_GROUP_COUNT];
 
     private long completedFrames = 0;
     private volatile String cachedSummary = "";
@@ -87,6 +92,7 @@ public class GpuPassProfiler {
     private int wallCursor = 0;
     private int wallCount = 0;
     private double wallSumMs = 0.0;
+    private double lastWallMs = 0.0;
     private long lastWallNs = 0L;
 
     private final double[] benchWallSamplesMs = new double[MAX_BENCH_SAMPLES];
@@ -237,6 +243,7 @@ public class GpuPassProfiler {
         }
 
         boolean recordedAny = false;
+        int recordedThisFrameMask = 0;
         long nextFrameNumber = this.completedFrames + 1;
 
         for (Pass pass : PASSES) {
@@ -267,6 +274,7 @@ public class GpuPassProfiler {
                 continue;
             }
             recordSample(idx, deltaMs, nextFrameNumber);
+            recordedThisFrameMask |= bit;
             recordedAny = true;
         }
 
@@ -281,6 +289,9 @@ public class GpuPassProfiler {
             this.lastWallNs = nowNs;
 
             this.completedFrames = nextFrameNumber;
+            if (PerfHudConfig.isCollecting()) {
+                recordHudGpuFrame(recordedThisFrameMask);
+            }
             if (this.completedFrames == 1 || (this.completedFrames % 15) == 0 || (this.completedFrames % LOG_INTERVAL) == 0) {
                 updateSummaries();
             }
@@ -323,7 +334,10 @@ public class GpuPassProfiler {
         }
 
         int queryIndex = frameIndex * QUERIES_PER_FRAME + idx * 2;
-        vkCmdWriteTimestamp(commandBuffer, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, this.queryPool, queryIndex);
+        int stage = (pass == Pass.FRAME_TOTAL)
+                ? VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT
+                : VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT;
+        vkCmdWriteTimestamp(commandBuffer, stage, this.queryPool, queryIndex);
         this.writtenStartMask[frameIndex] |= bit;
     }
 
@@ -353,6 +367,44 @@ public class GpuPassProfiler {
     public double getAverageMs(Pass pass) {
         int idx = pass.ordinal();
         return this.sampleCount[idx] > 0 ? this.rollingAvgMs[idx] : 0.0;
+    }
+
+    public double getLastSampleMs(Pass pass) {
+        int idx = pass.ordinal();
+        return this.sampleCount[idx] > 0 ? this.lastSampleMs[idx] : 0.0;
+    }
+
+    public boolean isPassFresh(Pass pass) {
+        int idx = pass.ordinal();
+        return this.sampleCount[idx] > 0 && (this.completedFrames - this.lastRecordedFrame[idx]) <= ROLLING_WINDOW;
+    }
+
+    public long getCompletedFrames() {
+        return this.completedFrames;
+    }
+
+    public double getLastWallMs() {
+        return this.lastWallMs;
+    }
+
+    public void resetRollingStats() {
+        for (int i = 0; i < PASS_COUNT; i++) {
+            Arrays.fill(this.samples[i], 0.0);
+        }
+        Arrays.fill(this.sampleCursor, 0);
+        Arrays.fill(this.sampleCount, 0);
+        Arrays.fill(this.rollingSum, 0.0);
+        Arrays.fill(this.rollingAvgMs, 0.0);
+        Arrays.fill(this.lastSampleMs, 0.0);
+        Arrays.fill(this.lastRecordedFrame, 0L);
+        Arrays.fill(this.wallSamplesMs, 0.0);
+        this.wallCursor = 0;
+        this.wallCount = 0;
+        this.wallSumMs = 0.0;
+        this.lastWallMs = 0.0;
+        this.lastWallNs = 0L;
+        this.cachedSummary = "";
+        this.cachedF3Summary = null;
     }
 
     public String getSummary() {
@@ -414,10 +466,43 @@ public class GpuPassProfiler {
         this.rollingSum[passIdx] += deltaMs;
         this.sampleCursor[passIdx] = (cursor + 1) % ROLLING_WINDOW;
         this.rollingAvgMs[passIdx] = this.rollingSum[passIdx] / this.sampleCount[passIdx];
+        this.lastSampleMs[passIdx] = deltaMs;
         this.lastRecordedFrame[passIdx] = frameNumber;
 
         this.benchPassSumMs[passIdx] += deltaMs;
         this.benchPassCount[passIdx]++;
+    }
+
+    private float freshPassMs(Pass pass, int recordedMask) {
+        int idx = pass.ordinal();
+        return ((recordedMask & (1 << idx)) != 0) ? (float) this.lastSampleMs[idx] : 0.0f;
+    }
+
+    private void recordHudGpuFrame(int recordedMask) {
+        float[] g = this.tmpGpuGroups;
+        g[0] = freshPassMs(Pass.SHADOW_MAP, recordedMask);
+        g[1] = freshPassMs(Pass.GBUFFER, recordedMask)
+                + freshPassMs(Pass.TRANSLUCENT, recordedMask);
+        g[2] = freshPassMs(Pass.VOXEL_UPLOAD, recordedMask)
+                + freshPassMs(Pass.LIGHT_GRID, recordedMask)
+                + freshPassMs(Pass.RT_AS_BUILD, recordedMask)
+                + freshPassMs(Pass.TLAS_BUILD, recordedMask);
+        g[3] = freshPassMs(Pass.ATMO_LUTS, recordedMask)
+                + freshPassMs(Pass.DIRECT_LIGHT, recordedMask);
+        g[4] = freshPassMs(Pass.DIFFUSE_GI, recordedMask)
+                + freshPassMs(Pass.SVGF_DENOISE, recordedMask);
+        g[5] = freshPassMs(Pass.RT_SPECULAR, recordedMask);
+        g[6] = freshPassMs(Pass.CLOUDS_FOG, recordedMask)
+                + freshPassMs(Pass.RAIN_SIM, recordedMask)
+                + freshPassMs(Pass.RAIN_RENDER, recordedMask);
+        g[7] = freshPassMs(Pass.UPSCALER, recordedMask)
+                + freshPassMs(Pass.TONEMAP_HUD, recordedMask);
+
+        float gpuTotal = freshPassMs(Pass.FRAME_TOTAL, recordedMask);
+        if (gpuTotal <= 0.0f) {
+            gpuTotal = g[0] + g[1] + g[2] + g[3] + g[4] + g[5] + g[6] + g[7];
+        }
+        FrameMetricsRing.getInstance().recordGpuFrame(gpuTotal, g);
     }
 
     private void recordWallSample(double wallMs) {
@@ -429,6 +514,7 @@ public class GpuPassProfiler {
         this.wallSamplesMs[this.wallCursor] = wallMs;
         this.wallSumMs += wallMs;
         this.wallCursor = (this.wallCursor + 1) % WALL_WINDOW;
+        this.lastWallMs = wallMs;
 
         if (this.benchWallCount < MAX_BENCH_SAMPLES) {
             this.benchWallSamplesMs[this.benchWallCount++] = wallMs;

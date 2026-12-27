@@ -124,5 +124,24 @@
 
   "vulkanmod.options.textureAnimations": "Texture Animations",
 
+  "vulkanmod.options.perfHud.mode": "Performance HUD",
+  "vulkanmod.options.perfHud.mode.off": "Off",
+  "vulkanmod.options.perfHud.mode.compact": "Compact",
+  "vulkanmod.options.perfHud.mode.standard": "Standard",
+  "vulkanmod.options.perfHud.mode.detailed": "Detailed",
+  "vulkanmod.options.perfHud.mode.tooltip": "Displays real-time FPS, frametime graph, GPU/CPU breakdown, and memory telemetry. Hotkeys: Alt+F9 toggles HUD, Alt+Shift+F9 cycles density mode.",
+  "vulkanmod.options.perfHud.corner": "HUD Position",
+  "vulkanmod.options.perfHud.corner.topLeft": "Top Left",
+  "vulkanmod.options.perfHud.corner.topRight": "Top Right",
+  "vulkanmod.options.perfHud.corner.tooltip": "Screen corner where the Performance HUD is anchored.",
+  "vulkanmod.options.perfHud.opacity": "HUD Opacity",
+  "vulkanmod.options.perfHud.opacity.tooltip": "Background opacity of the Performance HUD panel.",
+  "vulkanmod.options.perfHud.scale": "HUD Scale",
+  "vulkanmod.options.perfHud.scale.tooltip": "Display scale percentage for the Performance HUD overlay.",
+  "vulkanmod.options.perfHud.refreshMs": "HUD Refresh Rate",
+  "vulkanmod.options.perfHud.refreshMs.tooltip": "Update interval in milliseconds for numeric telemetry readouts. Graphs update every frame.",
+  "vulkanmod.options.perfHud.showInF3": "Show HUD in F3",
+  "vulkanmod.options.perfHud.showInF3.tooltip": "Keep the Performance HUD visible while the Minecraft F3 debug screen is open.",
+
   "vulkanmod.options.searchFieldPlaceholder": "Search Graphics Settings"
 }

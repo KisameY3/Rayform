@@ -3,7 +3,12 @@ package net.vulkanmod.vulkan.hybrid;
 import net.vulkanmod.vulkan.GpuPassProfiler;
 import org.junit.jupiter.api.Test;
 
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
+
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class GpuPassProfilerMathTest {
 
@@ -54,5 +59,59 @@ class GpuPassProfilerMathTest {
 
         // Identical timestamps produce zero
         assertEquals(0L, GpuPassProfiler.computeTimestampDelta(Long.MAX_VALUE, Long.MAX_VALUE, mask64));
+    }
+
+    @Test
+    void passEnumFits32BitMaskAndContainsOverlapPasses() {
+        GpuPassProfiler.Pass[] passes = GpuPassProfiler.Pass.values();
+        assertTrue(passes.length <= 32, "Pass count must fit in 32-bit query masks");
+        assertEquals(22, passes.length);
+        assertEquals(GpuPassProfiler.Pass.RT_AS_BUILD.ordinal() + 1, GpuPassProfiler.Pass.TLAS_BUILD.ordinal());
+        assertEquals(GpuPassProfiler.Pass.DIRECT_LIGHT.ordinal() + 1, GpuPassProfiler.Pass.WINDOW_A.ordinal());
+        assertEquals(GpuPassProfiler.Pass.WINDOW_A.ordinal() + 1, GpuPassProfiler.Pass.WINDOW_B.ordinal());
+    }
+
+    @Test
+    void isPassFreshTracksRollingWindowAndResetRollingStatsClearsAverages() throws Exception {
+        GpuPassProfiler profiler = new GpuPassProfiler();
+
+        // Initially empty and not fresh
+        assertFalse(profiler.isPassFresh(GpuPassProfiler.Pass.DIRECT_LIGHT));
+        assertEquals(0.0, profiler.getAverageMs(GpuPassProfiler.Pass.DIRECT_LIGHT), 1e-6);
+        assertEquals(0.0, profiler.getLastSampleMs(GpuPassProfiler.Pass.DIRECT_LIGHT), 1e-6);
+
+        Method recordSample = GpuPassProfiler.class.getDeclaredMethod("recordSample", int.class, double.class, long.class);
+        recordSample.setAccessible(true);
+        Field completedFramesField = GpuPassProfiler.class.getDeclaredField("completedFrames");
+        completedFramesField.setAccessible(true);
+
+        int directIdx = GpuPassProfiler.Pass.DIRECT_LIGHT.ordinal();
+        recordSample.invoke(profiler, directIdx, 2.5, 10L);
+        recordSample.invoke(profiler, directIdx, 3.5, 11L);
+        completedFramesField.setLong(profiler, 11L);
+
+        assertEquals(3.0, profiler.getAverageMs(GpuPassProfiler.Pass.DIRECT_LIGHT), 1e-6);
+        assertEquals(3.5, profiler.getLastSampleMs(GpuPassProfiler.Pass.DIRECT_LIGHT), 1e-6);
+        assertTrue(profiler.isPassFresh(GpuPassProfiler.Pass.DIRECT_LIGHT));
+        assertFalse(profiler.isPassFresh(GpuPassProfiler.Pass.SHADOW_MAP));
+
+        // Exactly at ROLLING_WINDOW frames elapsed -> still fresh
+        completedFramesField.setLong(profiler, 11L + GpuPassProfiler.ROLLING_WINDOW);
+        assertTrue(profiler.isPassFresh(GpuPassProfiler.Pass.DIRECT_LIGHT));
+
+        // Past ROLLING_WINDOW -> stale
+        completedFramesField.setLong(profiler, 11L + GpuPassProfiler.ROLLING_WINDOW + 1L);
+        assertFalse(profiler.isPassFresh(GpuPassProfiler.Pass.DIRECT_LIGHT));
+
+        // Reset clears stale averages, last samples, and summary cleanly
+        completedFramesField.setLong(profiler, 11L);
+        assertTrue(profiler.isPassFresh(GpuPassProfiler.Pass.DIRECT_LIGHT));
+        profiler.resetRollingStats();
+
+        assertFalse(profiler.isPassFresh(GpuPassProfiler.Pass.DIRECT_LIGHT));
+        assertEquals(0.0, profiler.getAverageMs(GpuPassProfiler.Pass.DIRECT_LIGHT), 1e-6);
+        assertEquals(0.0, profiler.getLastSampleMs(GpuPassProfiler.Pass.DIRECT_LIGHT), 1e-6);
+        assertEquals(0.0, profiler.getLastWallMs(), 1e-6);
+        assertEquals("", profiler.getSummary());
     }
 }

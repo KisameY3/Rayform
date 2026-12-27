@@ -25,6 +25,7 @@ import static org.lwjgl.system.MemoryStack.stackPush;
 import static org.lwjgl.vulkan.EXTDebugUtils.VK_EXT_DEBUG_UTILS_EXTENSION_NAME;
 import static org.lwjgl.vulkan.KHRSurface.*;
 import static org.lwjgl.vulkan.VK10.*;
+import static org.lwjgl.vulkan.VK11.*;
 import static org.lwjgl.vulkan.VK12.VK_API_VERSION_1_2;
 
 public abstract class DeviceManager {
@@ -42,6 +43,7 @@ public abstract class DeviceManager {
     private static Set<String> enabledExtensions;
     private static SurfaceProperties surfaceProperties;
     public static boolean fullScreenExclusiveControl = false;
+    public static boolean memoryBudgetSupported = false;
     public static boolean dualSrcBlendSupported = false;
     public static boolean bufferDeviceAddressEnabled = false;
     public static boolean hybridSupported = false;
@@ -49,10 +51,35 @@ public abstract class DeviceManager {
     public static boolean rayQuerySupported = false;
     public static boolean timelineSemaphoreEnabled = false;
 
+    private static final int REQUIRED_SUBGROUP_OPS =
+            VK_SUBGROUP_FEATURE_VOTE_BIT
+            | VK_SUBGROUP_FEATURE_ARITHMETIC_BIT
+            | VK_SUBGROUP_FEATURE_BALLOT_BIT;
+
+    private static boolean supportsRequiredSubgroupOps(Device d) {
+        if (d == null || d.physicalDevice == null) {
+            return false;
+        }
+        try (MemoryStack stack = stackPush()) {
+            VkPhysicalDeviceSubgroupProperties subgroupProps = VkPhysicalDeviceSubgroupProperties.calloc(stack);
+            subgroupProps.sType(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES);
+
+            VkPhysicalDeviceProperties2 props2 = VkPhysicalDeviceProperties2.calloc(stack);
+            props2.sType(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2);
+            props2.pNext(subgroupProps);
+
+            vkGetPhysicalDeviceProperties2(d.physicalDevice, props2);
+
+            return (subgroupProps.supportedStages() & VK_SHADER_STAGE_COMPUTE_BIT) != 0
+                    && (subgroupProps.supportedOperations() & REQUIRED_SUBGROUP_OPS) == REQUIRED_SUBGROUP_OPS;
+        }
+    }
+
     public static boolean supportsHybrid(Device d) {
         return d != null
                 && d.availableFeatures.features().shaderStorageImageExtendedFormats()
-                && d.availableFeatures12.shaderFloat16();
+                && d.availableFeatures12.shaderFloat16()
+                && supportsRequiredSubgroupOps(d);
     }
 
     static GraphicsQueue graphicsQueue;
@@ -127,10 +154,11 @@ public abstract class DeviceManager {
             hybridSupported = supportsHybrid(DeviceManager.device);
             if (HybridConfig.ENABLED && !hybridSupported) {
                 Initializer.LOGGER.warn(
-                        "GPU '{}' lacks required hybrid features (shaderStorageImageExtendedFormats={}, shaderFloat16={}); disabling Hybrid Path Tracing.",
+                        "GPU '{}' lacks required hybrid features (shaderStorageImageExtendedFormats={}, shaderFloat16={}, subgroupOps={}); disabling Hybrid Path Tracing.",
                         DeviceManager.device.deviceName,
                         DeviceManager.device.availableFeatures.features().shaderStorageImageExtendedFormats(),
-                        DeviceManager.device.availableFeatures12.shaderFloat16()
+                        DeviceManager.device.availableFeatures12.shaderFloat16(),
+                        supportsRequiredSubgroupOps(DeviceManager.device)
                 );
                 HybridConfig.ENABLED = false;
             }
@@ -358,6 +386,13 @@ public abstract class DeviceManager {
 
             if (device.hasExtension("VK_EXT_multi_draw")) {
                 enabledExtensions.add("VK_EXT_multi_draw");
+            }
+
+            memoryBudgetSupported = false;
+            if (device.hasExtension(EXTMemoryBudget.VK_EXT_MEMORY_BUDGET_EXTENSION_NAME)) {
+                enabledExtensions.add(EXTMemoryBudget.VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
+                memoryBudgetSupported = true;
+                Initializer.LOGGER.info("VK_EXT_memory_budget enabled for accurate VRAM telemetry");
             }
 
             if (hybridSupported) {

@@ -396,6 +396,45 @@ public class MemoryManager {
         return (int) (bytes / BYTES_IN_MB);
     }
 
+    public static final class VramStats {
+        public int usageMB;
+        public int budgetMB;
+        public int vmaAllocatedMB;
+        public int heapTotalMB;
+        public int nativeMB;
+        public boolean exactBudget;
+    }
+
+    public void readVramStats(VramStats out) {
+        if (out == null) {
+            return;
+        }
+        out.vmaAllocatedMB = getAllocatedDeviceMemoryMB();
+        out.nativeMB = getNativeMemoryMB();
+        out.exactBudget = DeviceManager.memoryBudgetSupported;
+        if (MemoryTypes.GPU_MEM == null || DeviceManager.memoryProperties() == null || ALLOCATOR == 0L) {
+            out.heapTotalMB = 0;
+            out.usageMB = out.vmaAllocatedMB;
+            out.budgetMB = 0;
+            return;
+        }
+        out.heapTotalMB = getDeviceMemoryMB();
+        try (MemoryStack stack = MemoryStack.stackPush()) {
+            int heapCount = DeviceManager.memoryProperties().memoryHeapCount();
+            int heapIdx = MemoryTypes.GPU_MEM.vkMemoryType.heapIndex();
+            if (heapIdx < 0 || heapIdx >= heapCount) {
+                out.usageMB = out.vmaAllocatedMB;
+                out.budgetMB = out.heapTotalMB;
+                return;
+            }
+            VmaBudget.Buffer vmaBudgets = VmaBudget.calloc(heapCount, stack);
+            vmaGetHeapBudgets(ALLOCATOR, vmaBudgets);
+            VmaBudget vmaBudget = vmaBudgets.get(heapIdx);
+            out.usageMB = bytesInMb(vmaBudget.usage());
+            out.budgetMB = bytesInMb(vmaBudget.budget());
+        }
+    }
+
     public String getHeapStats() {
         try (MemoryStack stack = MemoryStack.stackPush()) {
             VmaBudget.Buffer vmaBudgets = VmaBudget.calloc(DeviceManager.memoryProperties().memoryHeapCount(), stack);
