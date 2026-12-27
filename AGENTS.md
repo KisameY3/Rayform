@@ -27,11 +27,12 @@
   → Pre-Window A 1b (ATMO_LUTS):
       cloud_prep.comp (unified 512² cloudCoverageMap R16F + 512² beerShadowMap RGBA8)
       | atmo_env_oct.comp (leaves skyCloudEnvLUT in GENERAL for Window A pre-barrier, readInFragment = true)
-  → Window A (1 batched pre-barrier, NO barriers between dispatches):
-      restir_di_temporal.comp | irc_update.comp | froxel_inject.comp
+  → Window A (1 batched pre-barrier incl. merged AS_BUILD→COMPUTE|FRAGMENT & prior ResetEvent2, NO barriers between dispatches):
+      restir_di_temporal.comp | froxel_inject.comp
       | block_fog_volume_update.comp | sharc_update.comp | cloud_raymarch.comp
       | atmo_aerial_lut.comp | hiz_build_p1.comp + spec_tile_classify.comp
-  → Window B (1 batched barrier between A and B; ircVolume stays GENERAL):
+      → SetEvent2(winAEvent) → irc_update.comp (spans Window A tail + Window B!)
+  → Window B (WaitEvents2(winAEvent) split-barrier; ircVolume stays GENERAL):
       direct_lighting.comp | froxel_raymarch.comp | block_fog_march.comp
       | cloud_temporal_resolve.comp | sharc_resolve.comp | hiz_build_p2.comp
   → Post-Window B batched barrier (readInFragment = true for ircVolume, froxelAccum,
@@ -49,16 +50,23 @@
 ```
 
 - **Window A / B overlap invariants (`HybridWorldRenderer.java`):**
-  - `irc_update.comp` stays in `VK_IMAGE_LAYOUT_GENERAL` and spans **both** Window A and Window B.
+  - `winAEvents[frame]` (`VK_EVENT_CREATE_DEVICE_ONLY_BIT_KHR`) **MUST** be reset via `vkCmdResetEvent2KHR` **before** Window A's pre-barrier so the pre-barrier formally orders the reset before `vkCmdSetEvent2KHR` / `vkCmdWaitEvents2KHR`. Window A's pre-barrier also merges `AS_BUILD → COMPUTE | FRAGMENT` (`consumePendingAsReadBarrier()`), eliminating any mid-Window A barrier.
+  - `irc_update.comp` is dispatched immediately **after** `vkCmdSetEvent2KHR(winAEvent)` with `ircVolume` in `VK_IMAGE_LAYOUT_GENERAL`, so `vkCmdWaitEvents2KHR(winAEvent)` (using the exact same `VkDependencyInfoKHR`) starts Window B without draining `irc_update.comp` (true A+B overlap).
   - `atmo_env_oct.comp` leaves `skyCloudEnvLUT` in `GENERAL` so it piggybacks on Window A's pre-barrier with `readInFragment = true` (zero extra barrier).
   - `diffuse_gi_dda.comp` reads **`sunIrradiance`**, **`blockIrradiance`**, **`ircVolume`**, and **`skyCloudEnvLUT`**.
-  - The post-Window B batched barrier **MUST** pass `readInFragment = true` for `ircVolume`, `froxelAccum`, `aerialPerspectiveLUT`, `outCloud`, `outCloudMeta`, and `skyCloudEnvLUT` because `TranslucentPassManager` samples them in the fragment stage.
+  - The post-Window B batched barrier **MUST** pass `readInFragment = true` for `ircVolume`, `froxelAccum`, `aerialPerspectiveLUT`, `outCloud`, `outCloudMeta`, and `skyCloudEnvLUT` because `TranslucentPassManager` samples them in the fragment stage. WAR barriers (`VulkanImage.srcStageForLayout`, `LightGridManager`, `ShadowMap`) **MUST** include `VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT_KHR` because `rain_streak.vsh` samples lighting/volume resources in the vertex stage.
   - `cloud_halfres.comp` has been deleted; volumetric clouds run split across Window A (`cloud_raymarch.comp`) and Window B (`cloud_temporal_resolve.comp`).
   - **DO NOT** insert barriers between dispatches inside Window A or Window B, and do not reorder passes carelessly — doing so forfeits the `-19%..-26%` GPU wall-time gain.
+- **Frame pacing, stutter prevention & RT AS invariants:**
+  - `Renderer.beginFrame()` runs Reflex-style adaptive JIT pacing (`-Dvulkanmod.lowLatencyPacing=false` to disable) + post-fence `GLFW.glfwPollEvents()` before `vkAcquireNextImageKHR` (zero mouse-vs-`DeltaTracker` phase desync; do **not** call `glfwPollEvents()` after `vkAcquireNextImageKHR`).
+  - `UploadManager.submitUploads(!HybridConfig.useRtAsyncBuild())` uses GPU semaphores on the default graphics path; `StagingBuffers.rotateOverflow()` rotates pooled 64 MiB buffers instead of calling `flushCmds()`; `SwapChain` prefers `VK_PRESENT_MODE_FIFO_RELAXED_KHR` when VSync is ON.
+  - `SectionGraph.scheduleRebuilds()` is budgeted (`16` sections / `1.8 ms`/frame); `AreaBuffer` grows by `+50%` (capped `16 MiB`); `VkCommandEncoder` pools `VkRenderPass` (2-slot stack); `PipelineState` uses mutable `SCRATCH_STATE` lookup (copied only on cache miss).
+  - `SectionBlasPool` radius-gates BLAS builds & `blasChangeGen` to `RT_RADIUS_CHUNKS + 1`, uses `32 MiB` pages matching VMA `preferredLargeHeapBlockSize`, batches compaction query readbacks (`Math.max(2, framesNum)` sync age), and uses a `4096`-slot async deferred-destroy ring.
+  - `TlasBuilder` caches the terrain instance prefix per ring slot and pads quantized entity tails with **active degenerate** instances (`entityBoxBlasDevAddr`, `mask = 0`, zero scale — never `ref == 0` inactive instances, which violate `MODE_UPDATE_KHR` transition rules).
 - **How to improve lighting WITHOUT increasing GPU/CPU cost:**
   - Prefer BRDF / phase function / weighting / reprojection / reservoir math fixes, reusing already-bound textures/SSBOs, or redistributing existing sample budgets.
   - Avoid adding new compute passes, new full-res raymarches, extra A-Trous/Bloom passes, or widening `B10G11R11_UFLOAT_PACK32` targets to `RGBA16F`.
-  - Always compare steady-state per-pass timings via `GpuPassProfiler` (`-Dvulkanmod.hybrid.benchLogFrames=true`, **`21` passes / `42` queries per frame-in-flight** incl. `RT_AS_BUILD`, `ATMO_LUTS`, `RT_SPECULAR`, `CLOUD_MARCH`, `CLOUD_RESOLVE`, `RAIN_SIM`, `RAIN_RENDER`). `ATMO_LUTS` wraps Pre-Window A 1a + 1b outside `DIRECT_LIGHT`; `CLOUD_MARCH`/`CLOUD_RESOLVE` are opt-in via `-Dvulkanmod.hybrid.profileAtmoDetail=true`.
+  - Always compare steady-state per-pass timings via `GpuPassProfiler` (`-Dvulkanmod.hybrid.benchLogFrames=true`, **`22` passes / `44` queries per frame-in-flight** incl. `RT_AS_BUILD`, `TLAS_BUILD`, `ATMO_LUTS`, `WINDOW_A`, `WINDOW_B`, `RT_SPECULAR`, `CLOUD_MARCH`, `CLOUD_RESOLVE`, `RAIN_SIM`, `RAIN_RENDER`) or the in-game Performance Metrics HUD (`Alt+F9` / `Alt+Shift+F9`, `render/profiling/hud/*`, batched 1-draw-call `RenderPipelines.GUI` `QUADS`, optional `VK_EXT_memory_budget`, auto-suppressed in `benchScene`/`autoScreenshot`). `ATMO_LUTS` wraps Pre-Window A 1a + 1b outside `DIRECT_LIGHT`; `CLOUD_MARCH`/`CLOUD_RESOLVE` are opt-in via `-Dvulkanmod.hybrid.profileAtmoDetail=true`.
 
 ## 3. Non-Negotiable Format, Alpha & Bit-Packing Contracts
 
@@ -177,7 +185,8 @@ Canonical parameter block sizes (defined in `shaders/include/hybrid/params.glsl`
   - `maxFragmentDualSrcAttachments == 1`: translucent pass binds only 1 color attachment (`hdrColor`) in a single pass and uses `VTextureSelector` slots `0..14` (ceiling `VTextureSelector.SIZE = 16`).
   - Blended MRT passes force `writeExtraMrt = false` and `depthWriteEnable(false)` (`GraphicsPipeline.java`).
   - Particles emit `_matId = 0u`; `dFdx/dFdy` in `VkGpuDevice.buildMrtFragmentShader` **MUST** execute before `discard`.
-  - Required device features checked in `DeviceManager.supportsHybrid(...)` (`DeviceManager.hybridSupported`): `shaderStorageImageExtendedFormats`, `shaderFloat16` (plus optional `dualSrcBlend` for translucent pass). GPUs lacking hybrid features are no longer rejected at startup — `HybridConfig.ENABLED` gracefully falls back to `false`.
+  - `GuiRendererMixin` multiplies `indexCount * 2 / 3` for any `VertexFormat.Mode != TRIANGLES`: 2D HUD vector graphics (`MetricsQuadMeshState` / `MetricsBatchRenderer`) **MUST** use `RenderPipelines.GUI` (`QUADS`) or `CustomRenderPipelines.GUI_TRIANGLES` (`TRIANGLES`) — never `DEBUG_LINES`/`LINE_STRIP`/`TRIANGLE_STRIP`. All `GuiGraphics.drawString` colors in MC `1.21.11` require non-zero ARGB alpha.
+  - Required device features checked in `DeviceManager.supportsHybrid(...)` (`DeviceManager.hybridSupported`): `shaderStorageImageExtendedFormats`, `shaderFloat16` (plus optional `dualSrcBlend` for translucent pass and optional `VK_EXT_memory_budget` / `VMA_ALLOCATOR_CREATE_EXT_MEMORY_BUDGET_BIT` for exact VRAM telemetry). GPUs lacking hybrid features are no longer rejected at startup — `HybridConfig.ENABLED` gracefully falls back to `false`.
   - Live runtime ON/OFF toggling (`HybridConfig.setEnabled(...)` → `Renderer.scheduleHybridToggle(...)` → `applyPendingHybridToggle()` in `Renderer.beginFrame()`): executes only at frame boundary (`recursion <= 1`) after `submitUploads()`, `waitFences()`, `Vulkan.waitIdle()`, and `usedPipelines` reset, then cleans up or lazily initializes `HybridWorldRenderer` + `PipelineManager.ensureHybridPipelines()`, updates `TerrainRenderType`, and calls `mc.levelRenderer.allChanged()`. Keep `PipelineManager` terrain format, `VkGpuDevice.shouldWrapMrt()`, and `PipelineState.useFormatKey` keyed on `DeviceManager.hybridSupported` (never mutate mid-session).
   - `DescriptorSets`: immutable per-slot cache for compute pipelines with `buffers.isEmpty()` (**0 `vkUpdateDescriptorSets`/frame in steady state**). Never apply hidden `image.readOnlyLayout()` onto `ImageUploadHelper` during active dynamic rendering.
   - `SpirvCompiler`: JAR-safe classpath `getResourceAsStream` `#include` loader (no exceptions unwinding across native C callbacks).
@@ -187,7 +196,7 @@ Canonical parameter block sizes (defined in `shaders/include/hybrid/params.glsl`
 ## 6. Verification & Benchmark Commands
 
 ```bash
-# 1. Validate all 61 hybrid GLSL shaders (39 .comp, 11 .vsh, 11 .fsh; + 17 headers in include/hybrid/; 0 errors, no stray .spv)
+# 1. Validate all 61 hybrid GLSL shaders (39 .comp, 11 .vsh, 11 .fsh; + 18 headers in include/hybrid/; 0 errors, no stray .spv)
 for f in src/main/resources/assets/vulkanmod/shaders/hybrid/*.{comp,vsh,fsh}; do
   case "$f" in
     *.comp) stage=comp ;;
@@ -199,10 +208,10 @@ for f in src/main/resources/assets/vulkanmod/shaders/hybrid/*.{comp,vsh,fsh}; do
     -o /dev/null "$f" || exit 1
 done
 
-# 2. Build mod & run JUnit 5 tests (13 classes: CelestialStateTest, DynamicEntityLightManagerTest,
-#    EntityPartProxyCollectorTest, GpuPassProfilerMathTest, HybridConfigTest,
-#    ModelPartMotionTrackerTest, ParamWriterTest, Phase4EntityPbrTest, RainPhysicsTest,
-#    RtTransformMathTest, ShaderContractTest, VoxelSectionDataTest, WeatherPhysicsTest)
+# 2. Build mod & run JUnit 5 tests (15 classes: CelestialStateTest, DynamicEntityLightManagerTest,
+#    EntityPartProxyCollectorTest, FrameMetricsRingTest, GpuPassProfilerMathTest, HybridConfigTest,
+#    ModelPartMotionTrackerTest, ParamWriterTest, PerfHudConfigTest, Phase4EntityPbrTest,
+#    RainPhysicsTest, RtTransformMathTest, ShaderContractTest, VoxelSectionDataTest, WeatherPhysicsTest)
 ./gradlew --console=plain build
 
 # 3. Vulkan Validation Layers check (0 VVL errors)
@@ -264,4 +273,4 @@ done
 
 6. **Per-Frame Allocation, Performance & Verification Discipline**
    - Zero per-frame heap allocations in hot render paths: no `.asFloatBuffer()`, `memFloatBuffer()`, varargs `new VulkanImage[1]`, `new int[4]`, or per-frame `new Vector3d`/`Entry`.
-   - Before every signed `git commit -S`: validate all 61 hybrid shaders with `glslangValidator -I... -o /dev/null`, run `./gradlew --console=plain build` (all 13 JUnit 5 test classes green), confirm 0 VVL errors, and verify `benchScene=cave_leak` preserves 0% light leaks.
+   - Before every signed `git commit -S`: validate all 61 hybrid shaders with `glslangValidator -I... -o /dev/null`, run `./gradlew --console=plain build` (all 15 JUnit 5 test classes green), confirm 0 VVL errors, and verify `benchScene=cave_leak` preserves 0% light leaks.

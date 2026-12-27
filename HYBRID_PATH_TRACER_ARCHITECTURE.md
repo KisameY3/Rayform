@@ -24,7 +24,7 @@
 - **Toolchain:** Fabric Loom `1.14-SNAPSHOT`, Minecraft `1.21.11`, Mojang official mappings, Fabric Loader `0.18.4`, Fabric API `0.140.0+1.21.11`, Java `21` (`options.release = 21`), LWJGL `3.3.3` (`vulkan`, `vma`, `shaderc`, `spvc`), JOML `1.10.4`, Gradle `9.2.1`.
 - **Required JDK for Gradle:** JDK 21 or newer.
 - **Propagating `-Dvulkanmod.*` flags (`build.gradle`):** every Gradle system property starting with `vulkanmod.` is automatically forwarded to all `JavaExec` tasks (including `./gradlew runClient`).
-- **Shader & header layout:** **`61`** hybrid shaders under `src/main/resources/assets/vulkanmod/shaders/hybrid/` (`39` `.comp`, `11` `.vsh`, `11` `.fsh`) + **`17`** shared headers under `src/main/resources/assets/vulkanmod/shaders/include/hybrid/` (`atmosphere.glsl`, `atmosphere_physical.glsl`, `clouds_common.glsl`, `common.glsl`, `entity_lighting.glsl`, `light_common.glsl`, `params.glsl`, `rain_common.glsl`, `rain_ripples.glsl`, `rt_common.glsl`, `rt_hit_fetch.glsl`, `sharc_common.glsl`, `specular_common.glsl`, `terrain_vertex.glsl`, `translucent_water_optics.glsl`, `translucent_water_waves.glsl`, `voxel_geom.glsl`).
+- **Shader & header layout:** **`61`** hybrid shaders under `src/main/resources/assets/vulkanmod/shaders/hybrid/` (`39` `.comp`, `11` `.vsh`, `11` `.fsh`) + **`18`** shared headers under `src/main/resources/assets/vulkanmod/shaders/include/hybrid/` (`atmosphere.glsl`, `atmosphere_physical.glsl`, `clouds_common.glsl`, `common.glsl`, `constants.glsl`, `entity_lighting.glsl`, `light_common.glsl`, `params.glsl`, `rain_common.glsl`, `rain_ripples.glsl`, `rt_common.glsl`, `rt_hit_fetch.glsl`, `sharc_common.glsl`, `specular_common.glsl`, `terrain_vertex.glsl`, `translucent_water_optics.glsl`, `translucent_water_waves.glsl`, `voxel_geom.glsl`).
 
 ### Complete list of CLI flags (`HybridConfig`, `Vulkan`)
 | Flag | Default | Purpose |
@@ -70,6 +70,14 @@
 | `-Dvulkanmod.hybrid.autoScreenshot2=<path>` | `""` | Second screenshot (`autoScreenshotFrames2`, default `+10`) |
 | `-Dvulkanmod.hybrid.autoScreenshotBurst=N:prefix` | `""` | Burst of `N` (`1..16`) consecutive frames `prefix_00.png`.. |
 | `-Dvulkanmod.hybrid.autoQuit=true` | `false` | Quits automatically after the last screenshot and benchmark printout |
+| `-Dvulkanmod.lowLatencyPacing=<bool>` | `true` | Enables Reflex-style adaptive JIT frame pacing + post-fence `glfwPollEvents()` in `Renderer.beginFrame()` |
+| `-Dvulkanmod.perfHud.mode=<m>` | `off` | Performance Metrics HUD preset: `off`, `compact`, `standard`, `detailed` (hotkeys: `Alt+F9`, `Alt+Shift+F9`; settings in `Options -> Other`) |
+| `-Dvulkanmod.perfHud.corner=<c>` | `top_left` | HUD pinned corner: `top_left`, `top_right` |
+| `-Dvulkanmod.perfHud.opacity=<n>` | `75` | Panel background opacity percentage `[30, 95]` |
+| `-Dvulkanmod.perfHud.scale=<n>` | `85` | Panel scale percentage `[60, 120]` |
+| `-Dvulkanmod.perfHud.refreshMs=<n>` | `200` | Text refresh interval in ms `[100, 500]` (graphs update every frame) |
+| `-Dvulkanmod.perfHud.showInF3=<bool>` | `false` | Keeps the Performance Metrics HUD visible when F3 debug screen is open |
+| `-Dvulkanmod.perfHud.forceInBench=<bool>` | `false` | Overrides automatic HUD suppression during `benchScene` / `autoScreenshot` |
 
 Environment variable: `ENABLE_VULKAN_RENDERDOC_CAPTURE=1` enables debug markers and RenderDoc capture support in `Vulkan.java`.
 
@@ -86,10 +94,11 @@ Environment variable: `ENABLE_VULKAN_RENDERDOC_CAPTURE=1` enables debug markers 
   - `independentBlend = true` — **critical** for the MRT G-Buffer (different blend state and `colorWriteMask` for `location 0` and `1..3`).
   - `shaderStorageImageWriteWithoutFormat`, `shaderStorageImageExtendedFormats`, `shaderInt16`, `shaderFloat16` (checked in `DeviceManager`).
   - `dualSrcBlend` (optional, required for single-pass dual-source translucent blending; constrained to `maxFragmentDualSrcAttachments == 1`).
+  - `VK_EXT_memory_budget` (optional, enables `VMA_ALLOCATOR_CREATE_EXT_MEMORY_BUDGET_BIT` in `Vulkan.createVma()` for exact process OS/driver VRAM usage & budget telemetry in `MemoryManager.readVramStats`, with graceful VMA fallback).
   - When `UPSCALER_MODE != NONE`: adds `VK_KHR_push_descriptor`, plus the extensions reported by `NativeUpscaler.getRequiredInstanceExtensions` / `getRequiredDeviceExtensions`.
   - When `UPSCALER_MODE == DLSS`: enables `bufferDeviceAddress`.
-- **VMA (`Vulkan.createVma`):** `preferredLargeHeapBlockSize = 32 MiB` to reduce fragmentation for large 3D buffers.
-- **SwapChain:** adds `VK_IMAGE_USAGE_TRANSFER_SRC_BIT` and `VK_IMAGE_USAGE_TRANSFER_DST_BIT` for copies/screenshots.
+- **VMA (`Vulkan.createVma`):** `preferredLargeHeapBlockSize = 32 MiB` (aligned with `SectionBlasPool.PAGE_SIZE = 32 MiB`) to reduce fragmentation and eliminate dedicated `64 MiB` kernel allocations.
+- **SwapChain & Frame Pacing (`SwapChain.java`, `Renderer.java`, `UploadManager.java`):** adds `VK_IMAGE_USAGE_TRANSFER_SRC_BIT` and `VK_IMAGE_USAGE_TRANSFER_DST_BIT` for copies/screenshots, prefers `VK_PRESENT_MODE_FIFO_RELAXED_KHR` over strict `FIFO` when VSync is enabled (with tight image count), runs Reflex-style adaptive JIT pacing + post-fence `glfwPollEvents()` in `Renderer.beginFrame()`, submits `UploadManager` chunk uploads via GPU semaphores on the default path, and chains pooled `StagingBuffer`s on 64 MiB overflow instead of calling `flushCmds()`.
 
 ### `VulkanImage` and 3D textures (`MemoryManager.java`, `VulkanImage.java`)
 - Added support for `depth > 1` (`VK_IMAGE_TYPE_3D`, `VK_IMAGE_VIEW_TYPE_3D`, `VulkanImage.builder(w, h, d)`).
@@ -109,7 +118,7 @@ Environment variable: `ENABLE_VULKAN_RENDERDOC_CAPTURE=1` enables debug markers 
 - **`SpirvCompiler`:** JAR-safe classpath `getResourceAsStream` `#include` loader (search root `/assets/vulkanmod/shaders/include`), returning structured error results instead of throwing exceptions across native C callbacks.
 - **`DescriptorSets`:** maintains an immutable per-slot cache for compute pipelines where `pipeline.buffers.isEmpty()`, achieving **0 `vkUpdateDescriptorSets`/frame** in steady state.
 - **`PerFrameParamBuffer` & `ParamWriter`:** typed per-frame SSBO writers validated against exact `PARAMS_BYTES` constants via `.finish(PARAMS_BYTES)`, cross-checked by `ParamWriterTest` and `ShaderContractTest`.
-- **`GpuPassProfiler`:** **`21` timestamp passes** (`FRAME_TOTAL`, `GBUFFER`, `SHADOW_MAP`, `VOXEL_UPLOAD`, `LIGHT_GRID`, `RT_AS_BUILD`, `ATMO_LUTS`, `DIRECT_LIGHT`, `IRC_UPDATE`, `DIFFUSE_GI`, `SVGF_DENOISE`, `RT_SPECULAR`, `CLOUDS_FOG`, `CLOUD_MARCH`, `CLOUD_RESOLVE`, `BLOCK_FOG`, `TRANSLUCENT`, `RAIN_SIM`, `RAIN_RENDER`, `UPSCALER`, `TONEMAP_HUD` → **`42` queries per in-flight frame**). `ATMO_LUTS` strictly wraps Pre-Window A 1a + 1b outside `DIRECT_LIGHT`; `CLOUD_MARCH` and `CLOUD_RESOLVE` are opt-in via `-Dvulkanmod.hybrid.profileAtmoDetail=true`. Reads `vkGetQueryPoolResults` **without `VK_QUERY_RESULT_WAIT_BIT`**, accumulates up to `4096` wall-frame samples for `FPS_avg`, `1% low` (`p99`), and the `F3` summary (`DebugEntrySystemSpecsM`).
+- **`GpuPassProfiler` & Performance Metrics HUD (`net.vulkanmod.render.profiling.hud.*`):** **`22` timestamp passes** (`FRAME_TOTAL`, `GBUFFER`, `SHADOW_MAP`, `VOXEL_UPLOAD`, `LIGHT_GRID`, `RT_AS_BUILD`, `TLAS_BUILD`, `ATMO_LUTS`, `DIRECT_LIGHT`, `WINDOW_A`, `WINDOW_B`, `DIFFUSE_GI`, `SVGF_DENOISE`, `RT_SPECULAR`, `CLOUDS_FOG`, `CLOUD_MARCH`, `CLOUD_RESOLVE`, `TRANSLUCENT`, `RAIN_SIM`, `RAIN_RENDER`, `UPSCALER`, `TONEMAP_HUD` → **`44` queries per in-flight frame**). `ATMO_LUTS` strictly wraps Pre-Window A 1a + 1b outside `DIRECT_LIGHT`; `CLOUD_MARCH` and `CLOUD_RESOLVE` are opt-in via `-Dvulkanmod.hybrid.profileAtmoDetail=true`. Reads `vkGetQueryPoolResults` **without `VK_QUERY_RESULT_WAIT_BIT`**, resets rolling stats on live hybrid toggle (`resetRollingStats()`), accumulates up to `4096` wall-frame samples for `FPS_avg`, `1% low` (`p99`), and feeds `FrameMetricsRing` (`240`-frame primitive ring buffer) + `CpuFrameTimings` (`10` zero-alloc `System.nanoTime()` CPU spans) + `MetricsSnapshot` (throttled view-model) + `PerfHudOverlay` (batched 1-draw-call `RenderPipelines.GUI` `QUADS` charts, stacked GPU bars, histogram, VRAM/Heap bars, and 3 presets `COMPACT`/`STANDARD`/`DETAILED`).
 
 ### Modular helper classes (`net.vulkanmod.vulkan.hybrid`)
 - **`EnvironmentState`:** owns `DIM_OVERWORLD/NETHER/END`, `FOG_NONE/WATER/LAVA/POWDER_SNOW/BLINDNESS/DARKNESS`, `getDimensionMode(Level)`, `getFogMode(Minecraft)`, `getNightVisionScale(Minecraft)`, and `readEnvFogColor(int, float[])`.
@@ -216,8 +225,8 @@ Files: `LightGridManager.java`, `light_grid_build.comp`.
 5. **Pre-Window A (`ATMO_LUTS`) & Overlapped compute Windows A & B (`HybridWorldRenderer`, `AtmosphereManager`, `WeatherSimulationManager`, `DirectLightManager`, `GiManager`, `VolumetricManager`, `BlockFogManager`, `RtSpecularManager`, `SharcRadianceCache`):**
    - **Pre-Window A 1a (`ATMO_LUTS`):** `atmo_skyview.comp` (plus dirty-rebuilt `atmo_transmittance.comp` / `atmo_multiscat.comp` on turbidity/ground-albedo change).
    - **Pre-Window A 1b (`ATMO_LUTS`):** unified `cloud_prep.comp` (`512²` `cloudCoverageMap` `R16F` + `512²` `beerShadowMap` `RGBA8_UNORM`), and `atmo_env_oct.comp` (leaves `skyCloudEnvLUT` in `GENERAL` so it piggybacks onto Window A's pre-barrier with `readInFragment = true` at zero extra barrier cost).
-   - **Window A** (1 batched `VulkanImage.batchTransitionCompute` pre-barrier, no barriers between dispatches): `restir_di_temporal.comp`, `irc_update.comp`, `froxel_inject.comp`, `block_fog_volume_update.comp` (when active), `sharc_update.comp` (when RT+SHaRC active; skips `isEntityMat` screen probes), `cloud_raymarch.comp` (optional `CLOUD_MARCH` timing), `atmo_aerial_lut.comp` (Overworld only), and `hiz_build_p1.comp` + `spec_tile_classify.comp` (when specular active). `ircVolume` stays in `GENERAL` so `irc_update` spans both windows.
-   - **Window B** (1 batched barrier between A and B): `direct_lighting.comp`, `froxel_raymarch.comp`, `block_fog_march.comp` (when active), `cloud_temporal_resolve.comp` (optional `CLOUD_RESOLVE` timing), `sharc_resolve.comp` (when RT+SHaRC active), and `hiz_build_p2.comp` (when specular active), followed by a single post-Window B batched barrier with `readInFragment = true` for `ircVolume`, `froxelAccum`, `aerialPerspectiveLUT`, `outCloud`, `outCloudMeta`, and `skyCloudEnvLUT`.
+   - **Window A** (`vkCmdResetEvent2KHR(winAEvent)` before Window A's 1 batched `VulkanImage.batchTransitionCompute` pre-barrier with merged `AS_BUILD → COMPUTE | FRAGMENT` memory barrier, zero barriers between dispatches): `restir_di_temporal.comp`, `froxel_inject.comp` (using `geomSunVis` before BSM, `shadowMapFar` inside 256m in `HYBRID`, and tile-culled entity capsules), `block_fog_volume_update.comp` (when active; hoisted solid check + 4×4×4 empty-brick jump), `sharc_update.comp` (when RT+SHaRC active; skips `isEntityMat` screen probes), `cloud_raymarch.comp` (optional `CLOUD_MARCH` timing; simplified shadow/sky marches + 5-octave folded tail + coarse-to-fine empty-space stepping), `atmo_aerial_lut.comp` (Overworld only), and `hiz_build_p1.comp` + `spec_tile_classify.comp` (when specular active). Immediately after `vkCmdSetEvent2KHR(winAEvent, winABDepInfo)`, `irc_update.comp` is dispatched with `ircVolume` in `GENERAL` so it overlaps both Window A's tail and all of Window B.
+   - **Window B** (`vkCmdWaitEvents2KHR(winAEvent, winABDepInfo)` split-barrier): `direct_lighting.comp` (row-interleaved 5×5 tent gather, fused glass+entity sun ray, single-traversal held torches, zero-light ReSTIR guard, 2-barrier tile cull, fast linear-Z contact shadow pre-check), `froxel_raymarch.comp`, `block_fog_march.comp` (when active; solid early-break + tile dynamic-light cull), `cloud_temporal_resolve.comp` (optional `CLOUD_RESOLVE` timing; terrain-tile SMEM skip + stationary `!isCurrSample` fast path + const weight LUT), `sharc_resolve.comp` (when RT+SHaRC active), and `hiz_build_p2.comp` (when specular active), followed by a single post-Window B batched barrier with `readInFragment = true` for `ircVolume`, `froxelAccum`, `aerialPerspectiveLUT`, `outCloud`, `outCloudMeta`, and `skyCloudEnvLUT`.
    - `restir_di_temporal.comp` (`DirectLightParams = 512 B`, including `mat4 cloudShadowVP` @ `368`, `vec4 cloudShadowBounds` @ `432`, and `mat4 currJitteredVP` @ `448`): per `LightGrid` cell, temporal reuse `prevM <= 16.0`, using `prevUV = uv - motion + vec2(currJx - prevJx, currJy - prevJy) / vec2(size)`. Stores `resState[0/1/Tmp]` (**`R16G16B16A16_UINT`**, fixed-point `Q8.8` anchored to `lightGridOriginBlock - 64`, reprojected via `prevLightGridOriginDelta`), `resStats` (`R32G32_UINT`), and `distHistory` (`R32_SFLOAT`).
    - `direct_lighting.comp`: 2 spatial ReSTIR neighbours, 1 Voxel DDA / RT ray (`96` steps) with `vec3 transmittance` (`startVoxel` skipped), dynamic entity lights from `DynamicLightsBuf` (up to `2` shadow rays; `PLAYER_HELD | ENTITY_EMITTER` skip `RT_MASK_ENTITY` self-shadowing), **`5×5` tent PCF** (via 9 tiled `2×2` `textureGather` calls) for the near cascade + hardware `RT_MASK_ENTITY` sun shadows when RT is active, **`3×3` far PCF** (`sampleShadowFar3x3`), 5-tap screen-space contact shadows on terrain (`!isEntityMat`), and Beer Shadow Map transmittance attenuation. Outputs `blockIrradiance` + `sunIrradiance` (`B10G11R11_UFLOAT_PACK32`, metallic diffuse attenuation for `MAT_ENTITY_METAL = 9u`).
 6. **Pass 6 — `GiManager` (`GiParams = 352 B`):**
@@ -377,7 +386,7 @@ Canonical parameter block sizes (`shaders/include/hybrid/params.glsl` ↔ Java `
 All commands are run from the repository root (`VulkanMod`):
 
 ```bash
-# 1. Validate all 61 hybrid GLSL shaders (39 .comp, 11 .vsh, 11 .fsh; + 17 headers in include/hybrid/; 0 errors, no stray .spv)
+# 1. Validate all 61 hybrid GLSL shaders (39 .comp, 11 .vsh, 11 .fsh; + 18 headers in include/hybrid/; 0 errors, no stray .spv)
 for f in src/main/resources/assets/vulkanmod/shaders/hybrid/*.{comp,vsh,fsh}; do
   case "$f" in
     *.comp) stage=comp ;;
@@ -389,11 +398,11 @@ for f in src/main/resources/assets/vulkanmod/shaders/hybrid/*.{comp,vsh,fsh}; do
     -o /dev/null "$f" || exit 1
 done
 
-# 2. Build the mod & run all 13 JUnit 5 test classes
+# 2. Build the mod & run all 15 JUnit 5 test classes
 #    (CelestialStateTest, DynamicEntityLightManagerTest, EntityPartProxyCollectorTest,
-#     GpuPassProfilerMathTest, HybridConfigTest, ModelPartMotionTrackerTest, ParamWriterTest,
-#     Phase4EntityPbrTest, RainPhysicsTest, RtTransformMathTest, ShaderContractTest,
-#     VoxelSectionDataTest, WeatherPhysicsTest)
+#     FrameMetricsRingTest, GpuPassProfilerMathTest, HybridConfigTest, ModelPartMotionTrackerTest,
+#     ParamWriterTest, PerfHudConfigTest, Phase4EntityPbrTest, RainPhysicsTest, RtTransformMathTest,
+#     ShaderContractTest, VoxelSectionDataTest, WeatherPhysicsTest)
 ./gradlew --console=plain build
 
 # 3. Run with Vulkan Validation Layers (e.g. showcase or cave_far scene)

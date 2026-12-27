@@ -23,7 +23,8 @@ The renderer rasterizes the world into a half-resolution G-buffer, then does the
 - **Translucent pass** — single-pass dual-source blended water refraction, stained glass tinting, ice/slime/honey volumetric absorption, and Nether portal glow on top of the opaque HDR buffer.
 - **Upscaling** — pure-FOSS FSR 3.1.4 core upscaler by default (Linux & Windows x64), optional separate DLSS 3 dynamic plugin (with automatic discovery in `config/vulkanmod/dlss/`), bilinear fallback, and an `R8_UNORM` reactive mask.
 - **Post-processing** — 5-pass bloom (`bloom_downsample` / `bloom_upsample` from `upscaledHdr`), GPU-owned adaptive exposure (`exposure_adapt.comp`), and AgX tonemapping via `tonemap_present.fsh`, with the HUD drawn at native resolution.
-- **In-game UI** — Path Tracing settings page at `Options -> Path Tracing`, persisted in `vulkanmod_settings.json`, supporting live ON/OFF toggling at runtime and overridable with `-Dvulkanmod.hybrid.*` flags.
+- **In-game UI & Performance Metrics HUD** — Path Tracing settings page at `Options -> Path Tracing`, persisted in `vulkanmod_settings.json`, supporting live ON/OFF toggling at runtime and overridable with `-Dvulkanmod.hybrid.*` flags; plus a built-in pinned top-corner **Performance Metrics HUD** (`Alt+F9` to toggle, `Alt+Shift+F9` to cycle `Compact / Standard / Detailed`, configurable under `Options -> Other`) displaying live FPS (`Avg / 1% / 0.1% low / σ`), bottleneck detection, real-time frametime/GPU/CPU graphs, 22-pass GPU breakdown, CPU stage timings, frametime histogram, and `VK_EXT_memory_budget` VRAM telemetry.
+- **Low-latency frame pacing** — Reflex-style adaptive JIT pacing with post-fence input polling (`-Dvulkanmod.lowLatencyPacing=false` to disable), `FIFO_RELAXED` adaptive VSync support, GPU-semaphore chunk uploads, and budgeted chunk rebuild scheduling to eliminate micro-stutters.
 - **Dimensions** — Overworld, Nether, and End lighting/fog/exposure support.
 - **Debug views** — albedo, normals, motion, emissive, shadow, voxel occupancy, GI and sun.
 
@@ -85,7 +86,11 @@ Most path-tracing settings can be changed in-game under **`Options -> Path Traci
 | `-Dvulkanmod.hybrid.testWindowSize=WxH` | none | Forces a borderless window of the given size |
 | `-Dvulkanmod.hybrid.autoScreenshot=<path>` | none | Saves a screenshot after a fixed number of frames |
 | `-Dvulkanmod.hybrid.autoQuit=true` | `false` | Quits after the last screenshot and benchmark printout |
-| `-Dvulkanmod.hybrid.benchLogFrames=true` | `false` | Logs per-frame timings (`21` profiler passes), average FPS and 1% low |
+| `-Dvulkanmod.hybrid.benchLogFrames=true` | `false` | Logs per-frame timings (`22` profiler passes), average FPS and 1% low |
+| `-Dvulkanmod.lowLatencyPacing=<bool>` | `true` | Reflex-style adaptive JIT pacing + post-fence input polling |
+| `-Dvulkanmod.perfHud.mode=<m>` | `off` | Performance HUD preset: `off`, `compact`, `standard`, `detailed` (`Alt+F9` / `Alt+Shift+F9`) |
+| `-Dvulkanmod.perfHud.corner=<c>` | `top_left` | Performance HUD corner: `top_left`, `top_right` |
+| `-Dvulkanmod.perfHud.opacity=<n>` | `75` | Background opacity `[30, 95]`% (`scale` `[60, 120]`%, `refreshMs` `[100, 500]`, `showInF3`) |
 
 The complete list — including camera overrides and screenshot bursts — is in the architecture document linked below. For optional DLSS support without CLI flags, place the separately built plugin (`vulkanmod_dlss_plugin.dll` on Windows or `libvulkanmod_dlss_plugin.so` on Linux) — plus `nvngx_dlss.dll` on Windows — into `.minecraft/config/vulkanmod/dlss/` and select **DLSS 3** in `Options -> Path Tracing`.
 
@@ -192,7 +197,7 @@ gradlew.bat build
 
 ## Tests
 
-Run the 5 JUnit 5 test classes (`HybridConfigTest`, `VoxelSectionDataTest`, `ParamWriterTest`, `GpuPassProfilerMathTest`, `ShaderContractTest`) and full build with:
+Run all 15 JUnit 5 test classes (`CelestialStateTest`, `DynamicEntityLightManagerTest`, `EntityPartProxyCollectorTest`, `FrameMetricsRingTest`, `GpuPassProfilerMathTest`, `HybridConfigTest`, `ModelPartMotionTrackerTest`, `ParamWriterTest`, `PerfHudConfigTest`, `Phase4EntityPbrTest`, `RainPhysicsTest`, `RtTransformMathTest`, `ShaderContractTest`, `VoxelSectionDataTest`, `WeatherPhysicsTest`) and full build with:
 
 ```bash
 JAVA_HOME=/path/to/jdk-21 ./gradlew test build
