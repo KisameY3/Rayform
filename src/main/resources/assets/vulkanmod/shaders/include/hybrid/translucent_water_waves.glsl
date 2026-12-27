@@ -36,8 +36,8 @@ vec2 ridgeShapeGrad(float n, float m) {
     return vec2(val, dval);
 }
 
-// Single-pass analytical-gradient IterationT-inspired 6-octave anisotropic sheared wave normal
-// with distance-based octave band-limiting to eliminate noisy distant ripples.
+// Single-pass analytical-gradient IterationT-inspired 4-octave anisotropic sheared wave normal
+// with distance-based octave band-limiting (4 near <22m, 3 mid 22..46m, 2 far >46m).
 vec3 evalWaveNormalAnalytical(vec3 worldPos, vec3 rawN, vec3 V, float timeSec, float surfDist, bool isUnderwater) {
     float wt = timeSec * 0.32;
     bool isHoriz = (abs(rawN.y) > 0.5);
@@ -63,56 +63,38 @@ vec3 evalWaveNormalAnalytical(vec3 worldPos, vec3 rawN, vec3 V, float timeSec, f
         return normalize(Nw + rawN * (flatWeight / (max(dot(rawN, V), 0.0) + 0.001)));
     }
 
-    float hiFade = smoothstep(38.0, 8.0, effDist);
-    float midFade = smoothstep(75.0, 18.0, effDist);
+    float hiFade = smoothstep(22.0, 6.0, effDist);
+    float midFade = smoothstep(46.0, 16.0, effDist);
 
     // Horizontal water (top, floating bottom, or underwater underside):
-    // 6 anisotropic sheared octaves with rounded ridge sharpening on the two swell octaves.
-    vec2 p = (worldPos.xz - worldPos.y) * 2.40;
-    p += vec2(-3.875 * wt);
+    // 4 anisotropic sheared octaves (4 near <22m, 3 mid 22..46m, 2 far >46m) with rounded ridge
+    // sharpening on the two swell octaves and preserved total weight (7.5 + 21.5 + 30 + 20 = 79).
+    vec2 p = (worldPos.xz - worldPos.y) * 1.14;
     p.x = -p.x;
+    p += vec2(-3.319 * wt, -9.591 * wt);
 
     // Track exact 2x2 Jacobian P = dp/d(worldPos.xz) through each octave transform.
-    // Initially p = 2.40 * vec2(-x, z).
-    mat2 P = mat2(-2.40, 0.0, 0.0, 2.40);
+    mat2 P = mat2(-1.14, 0.0, 0.0, 1.14);
     vec2 grad = vec2(0.0);
 
-    // Octave 1 (weight 1): capillary ripples, shear +2.1
-    if (hiFade > 0.01) {
-        mat2 M = mat2(2.0, 2.1, 0.0, 1.2);
-        vec3 n = waterNoise2DGrad(M * p);
-        mat2 MP = M * P;
-        grad += (hiFade / 79.0) * vec2(dot(MP[0], n.yz), dot(MP[1], n.yz));
-    }
-    // Octave 2 (weight 4): shear -2.1
-    p *= 0.475; P *= 0.475;
-    p += vec2(-5.16, -7.75) * wt;
+    // Octave 1 (weight 7.5): near capillary ripples (<22m), shear -2.1
     if (hiFade > 0.01) {
         mat2 M = mat2(2.0, -2.1, 0.0, 1.4);
         vec3 n = waterNoise2DGrad(M * p);
         mat2 MP = M * P;
-        grad += (4.0 * hiFade / 79.0) * vec2(dot(MP[0], n.yz), dot(MP[1], n.yz));
+        grad += (7.5 * hiFade / 79.0) * vec2(dot(MP[0], n.yz), dot(MP[1], n.yz));
     }
-    // Octave 3 (weight 8): shear +1.1
-    p *= 0.67; P *= 0.67;
-    p.x += 7.75 * wt;
+    // Octave 2 (weight 21.5): mid anisotropic ripples (<46m), cross shear +1.45
+    p *= 0.52; P *= 0.52;
+    p.x += 2.6 * wt;
     if (midFade > 0.01) {
-        mat2 M = mat2(1.0, 1.1, 0.0, 1.0);
+        mat2 M = mat2(1.0, 1.45, 0.0, 0.85);
         vec3 n = waterNoise2DGrad(M * p);
         mat2 MP = M * P;
-        grad += (8.0 * midFade / 79.0) * vec2(dot(MP[0], n.yz), dot(MP[1], n.yz));
+        grad += (21.5 * midFade / 79.0) * vec2(dot(MP[0], n.yz), dot(MP[1], n.yz));
     }
-    // Octave 4 (weight 16): shear -1.7
-    p *= 0.70; P *= 0.70;
-    p.x -= 2.82 * wt;
-    if (midFade > 0.01) {
-        mat2 M = mat2(1.0, -1.7, 0.0, 0.75);
-        vec3 n = waterNoise2DGrad(M * p);
-        mat2 MP = M * P;
-        grad += (16.0 * midFade / 79.0) * vec2(dot(MP[0], n.yz), dot(MP[1], n.yz));
-    }
-    // Octave 5 (weight 30): primary swell, shear -1.7, ridge-sharpened
-    p *= 0.45; P *= 0.45;
+    // Octave 3 (weight 30): primary swell (always active), shear -1.7, ridge-sharpened
+    p *= 0.405; P *= 0.405;
     p.x += 1.0 * wt;
     {
         mat2 M = mat2(1.0, -1.7, 0.0, 0.8);
@@ -121,7 +103,7 @@ vec3 evalWaveNormalAnalytical(vec3 worldPos, vec3 rawN, vec3 V, float timeSec, f
         mat2 MP = M * P;
         grad += (30.0 / 79.0) * sh.y * vec2(dot(MP[0], n.yz), dot(MP[1], n.yz));
     }
-    // Octave 6 (weight 20): cross swell, shear +1.7, ridge-sharpened
+    // Octave 4 (weight 20): cross swell (always active), shear +1.7, ridge-sharpened
     p *= 0.50; P *= 0.50;
     p.x += 1.0 * wt;
     {

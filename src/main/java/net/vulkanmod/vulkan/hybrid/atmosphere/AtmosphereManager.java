@@ -107,7 +107,7 @@ public class AtmosphereManager {
     private final VulkanImage[] write1 = new VulkanImage[1];
     private final VulkanImage[] read1 = new VulkanImage[1];
     private final VulkanImage[] read2 = new VulkanImage[2];
-    private final VulkanImage[] read4 = new VulkanImage[4];
+    private final VulkanImage[] read3 = new VulkanImage[3];
     private final VulkanImage[] allLutsBatch = new VulkanImage[5];
     private final Vector3f fallbackSunDir = new Vector3f(0.0f, 1.0f, 0.0f);
     private final Vector3f fallbackMoonDir = new Vector3f(0.0f, -1.0f, 0.0f);
@@ -647,10 +647,10 @@ public class AtmosphereManager {
 
     /**
      * Sub-batch 1b: updates the octahedral sky/cloud environment LUT ({@code atmo_env_oct.comp})
-     * using {@code skyViewLUT}, {@code WeatherParams}, {@code cloudCoverageMap}, {@code cloudNoise2D},
-     * and Beer shadow map. Leaves {@code skyCloudEnvLUT} in {@code GENERAL} so the caller's existing
-     * Window A pre-barrier transitions it into {@code SHADER_READ_ONLY_OPTIMAL} with
-     * {@code readInFragment = true} at zero extra cost.
+     * using {@code skyViewLUT}, {@code WeatherParams}, {@code cloudCoverageMap}, and {@code cloudNoise2D}.
+     * Leaves {@code skyCloudEnvLUT} in {@code GENERAL} so the caller's existing Window A pre-barrier
+     * transitions it (along with {@code beerShadowMap}, which {@code atmo_env_oct.comp} does not bind)
+     * into {@code SHADER_READ_ONLY_OPTIMAL} with {@code readInFragment = true} at zero extra cost.
      */
     public void dispatchPreWindowAEnv(
             MemoryStack stack,
@@ -673,15 +673,13 @@ public class AtmosphereManager {
         VulkanImage noise2D = (weatherMgr != null && weatherMgr.getCloudNoise2D() != null)
                 ? weatherMgr.getCloudNoise2D()
                 : this.dummyWhiteBsm;
-        VulkanImage bsm = (beerShadowMap != null) ? beerShadowMap : this.dummyWhiteBsm;
 
-        this.read4[0] = this.skyViewLUT;
-        this.read4[1] = covMap;
-        this.read4[2] = noise2D;
-        this.read4[3] = bsm;
+        this.read3[0] = this.skyViewLUT;
+        this.read3[1] = covMap;
+        this.read3[2] = noise2D;
         this.write1[0] = this.skyCloudEnvLUT;
-        // readInFragment = true keeps skyViewLUT, cloudCoverageMap, and beerShadowMap visible to terrain_translucent.fsh.
-        VulkanImage.batchTransitionCompute(stack, cmd, this.read4, this.write1, null, true);
+        // readInFragment = true keeps skyViewLUT and cloudCoverageMap visible to terrain_translucent.fsh.
+        VulkanImage.batchTransitionCompute(stack, cmd, this.read3, this.write1, null, true);
 
         this.envParamsDesc.setBuffer(paramsBuf);
         this.envWeatherParamsDesc.setBuffer(weatherParamsBuf);

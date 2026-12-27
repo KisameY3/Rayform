@@ -49,6 +49,7 @@ public final class MovingEntityTracker {
         double y;
         double z;
         float yawDeg;
+        int activeIdx = -1;
 
         void set(double x, double y, double z, float yawDeg) {
             this.x = x;
@@ -92,6 +93,10 @@ public final class MovingEntityTracker {
     private final MovingEntityEntry[] topEntries = new MovingEntityEntry[MAX_TRACKED_ENTITIES];
     private Int2ObjectOpenHashMap<PrevState> prevEntityStates = new Int2ObjectOpenHashMap<>(INITIAL_POS_POOL);
     private Int2ObjectOpenHashMap<PrevState> currEntityStates = new Int2ObjectOpenHashMap<>(INITIAL_POS_POOL);
+    private PrevState[] prevActive = new PrevState[INITIAL_POS_POOL];
+    private int prevActiveCount = 0;
+    private PrevState[] currActive = new PrevState[INITIAL_POS_POOL];
+    private int currActiveCount = 0;
     private PrevState[] freeStack = new PrevState[INITIAL_POS_POOL];
     private int freeTop = 0;
 
@@ -122,8 +127,8 @@ public final class MovingEntityTracker {
     }
 
     public void reset() {
-        releaseAll(this.prevEntityStates);
-        releaseAll(this.currEntityStates);
+        releasePrevAll();
+        releaseCurrAll();
     }
 
     public void update(
@@ -158,7 +163,7 @@ public final class MovingEntityTracker {
             return;
         }
         if (level == null || !HybridConfig.ENABLED) {
-            releaseAll(this.prevEntityStates);
+            releasePrevAll();
             MemoryUtil.memPutFloat(metaBuf.ptr, 0.0f);
             return;
         }
@@ -200,14 +205,14 @@ public final class MovingEntityTracker {
             boolean selfLit = isSelfLitEntity(entity);
 
             int id = entity.getId();
-            PrevState prev = this.prevEntityStates.remove(id);
+            PrevState prev = removePrevState(id);
             double dx = 0.0;
             double dy = 0.0;
             double dz = 0.0;
             float dYawRad = 0.0f;
             if (prev == null) {
                 if (!this.currEntityStates.containsKey(id)) {
-                    this.currEntityStates.put(id, acquirePrevState(ex, ey, ez, yawDeg));
+                    putCurrState(id, acquirePrevState(ex, ey, ez, yawDeg));
                 }
                 if (!selfLit) {
                     continue;
@@ -219,7 +224,7 @@ public final class MovingEntityTracker {
                 float dYawDeg = wrapDegrees(yawDeg - prev.yawDeg);
                 dYawRad = (float) Math.toRadians(dYawDeg);
                 prev.set(ex, ey, ez, yawDeg);
-                this.currEntityStates.put(id, prev);
+                putCurrState(id, prev);
 
                 double moveSq = dx * dx + dy * dy + dz * dz;
                 if (moveSq > TELEPORT_DIST_SQ) {
@@ -316,11 +321,16 @@ public final class MovingEntityTracker {
         MemoryUtil.memPutFloat(metaPtr + 12L, 0.0f);
 
         // Return any expired / out-of-range previous entity states to the free stack.
-        releaseAll(this.prevEntityStates);
+        releasePrevAll();
 
         Int2ObjectOpenHashMap<PrevState> tmp = this.prevEntityStates;
         this.prevEntityStates = this.currEntityStates;
         this.currEntityStates = tmp;
+        PrevState[] tmpActive = this.prevActive;
+        this.prevActive = this.currActive;
+        this.currActive = tmpActive;
+        this.prevActiveCount = this.currActiveCount;
+        this.currActiveCount = 0;
     }
 
     private static float computeEntityYawDeg(Entity entity, float partialTick) {
@@ -354,23 +364,65 @@ public final class MovingEntityTracker {
         return state;
     }
 
+    private PrevState removePrevState(int id) {
+        PrevState state = this.prevEntityStates.remove(id);
+        if (state != null) {
+            int idx = state.activeIdx;
+            if (idx >= 0 && idx < this.prevActiveCount) {
+                int last = --this.prevActiveCount;
+                if (idx != last) {
+                    PrevState moved = this.prevActive[last];
+                    this.prevActive[idx] = moved;
+                    moved.activeIdx = idx;
+                }
+                this.prevActive[last] = null;
+            }
+            state.activeIdx = -1;
+        }
+        return state;
+    }
+
+    private void putCurrState(int id, PrevState state) {
+        this.currEntityStates.put(id, state);
+        if (this.currActiveCount >= this.currActive.length) {
+            this.currActive = Arrays.copyOf(this.currActive, this.currActive.length * 2);
+        }
+        state.activeIdx = this.currActiveCount;
+        this.currActive[this.currActiveCount++] = state;
+    }
+
     private void releasePrevState(PrevState state) {
         if (state == null) {
             return;
         }
+        state.activeIdx = -1;
         if (this.freeTop >= this.freeStack.length) {
             this.freeStack = Arrays.copyOf(this.freeStack, this.freeStack.length * 2);
         }
         this.freeStack[this.freeTop++] = state;
     }
 
-    private void releaseAll(Int2ObjectOpenHashMap<PrevState> map) {
-        if (map.isEmpty()) {
+    private void releasePrevAll() {
+        if (this.prevActiveCount == 0 && this.prevEntityStates.isEmpty()) {
             return;
         }
-        for (PrevState p : map.values()) {
-            releasePrevState(p);
+        for (int i = 0; i < this.prevActiveCount; i++) {
+            releasePrevState(this.prevActive[i]);
+            this.prevActive[i] = null;
         }
-        map.clear();
+        this.prevActiveCount = 0;
+        this.prevEntityStates.clear();
+    }
+
+    private void releaseCurrAll() {
+        if (this.currActiveCount == 0 && this.currEntityStates.isEmpty()) {
+            return;
+        }
+        for (int i = 0; i < this.currActiveCount; i++) {
+            releasePrevState(this.currActive[i]);
+            this.currActive[i] = null;
+        }
+        this.currActiveCount = 0;
+        this.currEntityStates.clear();
     }
 }

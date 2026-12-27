@@ -10,10 +10,14 @@ import org.junit.jupiter.api.Test;
 
 import java.io.IOException;
 import java.io.InputStream;
+import java.lang.reflect.Field;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Stream;
@@ -28,9 +32,25 @@ class ShaderContractTest {
     private static final Path HYBRID_SHADERS_DIR = Path.of("src/main/resources/assets/vulkanmod/shaders/hybrid");
     private static final Path HYBRID_INCLUDES_DIR = Path.of("src/main/resources/assets/vulkanmod/shaders/include/hybrid");
     private static final Path PARAMS_GLSL = HYBRID_INCLUDES_DIR.resolve("params.glsl");
+    private static final Path CONSTANTS_GLSL = HYBRID_INCLUDES_DIR.resolve("constants.glsl");
 
     private static final Pattern INCLUDE_PATTERN = Pattern.compile("(?m)^\\s*#include\\s+\"([^\"]+)\"");
     private static final Pattern FIELD_PATTERN = Pattern.compile("\\b(mat4|vec4|ivec4|uvec4|float|int|uint)\\s+[A-Za-z_][A-Za-z0-9_]*\\s*;");
+    private static final Pattern R11_IMAGE_DECL_PATTERN = Pattern.compile(
+            "layout\\s*\\([^)]*\\br11f_g11f_b10f\\b[^)]*\\)[^;]*\\bimage(?:1D|2D|3D|Cube|2DArray)\\s+([A-Za-z_][A-Za-z0-9_]*)\\s*;"
+    );
+    private static final Pattern IMAGE_STORE_PATTERN = Pattern.compile("\\bimageStore\\s*\\(\\s*([A-Za-z_][A-Za-z0-9_]*)\\s*,");
+    private static final Pattern MAIN_DECL_PATTERN = Pattern.compile("\\bvoid\\s+main\\s*\\(\\s*\\)");
+    private static final Pattern CONST_ZERO_VEC4_PATTERN = Pattern.compile(
+            "^vec4\\s*\\(\\s*0(?:\\.0*)?f?\\s*(?:,\\s*0(?:\\.0*)?f?\\s*,\\s*0(?:\\.0*)?f?\\s*(?:,\\s*(?:0|1)(?:\\.0*)?f?\\s*)?)?\\)$"
+    );
+    private static final Pattern FLOAT_CLAMP_UPPER_PATTERN = Pattern.compile(
+            "\\bclamp\\s*\\([^,]+,[^,]+,\\s*(?:vec[234]\\s*\\(\\s*)?([0-9]+\\.[0-9]*(?:[eE][+-]?[0-9]+)?|[0-9]+[eE][+-]?[0-9]+)f?\\s*\\)?"
+    );
+    private static final Pattern FLOAT_MIN_UPPER_PATTERN = Pattern.compile(
+            "\\bmin\\s*\\([^,]+,\\s*(?:vec[234]\\s*\\(\\s*)?([0-9]+\\.[0-9]*(?:[eE][+-]?[0-9]+)?|[0-9]+[eE][+-]?[0-9]+)f?\\s*\\)?"
+    );
+    private static final double B10G11R11_MAX_FINITE = 65024.0;
 
     @Test
     void allHybridIncludesResolveViaSpirvCompilerClasspath() throws IOException {
@@ -127,22 +147,79 @@ class ShaderContractTest {
 
     @Test
     void b10g11r11WritersSanitizeBeforeImageStore() throws IOException {
-        List<String> shaders = List.of(
-                "direct_lighting.comp",
-                "diffuse_gi_dda.comp",
-                "gi_prefilter.comp",
-                "block_fog_volume_update.comp"
-        );
-        for (String name : shaders) {
-            Path path = HYBRID_SHADERS_DIR.resolve(name);
-            assertTrue(Files.isRegularFile(path), "Missing shader: " + path);
-            String src = Files.readString(path);
-            int sanitizeIdx = Math.min(indexOrMax(src, "sanitizeRgb("), indexOrMax(src, "sanitizeFloat("));
-            int lastStoreIdx = src.lastIndexOf("imageStore(");
-            assertTrue(sanitizeIdx < Integer.MAX_VALUE, name + " must call sanitizeRgb or sanitizeFloat");
-            assertTrue(lastStoreIdx >= 0, name + " must call imageStore");
-            assertTrue(sanitizeIdx < lastStoreIdx, name + " must sanitize values before imageStore to B10G11R11 image");
+        List<String> checkedShaders = new ArrayList<>();
+        try (Stream<Path> compFiles = listMatching(HYBRID_SHADERS_DIR, ".comp")) {
+            List<Path> sorted = compFiles.sorted().toList();
+            assertFalse(sorted.isEmpty(), "Expected compute shaders to exist");
+
+            for (Path path : sorted) {
+                String rawSrc = Files.readString(path);
+                String src = stripGlslComments(rawSrc);
+                if (!src.contains("r11f_g11f_b10f")) {
+                    continue;
+                }
+                String name = path.getFileName().toString();
+                checkedShaders.add(name);
+
+                Set<String> r11Images = new HashSet<>();
+                Matcher declMatcher = R11_IMAGE_DECL_PATTERN.matcher(src);
+                while (declMatcher.find()) {
+                    r11Images.add(declMatcher.group(1));
+                }
+                assertFalse(r11Images.isEmpty(), name + " declares r11f_g11f_b10f but no matching image variable was parsed");
+
+                Matcher mainMatcher = MAIN_DECL_PATTERN.matcher(src);
+                int mainIdx = mainMatcher.find() ? mainMatcher.start() : 0;
+
+                int r11StoreCount = 0;
+                Matcher storeMatcher = IMAGE_STORE_PATTERN.matcher(src);
+                while (storeMatcher.find()) {
+                    String imgName = storeMatcher.group(1);
+                    if (!r11Images.contains(imgName)) {
+                        continue;
+                    }
+                    r11StoreCount++;
+
+                    int openParen = src.indexOf('(', storeMatcher.start());
+                    int closeParen = findMatchingParen(src, openParen);
+                    assertTrue(closeParen > openParen, name + " has malformed imageStore call for " + imgName);
+
+                    String callArgs = src.substring(openParen + 1, closeParen);
+                    String valueArg = extractThirdArgument(callArgs).trim();
+                    if (CONST_ZERO_VEC4_PATTERN.matcher(valueArg).matches()) {
+                        continue;
+                    }
+
+                    int scopeStart = (storeMatcher.start() >= mainIdx) ? mainIdx : 0;
+                    String prefix = src.substring(scopeStart, closeParen + 1);
+                    boolean hasSanitizeRgb = prefix.contains("sanitizeRgb(");
+                    boolean hasNanInfGuard = prefix.contains("sanitizeFloat(")
+                            || (prefix.contains("isnan(") && prefix.contains("isinf("));
+                    boolean hasUpperClamp = hasFloatUpperClampAtMost(prefix, B10G11R11_MAX_FINITE);
+
+                    assertTrue(
+                            hasSanitizeRgb || (hasNanInfGuard && hasUpperClamp),
+                            () -> name + " must sanitize (sanitizeRgb(...) or isnan/isinf + upper clamp <= 65024.0) "
+                                    + "before imageStore to r11f_g11f_b10f image '" + imgName + "' (arg: " + valueArg + ")"
+                    );
+                }
+
+                assertTrue(r11StoreCount > 0, name + " declares r11f_g11f_b10f image(s) " + r11Images + " but has no imageStore");
+            }
         }
+
+        assertTrue(
+                checkedShaders.size() >= 6,
+                () -> "Expected at least 6 r11f_g11f_b10f compute shaders, found " + checkedShaders.size() + ": " + checkedShaders
+        );
+        assertTrue(
+                checkedShaders.contains("bloom_downsample.comp"),
+                () -> "Expected bloom_downsample.comp in r11f_g11f_b10f shader list: " + checkedShaders
+        );
+        assertTrue(
+                checkedShaders.contains("bloom_upsample.comp"),
+                () -> "Expected bloom_upsample.comp in r11f_g11f_b10f shader list: " + checkedShaders
+        );
     }
 
     @Test
@@ -274,6 +351,114 @@ class ShaderContractTest {
         }
     }
 
+    @Test
+    void upscalerAndPostProcessParamSizesMatch() {
+        int upscalerParamsBytes = readStaticInt(UpscalerManager.class, "PARAMS_BYTES");
+        assertEquals(
+                PostProcessManager.PARAMS_BYTES,
+                upscalerParamsBytes,
+                "UpscalerManager.PARAMS_BYTES must match PostProcessManager.PARAMS_BYTES"
+        );
+    }
+
+    @Test
+    void constantsGlslMatchesJavaLimits() throws IOException {
+        assertTrue(Files.isRegularFile(CONSTANTS_GLSL), "Missing header: " + CONSTANTS_GLSL);
+        String src = stripGlslComments(Files.readString(CONSTANTS_GLSL));
+
+        assertEquals(HybridConfig.VOXEL_VOLUME_DIM, parseGlslIntConst(src, "VOXEL_VOLUME_DIM"),
+                "constants.glsl VOXEL_VOLUME_DIM must match HybridConfig.VOXEL_VOLUME_DIM");
+        assertEquals(HybridConfig.VOXEL_VOLUME_DIM - 1, parseGlslIntConst(src, "VOXEL_VOLUME_MASK"),
+                "constants.glsl VOXEL_VOLUME_MASK must match HybridConfig.VOXEL_VOLUME_DIM - 1");
+        assertEquals(DynamicEntityLightManager.MAX_DYNAMIC_LIGHTS, parseGlslIntConst(src, "MAX_DYN_LIGHTS"),
+                "constants.glsl MAX_DYN_LIGHTS must match DynamicEntityLightManager.MAX_DYNAMIC_LIGHTS");
+        assertEquals(SharcRadianceCache.CAPACITY, parseGlslIntConst(src, "SHARC_TABLE_CAPACITY"),
+                "constants.glsl SHARC_TABLE_CAPACITY must match SharcRadianceCache.CAPACITY");
+        assertEquals(readStaticFloat(VolumetricManager.class, "FROXEL_NEAR"), parseGlslFloatConst(src, "FROXEL_NEAR_M"), 1e-5f,
+                "constants.glsl FROXEL_NEAR_M must match VolumetricManager.FROXEL_NEAR");
+        assertEquals(readStaticFloat(VolumetricManager.class, "FROXEL_FAR"), parseGlslFloatConst(src, "FROXEL_FAR_M"), 1e-4f,
+                "constants.glsl FROXEL_FAR_M must match VolumetricManager.FROXEL_FAR");
+        assertEquals(2048.0f, parseGlslFloatConst(src, "AP_MAX_DIST_M"), 1e-4f,
+                "constants.glsl AP_MAX_DIST_M must match expected aerial perspective max distance (2048.0m)");
+        assertEquals(ShadowMap.FAR_RESOLUTION, parseGlslIntConst(src, "SHADOW_FAR_RES"),
+                "constants.glsl SHADOW_FAR_RES must match ShadowMap.FAR_RESOLUTION");
+
+        assertEquals(HybridConfig.MAT_SOLID, parseGlslIntConst(src, "GBUF_MAT_SOLID"));
+        assertEquals(HybridConfig.MAT_LEAVES, parseGlslIntConst(src, "GBUF_MAT_LEAVES"));
+        assertEquals(HybridConfig.MAT_WATER, parseGlslIntConst(src, "GBUF_MAT_WATER"));
+        assertEquals(HybridConfig.MAT_EMISSIVE, parseGlslIntConst(src, "GBUF_MAT_EMISSIVE"));
+        assertEquals(HybridConfig.MAT_FOLIAGE, parseGlslIntConst(src, "GBUF_MAT_FOLIAGE"));
+        assertEquals(HybridConfig.MAT_ENTITY, parseGlslIntConst(src, "GBUF_MAT_ENTITY"));
+        assertEquals(HybridConfig.MAT_ENTITY_METAL, parseGlslIntConst(src, "GBUF_MAT_ENTITY_METAL"));
+        assertEquals(HybridConfig.MAT_GBUF_POLISHED, parseGlslIntConst(src, "GBUF_MAT_POLISHED"));
+        assertEquals(HybridConfig.MAT_GBUF_METAL, parseGlslIntConst(src, "GBUF_MAT_METAL"));
+    }
+
+    @Test
+    void restirTemporalAndDirectShareLightEval() throws IOException {
+        Path lightCommon = HYBRID_INCLUDES_DIR.resolve("light_common.glsl");
+        Path temporal = HYBRID_SHADERS_DIR.resolve("restir_di_temporal.comp");
+        Path direct = HYBRID_SHADERS_DIR.resolve("direct_lighting.comp");
+
+        assertTrue(Files.isRegularFile(lightCommon), "Missing header: " + lightCommon);
+        assertTrue(Files.isRegularFile(temporal), "Missing shader: " + temporal);
+        assertTrue(Files.isRegularFile(direct), "Missing shader: " + direct);
+
+        String lightCommonSrc = stripGlslComments(Files.readString(lightCommon));
+        String temporalSrc = stripGlslComments(Files.readString(temporal));
+        String directSrc = stripGlslComments(Files.readString(direct));
+
+        assertTrue(
+                Pattern.compile("\\b(?:void|float|vec[234]|bool)\\s+evalRestirLightContribAndPdf\\s*\\(")
+                        .matcher(lightCommonSrc)
+                        .find(),
+                "light_common.glsl must define evalRestirLightContribAndPdf(...)"
+        );
+        assertTrue(
+                temporalSrc.contains("evalRestirLightContribAndPdf("),
+                "restir_di_temporal.comp must call evalRestirLightContribAndPdf("
+        );
+        assertTrue(
+                directSrc.contains("evalRestirLightContribAndPdf("),
+                "direct_lighting.comp must call evalRestirLightContribAndPdf("
+        );
+    }
+
+    private static int parseGlslIntConst(String glslSource, String constName) {
+        Pattern p = Pattern.compile("\\bconst\\s+(?:int|uint)\\s+" + Pattern.quote(constName) + "\\s*=\\s*([0-9]+)[uU]?\\s*;");
+        Matcher m = p.matcher(glslSource);
+        assertTrue(m.find(), "Integer constant " + constName + " not found in " + CONSTANTS_GLSL);
+        return Integer.parseInt(m.group(1));
+    }
+
+    private static float parseGlslFloatConst(String glslSource, String constName) {
+        Pattern p = Pattern.compile("\\bconst\\s+float\\s+" + Pattern.quote(constName)
+                + "\\s*=\\s*([0-9]+(?:\\.[0-9]*)?(?:[eE][+-]?[0-9]+)?)[fF]?\\s*;");
+        Matcher m = p.matcher(glslSource);
+        assertTrue(m.find(), "Float constant " + constName + " not found in " + CONSTANTS_GLSL);
+        return Float.parseFloat(m.group(1));
+    }
+
+    private static int readStaticInt(Class<?> owner, String fieldName) {
+        try {
+            Field field = owner.getDeclaredField(fieldName);
+            field.setAccessible(true);
+            return field.getInt(null);
+        } catch (ReflectiveOperationException e) {
+            throw new AssertionError("Failed to read int constant " + owner.getSimpleName() + "." + fieldName, e);
+        }
+    }
+
+    private static float readStaticFloat(Class<?> owner, String fieldName) {
+        try {
+            Field field = owner.getDeclaredField(fieldName);
+            field.setAccessible(true);
+            return field.getFloat(null);
+        } catch (ReflectiveOperationException e) {
+            throw new AssertionError("Failed to read float constant " + owner.getSimpleName() + "." + fieldName, e);
+        }
+    }
+
     private static int computeMacroByteSize(String glslSource, String macroName) {
         Pattern macroPattern = Pattern.compile("(?m)^#define\\s+" + Pattern.quote(macroName) + "\\s*\\\\\\R((?:.*\\\\\\R)*.*)");
         Matcher m = macroPattern.matcher(glslSource);
@@ -295,9 +480,69 @@ class ShaderContractTest {
         return totalBytes;
     }
 
-    private static int indexOrMax(String src, String needle) {
-        int idx = src.indexOf(needle);
-        return idx >= 0 ? idx : Integer.MAX_VALUE;
+    private static String stripGlslComments(String src) {
+        return src.replaceAll("(?s)/\\*.*?\\*/", " ").replaceAll("(?m)//.*$", "");
+    }
+
+    private static int findMatchingParen(String src, int openIdx) {
+        if (openIdx < 0 || openIdx >= src.length() || src.charAt(openIdx) != '(') {
+            return -1;
+        }
+        int depth = 0;
+        for (int i = openIdx; i < src.length(); i++) {
+            char c = src.charAt(i);
+            if (c == '(') {
+                depth++;
+            } else if (c == ')') {
+                depth--;
+                if (depth == 0) {
+                    return i;
+                }
+            }
+        }
+        return -1;
+    }
+
+    private static String extractThirdArgument(String args) {
+        int depth = 0;
+        int argIdx = 0;
+        int start = 0;
+        for (int i = 0; i < args.length(); i++) {
+            char c = args.charAt(i);
+            if (c == '(' || c == '[' || c == '{') {
+                depth++;
+            } else if (c == ')' || c == ']' || c == '}') {
+                depth--;
+            } else if (c == ',' && depth == 0) {
+                argIdx++;
+                if (argIdx == 2) {
+                    start = i + 1;
+                } else if (argIdx == 3) {
+                    return args.substring(start, i);
+                }
+            }
+        }
+        return (argIdx >= 2) ? args.substring(start) : "";
+    }
+
+    private static boolean hasFloatUpperClampAtMost(String code, double maxAllowed) {
+        return matchesFloatAtMost(FLOAT_CLAMP_UPPER_PATTERN, code, maxAllowed)
+                || matchesFloatAtMost(FLOAT_MIN_UPPER_PATTERN, code, maxAllowed);
+    }
+
+    private static boolean matchesFloatAtMost(Pattern pattern, String code, double maxAllowed) {
+        Matcher m = pattern.matcher(code);
+        while (m.find()) {
+            try {
+                double val = Double.parseDouble(m.group(1));
+                if (val >= 0.0 && val <= maxAllowed) {
+                    return true;
+                }
+            } catch (NumberFormatException ignored) {
+                // Skip non-numeric matches
+            }
+        }
+        return false;
     }
 
     private static Stream<Path> listMatching(Path dir, String... extensions) throws IOException {

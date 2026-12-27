@@ -16,6 +16,8 @@ import org.lwjgl.vulkan.VkRenderingAttachmentInfo;
 import org.lwjgl.vulkan.VkRenderingInfo;
 import org.lwjgl.vulkan.VkViewport;
 
+import java.util.Arrays;
+
 import static org.lwjgl.system.MemoryStack.stackPush;
 import static org.lwjgl.vulkan.KHRSynchronization2.*;
 import static org.lwjgl.vulkan.VK10.*;
@@ -51,6 +53,10 @@ public class MrtGbuffer {
     private VulkanImage gDepth;
     private Framebuffer framebufferProxy;
 
+    private final VulkanImage[] colorAttachmentsBatch = new VulkanImage[4];
+    private final VulkanImage[] renderTransitionBatch = new VulkanImage[5];
+    private final VulkanImage[] shaderReadTransitionBatch = new VulkanImage[6];
+
     public MrtGbuffer(int width, int height) {
         if (width <= 0 || height <= 0) {
             throw new IllegalArgumentException("MrtGbuffer dimensions must be > 0, got %dx%d".formatted(width, height));
@@ -84,6 +90,31 @@ public class MrtGbuffer {
                 .createVulkanImage();
 
         this.framebufferProxy = Framebuffer.builder(this.gAlbedo, this.gDepth).build();
+
+        this.colorAttachmentsBatch[0] = this.gAlbedo;
+        this.colorAttachmentsBatch[2] = this.gMotion;
+        this.colorAttachmentsBatch[3] = this.gEmissive;
+
+        this.renderTransitionBatch[0] = this.gAlbedo;
+        this.renderTransitionBatch[2] = this.gMotion;
+        this.renderTransitionBatch[3] = this.gEmissive;
+        this.renderTransitionBatch[4] = this.gDepth;
+
+        this.shaderReadTransitionBatch[0] = this.gAlbedo;
+        this.shaderReadTransitionBatch[2] = this.gMotion;
+        this.shaderReadTransitionBatch[3] = this.gEmissive;
+        this.shaderReadTransitionBatch[4] = this.gDepth;
+
+        refreshPingBatchSlots();
+    }
+
+    private void refreshPingBatchSlots() {
+        VulkanImage currNorm = getNormalMat();
+        VulkanImage prevNorm = getPrevNormalMat();
+        this.colorAttachmentsBatch[1] = currNorm;
+        this.renderTransitionBatch[1] = currNorm;
+        this.shaderReadTransitionBatch[1] = currNorm;
+        this.shaderReadTransitionBatch[5] = prevNorm;
     }
 
     private VulkanImage createColorAttachment(String name, int format, boolean allowStorage) {
@@ -116,15 +147,14 @@ public class MrtGbuffer {
     public void beginDynamicRendering(VkCommandBuffer cmd, MemoryStack stack, boolean clear) {
         if (clear) {
             this.normalPing = 1 - this.normalPing;
+            refreshPingBatchSlots();
         }
         transitionAllForRendering(stack, cmd, clear);
 
         int loadOp = clear ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
 
         VkRenderingAttachmentInfo.Buffer colorAttachments = VkRenderingAttachmentInfo.calloc(4, stack);
-        VulkanImage[] colorImages = new VulkanImage[] {
-                this.gAlbedo, getNormalMat(), this.gMotion, this.gEmissive
-        };
+        VulkanImage[] colorImages = this.colorAttachmentsBatch;
 
         for (int i = 0; i < colorImages.length; i++) {
             VkRenderingAttachmentInfo att = colorAttachments.get(i);
@@ -241,6 +271,9 @@ public class MrtGbuffer {
             this.gDepth.free();
             this.gDepth = null;
         }
+        Arrays.fill(this.colorAttachmentsBatch, null);
+        Arrays.fill(this.renderTransitionBatch, null);
+        Arrays.fill(this.shaderReadTransitionBatch, null);
     }
 
     public int getWidth() {
@@ -296,10 +329,7 @@ public class MrtGbuffer {
     }
 
     public void transitionToShaderRead(MemoryStack stack, VkCommandBuffer cmd) {
-        VulkanImage prevNorm = getPrevNormalMat();
-        VulkanImage[] images = new VulkanImage[] {
-                this.gAlbedo, getNormalMat(), this.gMotion, this.gEmissive, this.gDepth, prevNorm
-        };
+        VulkanImage[] images = this.shaderReadTransitionBatch;
         VkImageMemoryBarrier2KHR.Buffer barriers = VkImageMemoryBarrier2KHR.calloc(6, stack);
         int count = 0;
 
@@ -344,9 +374,7 @@ public class MrtGbuffer {
     }
 
     private void transitionAllForRendering(MemoryStack stack, VkCommandBuffer cmd, boolean clear) {
-        VulkanImage[] images = new VulkanImage[] {
-                this.gAlbedo, getNormalMat(), this.gMotion, this.gEmissive, this.gDepth
-        };
+        VulkanImage[] images = this.renderTransitionBatch;
         VkImageMemoryBarrier2KHR.Buffer barriers = VkImageMemoryBarrier2KHR.calloc(5, stack);
         int count = 0;
 

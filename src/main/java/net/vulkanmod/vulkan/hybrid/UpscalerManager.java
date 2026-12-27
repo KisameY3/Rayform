@@ -16,6 +16,9 @@ import net.vulkanmod.vulkan.shader.descriptor.StorageBufferDescriptor;
 import net.vulkanmod.vulkan.texture.VulkanImage;
 import org.lwjgl.system.MemoryStack;
 import org.lwjgl.vulkan.VkCommandBuffer;
+import org.lwjgl.vulkan.VkDependencyInfoKHR;
+import org.lwjgl.vulkan.VkImageMemoryBarrier2;
+import org.lwjgl.vulkan.VkImageMemoryBarrier2KHR;
 
 import java.io.IOException;
 import java.nio.file.Files;
@@ -316,8 +319,6 @@ public class UpscalerManager {
             return;
         }
 
-        writeUpscaleParams(paramsBuf);
-
         long nowNs = System.nanoTime();
         float frameTimeMs = this.lastFrameNs != 0L
                 ? Math.clamp((nowNs - this.lastFrameNs) / 1_000_000.0f, 1.0f, 100.0f)
@@ -347,24 +348,28 @@ public class UpscalerManager {
                 boolean motionTransitioned = false;
                 boolean reactiveTransitioned = false;
                 boolean upscaledTransitioned = false;
+                boolean threw = true;
                 try {
                     long reactiveImg = 0L;
                     long reactiveView = 0L;
                     int reactiveFmt = VK_FORMAT_UNDEFINED;
+                    boolean extractedReactive = false;
                     if (this.reactiveMask != null && this.extractReactivePipeline != null
                             && this.reactiveMask.width == this.renderWidth && this.reactiveMask.height == this.renderHeight) {
-                        ensureComputeReadLayout(stack, cmd, hdrColor, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-                        ensureComputeReadLayout(stack, cmd, gbuffer.getMotion(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-                        ensureComputeReadLayout(stack, cmd, gbuffer.getNormalMat(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-                        ensureComputeReadLayout(stack, cmd, gbuffer.getPrevNormalMat(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-                        transitionToLayout(
-                                stack, cmd, this.reactiveMask,
+                        // Batched barrier 1: pre-extract-reactive (up to 4 reads + reactiveMask write).
+                        VkImageMemoryBarrier2KHR.Buffer preExtract = VkImageMemoryBarrier2KHR.calloc(5, stack);
+                        int preExtractCount = 0;
+                        preExtractCount = appendEnsureComputeRead(preExtract, preExtractCount, hdrColor, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+                        preExtractCount = appendEnsureComputeRead(preExtract, preExtractCount, gbuffer.getMotion(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+                        preExtractCount = appendEnsureComputeRead(preExtract, preExtractCount, gbuffer.getNormalMat(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+                        preExtractCount = appendEnsureComputeRead(preExtract, preExtractCount, gbuffer.getPrevNormalMat(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+                        preExtractCount = appendWriteGeneral(
+                                preExtract, preExtractCount, this.reactiveMask,
                                 VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR,
-                                VK_ACCESS_2_SHADER_READ_BIT_KHR,
-                                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR,
-                                VK_ACCESS_2_SHADER_WRITE_BIT_KHR,
-                                VK_IMAGE_LAYOUT_GENERAL
+                                VK_ACCESS_2_SHADER_WRITE_BIT_KHR
                         );
+                        flushBarriers(stack, cmd, preExtract, preExtractCount);
+
                         this.erInHdrDesc.setImage(hdrColor);
                         this.erOutReactiveDesc.setImage(this.reactiveMask);
                         this.erNormalDesc.setImage(gbuffer.getNormalMat());
@@ -382,43 +387,60 @@ public class UpscalerManager {
                         );
                         this.extractReactivePipeline.dispatch(cmd, rx, ry, 1);
 
-                        transitionToLayout(
-                                stack, cmd, this.reactiveMask,
-                                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR,
-                                VK_ACCESS_2_SHADER_WRITE_BIT_KHR,
-                                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR,
-                                VK_ACCESS_2_SHADER_READ_BIT_KHR,
-                                inputLayout
-                        );
-                        reactiveTransitioned = isDlss;
+                        extractedReactive = true;
                         reactiveImg = this.reactiveMask.getId();
                         reactiveView = this.reactiveMask.getImageView();
                         reactiveFmt = this.reactiveMask.format;
                     }
 
+                    // Batched barrier 2: pre-native-upscale (reactiveMask + depth + hdrColor + motion + upscaledHdr).
+                    VkImageMemoryBarrier2KHR.Buffer preNative = VkImageMemoryBarrier2KHR.calloc(5, stack);
+                    int preNativeCount = 0;
+                    if (extractedReactive) {
+                        long reactiveDstStage = isDlss
+                                ? (VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR | VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR)
+                                : VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR;
+                        long reactiveDstAccess = isDlss
+                                ? (VK_ACCESS_2_SHADER_READ_BIT_KHR | VK_ACCESS_2_TRANSFER_READ_BIT_KHR)
+                                : VK_ACCESS_2_SHADER_READ_BIT_KHR;
+                        fillBarrier(
+                                preNative.get(preNativeCount++), this.reactiveMask,
+                                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR,
+                                VK_ACCESS_2_SHADER_WRITE_BIT_KHR,
+                                reactiveDstStage,
+                                reactiveDstAccess,
+                                VK_IMAGE_LAYOUT_GENERAL,
+                                inputLayout
+                        );
+                        reactiveTransitioned = isDlss;
+                    }
+
                     VulkanImage depthInput = gbuffer.getDepth();
                     if (!isDlss && this.depthR32f != null && this.depthR32f.width == this.renderWidth && this.depthR32f.height == this.renderHeight) {
                         // depthR32f was already written and transitioned to SHADER_READ_ONLY_OPTIMAL by volumetric_composite.comp
-                        ensureComputeReadLayout(stack, cmd, this.depthR32f, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+                        preNativeCount = appendEnsureComputeRead(preNative, preNativeCount, this.depthR32f, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
                         depthInput = this.depthR32f;
                     } else {
-                        ensureComputeReadLayout(stack, cmd, gbuffer.getDepth(), inputLayout);
+                        preNativeCount = appendEnsureComputeRead(preNative, preNativeCount, gbuffer.getDepth(), inputLayout);
                         depthTransitioned = isDlss;
                     }
 
-                    ensureComputeReadLayout(stack, cmd, hdrColor, inputLayout);
+                    preNativeCount = appendEnsureComputeRead(preNative, preNativeCount, hdrColor, inputLayout);
                     hdrTransitioned = isDlss;
-                    ensureComputeReadLayout(stack, cmd, gbuffer.getMotion(), inputLayout);
+                    preNativeCount = appendEnsureComputeRead(preNative, preNativeCount, gbuffer.getMotion(), inputLayout);
                     motionTransitioned = isDlss;
-                    transitionToLayout(
-                            stack, cmd, this.upscaledHdr,
-                            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR,
-                            VK_ACCESS_2_SHADER_READ_BIT_KHR,
-                            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR,
-                            VK_ACCESS_2_SHADER_WRITE_BIT_KHR | VK_ACCESS_2_SHADER_READ_BIT_KHR,
-                            VK_IMAGE_LAYOUT_GENERAL
-                    );
+
+                    long outDstStage = isDlss
+                            ? (VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR | VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR)
+                            : VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR;
+                    long outDstAccess = isDlss
+                            ? (VK_ACCESS_2_SHADER_WRITE_BIT_KHR | VK_ACCESS_2_SHADER_READ_BIT_KHR
+                               | VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR | VK_ACCESS_2_TRANSFER_READ_BIT_KHR)
+                            : (VK_ACCESS_2_SHADER_WRITE_BIT_KHR | VK_ACCESS_2_SHADER_READ_BIT_KHR);
+                    preNativeCount = appendWriteGeneral(
+                            preNative, preNativeCount, this.upscaledHdr, outDstStage, outDstAccess);
                     upscaledTransitioned = true;
+                    flushBarriers(stack, cmd, preNative, preNativeCount);
 
                     upscaledByNative = NativeUpscaler.dispatch(
                             this.nativeHandle,
@@ -440,65 +462,83 @@ public class UpscalerManager {
                             reset,
                             reactiveImg, reactiveView, reactiveFmt
                     );
+                    threw = false;
                 } finally {
                     // Native SDKs leave upscaledHdr in GENERAL; DLSS inputs must also be restored unconditionally.
                     if (upscaledTransitioned) {
                         this.upscaledHdr.setCurrentLayout(VK_IMAGE_LAYOUT_GENERAL);
                     }
+                    long nativeSrcStage = isDlss
+                            ? (VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR | VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR)
+                            : VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR;
+                    long nativeSrcAccess = isDlss
+                            ? (VK_ACCESS_2_SHADER_WRITE_BIT_KHR | VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR)
+                            : VK_ACCESS_2_SHADER_WRITE_BIT_KHR;
+
+                    // Batched barrier 3: post-native-upscale restore of DLSS inputs + upscaledHdr -> SHADER_READ_ONLY_OPTIMAL.
+                    VkImageMemoryBarrier2KHR.Buffer postNative = VkImageMemoryBarrier2KHR.calloc(5, stack);
+                    int postCount = 0;
                     if (isDlss) {
                         if (reactiveTransitioned && this.reactiveMask != null) {
                             this.reactiveMask.setCurrentLayout(VK_IMAGE_LAYOUT_GENERAL);
-                            restoreFromNativeToShaderRead(stack, cmd, this.reactiveMask);
+                            postCount = appendRestoreFromNativeToShaderRead(
+                                    postNative, postCount, this.reactiveMask, nativeSrcStage, nativeSrcAccess);
                         }
                         if (hdrTransitioned) {
                             hdrColor.setCurrentLayout(VK_IMAGE_LAYOUT_GENERAL);
-                            restoreFromNativeToShaderRead(stack, cmd, hdrColor);
+                            postCount = appendRestoreFromNativeToShaderRead(
+                                    postNative, postCount, hdrColor, nativeSrcStage, nativeSrcAccess);
                         }
                         if (depthTransitioned) {
                             gbuffer.getDepth().setCurrentLayout(VK_IMAGE_LAYOUT_GENERAL);
-                            restoreFromNativeToShaderRead(stack, cmd, gbuffer.getDepth());
+                            postCount = appendRestoreFromNativeToShaderRead(
+                                    postNative, postCount, gbuffer.getDepth(), nativeSrcStage, nativeSrcAccess);
                         }
                         if (motionTransitioned) {
                             gbuffer.getMotion().setCurrentLayout(VK_IMAGE_LAYOUT_GENERAL);
-                            restoreFromNativeToShaderRead(stack, cmd, gbuffer.getMotion());
+                            postCount = appendRestoreFromNativeToShaderRead(
+                                    postNative, postCount, gbuffer.getMotion(), nativeSrcStage, nativeSrcAccess);
                         }
                     }
+                    if (!threw && upscaledByNative && upscaledTransitioned) {
+                        postCount = appendRestoreFromNativeToShaderRead(
+                                postNative, postCount, this.upscaledHdr, nativeSrcStage, nativeSrcAccess);
+                    }
+                    flushBarriers(stack, cmd, postNative, postCount);
                 }
             }
 
             if (!upscaledByNative) {
-                ensureComputeReadLayout(stack, cmd, hdrColor, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-                transitionToLayout(
-                        stack, cmd, this.upscaledHdr,
-                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR,
-                        VK_ACCESS_2_SHADER_READ_BIT_KHR,
+                writeUpscaleParams(paramsBuf);
+                VkImageMemoryBarrier2KHR.Buffer preFallback = VkImageMemoryBarrier2KHR.calloc(2, stack);
+                int preFbCount = 0;
+                preFbCount = appendEnsureComputeRead(preFallback, preFbCount, hdrColor, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+                preFbCount = appendWriteGeneral(
+                        preFallback, preFbCount, this.upscaledHdr,
                         VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR,
-                        VK_ACCESS_2_SHADER_WRITE_BIT_KHR,
-                        VK_IMAGE_LAYOUT_GENERAL
+                        VK_ACCESS_2_SHADER_WRITE_BIT_KHR
                 );
+                flushBarriers(stack, cmd, preFallback, preFbCount);
+
                 this.fParamsDesc.setBuffer(paramsBuf);
                 this.fInHdrDesc.setImage(hdrColor);
                 this.fOutHdrDesc.setImage(this.upscaledHdr);
                 int gx = HybridResourceUtil.divUp(this.displayWidth, 8);
                 int gy = HybridResourceUtil.divUp(this.displayHeight, 8);
                 this.fallbackPipeline.dispatch(cmd, frameIndex, gx, gy, 1);
-            }
 
-            // Native SDKs leave upscaledHdr in GENERAL; ensure shader-read layout for exposure, tonemap, and fragment present.
-            long upSrcStage = upscaledByNative
-                    ? VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT_KHR
-                    : VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR;
-            long upSrcAccess = upscaledByNative
-                    ? VK_ACCESS_2_MEMORY_WRITE_BIT_KHR
-                    : VK_ACCESS_2_SHADER_WRITE_BIT_KHR;
-            transitionToLayout(
-                    stack, cmd, this.upscaledHdr,
-                    upSrcStage,
-                    upSrcAccess,
-                    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR,
-                    VK_ACCESS_2_SHADER_READ_BIT_KHR,
-                    VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
-            );
+                VkImageMemoryBarrier2KHR.Buffer postFallback = VkImageMemoryBarrier2KHR.calloc(1, stack);
+                fillBarrier(
+                        postFallback.get(0), this.upscaledHdr,
+                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR,
+                        VK_ACCESS_2_SHADER_WRITE_BIT_KHR,
+                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR,
+                        VK_ACCESS_2_SHADER_READ_BIT_KHR,
+                        VK_IMAGE_LAYOUT_GENERAL,
+                        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+                );
+                flushBarriers(stack, cmd, postFallback, 1);
+            }
         } finally {
             Renderer.popDebugSection();
             GpuPassProfiler.endCurrentPass(GpuPassProfiler.Pass.UPSCALER);
@@ -524,72 +564,187 @@ public class UpscalerManager {
         return pp != null ? pp.getLastAvgLum() : 0.0f;
     }
 
-    private static void restoreFromNativeToShaderRead(MemoryStack stack, VkCommandBuffer cmd, VulkanImage img) {
+    private static int appendRestoreFromNativeToShaderRead(
+            VkImageMemoryBarrier2KHR.Buffer barriers,
+            int count,
+            VulkanImage img,
+            long nativeSrcStage,
+            long nativeSrcAccess
+    ) {
         int cur = img.getCurrentLayout();
         if (cur == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
-            return;
+            return count;
         }
         long srcStage = (cur == VK_IMAGE_LAYOUT_UNDEFINED)
                 ? VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT_KHR
-                : VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT_KHR;
+                : nativeSrcStage;
         long srcAccess = (cur == VK_IMAGE_LAYOUT_UNDEFINED)
                 ? 0L
-                : VK_ACCESS_2_MEMORY_WRITE_BIT_KHR;
-        img.transitionLayout2(
-                stack, cmd,
+                : nativeSrcAccess;
+        fillBarrier(
+                barriers.get(count++), img,
                 srcStage, srcAccess,
                 VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR,
                 VK_ACCESS_2_SHADER_READ_BIT_KHR,
                 cur, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
         );
+        return count;
     }
 
-    private static void ensureComputeReadLayout(MemoryStack stack, VkCommandBuffer cmd, VulkanImage img, int targetLayout) {
+    private static int appendEnsureComputeRead(
+            VkImageMemoryBarrier2KHR.Buffer barriers,
+            int count,
+            VulkanImage img,
+            int targetLayout
+    ) {
         int cur = img.getCurrentLayout();
         if (cur == targetLayout) {
-            return;
+            return count;
         }
-        long srcStage = (cur == VK_IMAGE_LAYOUT_UNDEFINED)
-                ? VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT_KHR
-                : (VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR
-                   | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR
-                   | VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT_KHR
-                   | VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT_KHR
-                   | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT_KHR
-                   | VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR);
-        long srcAccess = (cur == VK_IMAGE_LAYOUT_UNDEFINED)
-                ? 0L
-                : (VK_ACCESS_2_SHADER_WRITE_BIT_KHR
-                   | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT_KHR
-                   | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT_KHR
-                   | VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR);
+        long srcStage;
+        long srcAccess;
+        switch (cur) {
+            case VK_IMAGE_LAYOUT_UNDEFINED -> {
+                srcStage = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT_KHR;
+                srcAccess = 0L;
+            }
+            case VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL -> {
+                srcStage = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR;
+                srcAccess = 0L;
+            }
+            case VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL -> {
+                srcStage = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT_KHR;
+                srcAccess = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT_KHR;
+            }
+            case VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL -> {
+                srcStage = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT_KHR | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT_KHR;
+                srcAccess = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT_KHR;
+            }
+            case VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL -> {
+                srcStage = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT_KHR
+                        | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT_KHR
+                        | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR
+                        | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR;
+                srcAccess = 0L;
+            }
+            case VK_IMAGE_LAYOUT_GENERAL -> {
+                srcStage = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR | VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR;
+                srcAccess = VK_ACCESS_2_SHADER_WRITE_BIT_KHR | VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR;
+            }
+            case VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL -> {
+                srcStage = VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR;
+                srcAccess = VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR;
+            }
+            default -> {
+                srcStage = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR
+                        | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR
+                        | VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT_KHR
+                        | VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT_KHR
+                        | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT_KHR
+                        | VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR;
+                srcAccess = VK_ACCESS_2_SHADER_WRITE_BIT_KHR
+                        | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT_KHR
+                        | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT_KHR
+                        | VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR;
+            }
+        }
         long dstStage = (targetLayout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
                 ? (VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR)
-                : VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR;
-        img.transitionLayout2(
-                stack, cmd,
-                srcStage, srcAccess,
-                dstStage, VK_ACCESS_2_SHADER_READ_BIT_KHR,
-                cur, targetLayout
-        );
+                : (VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR | VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR);
+        long dstAccess = (targetLayout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
+                ? VK_ACCESS_2_SHADER_READ_BIT_KHR
+                : (VK_ACCESS_2_SHADER_READ_BIT_KHR | VK_ACCESS_2_TRANSFER_READ_BIT_KHR);
+        fillBarrier(barriers.get(count++), img, srcStage, srcAccess, dstStage, dstAccess, cur, targetLayout);
+        return count;
     }
 
-    private static void transitionToLayout(
-            MemoryStack stack,
-            VkCommandBuffer cmd,
+    private static int appendWriteGeneral(
+            VkImageMemoryBarrier2KHR.Buffer barriers,
+            int count,
+            VulkanImage img,
+            long dstStage,
+            long dstAccess
+    ) {
+        int old = img.getCurrentLayout();
+        long srcStage;
+        long srcAccess;
+        switch (old) {
+            case VK_IMAGE_LAYOUT_UNDEFINED -> {
+                srcStage = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT_KHR;
+                srcAccess = 0L;
+            }
+            case VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL -> {
+                srcStage = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR;
+                srcAccess = 0L;
+            }
+            case VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL -> {
+                srcStage = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT_KHR;
+                srcAccess = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT_KHR;
+            }
+            case VK_IMAGE_LAYOUT_GENERAL -> {
+                srcStage = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR | VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR;
+                srcAccess = VK_ACCESS_2_SHADER_WRITE_BIT_KHR | VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR;
+            }
+            case VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL -> {
+                srcStage = VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR;
+                srcAccess = VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR;
+            }
+            default -> {
+                srcStage = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR
+                        | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR
+                        | VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT_KHR
+                        | VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR;
+                srcAccess = VK_ACCESS_2_SHADER_WRITE_BIT_KHR
+                        | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT_KHR
+                        | VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR;
+            }
+        }
+        fillBarrier(barriers.get(count++), img, srcStage, srcAccess, dstStage, dstAccess, old, VK_IMAGE_LAYOUT_GENERAL);
+        return count;
+    }
+
+    private static void fillBarrier(
+            VkImageMemoryBarrier2 barrier,
             VulkanImage img,
             long srcStage,
             long srcAccess,
             long dstStage,
             long dstAccess,
+            int oldLayout,
             int newLayout
     ) {
-        int old = img.getCurrentLayout();
-        if (old == VK_IMAGE_LAYOUT_UNDEFINED) {
-            srcStage = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT_KHR;
-            srcAccess = 0L;
+        barrier.sType(VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2_KHR);
+        barrier.srcStageMask(srcStage);
+        barrier.srcAccessMask(srcAccess);
+        barrier.dstStageMask(dstStage);
+        barrier.dstAccessMask(dstAccess);
+        barrier.oldLayout(oldLayout);
+        barrier.newLayout(newLayout);
+        barrier.srcQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED);
+        barrier.dstQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED);
+        barrier.image(img.getId());
+        barrier.subresourceRange().aspectMask(img.aspect);
+        barrier.subresourceRange().baseMipLevel(0);
+        barrier.subresourceRange().levelCount(VK_REMAINING_MIP_LEVELS);
+        barrier.subresourceRange().baseArrayLayer(0);
+        barrier.subresourceRange().layerCount(VK_REMAINING_ARRAY_LAYERS);
+        img.setCurrentLayout(newLayout);
+    }
+
+    private static void flushBarriers(
+            MemoryStack stack,
+            VkCommandBuffer cmd,
+            VkImageMemoryBarrier2KHR.Buffer barriers,
+            int count
+    ) {
+        if (count <= 0) {
+            return;
         }
-        img.transitionLayout2(stack, cmd, srcStage, srcAccess, dstStage, dstAccess, old, newLayout);
+        barriers.limit(count);
+        VkDependencyInfoKHR dependencyInfo = VkDependencyInfoKHR.calloc(stack);
+        dependencyInfo.sType(VK_STRUCTURE_TYPE_DEPENDENCY_INFO_KHR);
+        dependencyInfo.pImageMemoryBarriers(barriers);
+        vkCmdPipelineBarrier2KHR(cmd, dependencyInfo);
     }
 
     public VulkanImage getDepthR32f() {

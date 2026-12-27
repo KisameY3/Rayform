@@ -17,6 +17,7 @@ import net.vulkanmod.vulkan.hybrid.LightGridManager;
 import net.vulkanmod.vulkan.hybrid.ParamWriter;
 import net.vulkanmod.vulkan.hybrid.PerFrameParamBuffer;
 import net.vulkanmod.vulkan.hybrid.ShadowMap;
+import net.vulkanmod.vulkan.hybrid.SharedDummyResources;
 import net.vulkanmod.vulkan.hybrid.SvgfDenoiserManager;
 import net.vulkanmod.vulkan.hybrid.VoxelWorldManager;
 import net.vulkanmod.vulkan.hybrid.atmosphere.AtmosphereManager;
@@ -75,15 +76,11 @@ public final class RtSpecularManager {
     private VulkanImage specularRawHalf;
     private final VulkanImage[] specularHistory = new VulkanImage[2];
     private final VulkanImage[] specularMoments = new VulkanImage[2];
-    private VulkanImage dummyZero;
     private StorageBuffer specTileList;
     private StorageBuffer specTileFlags;
     private StorageBuffer specIndirectArgs;
-    private StorageBuffer dummyAtmoParams;
-    private boolean dummyAtmoParamsCleared = false;
     private boolean indirectArgsInitialized = false;
 
-    private boolean dummyZeroCleared = false;
     private boolean pendingHistoryClear = true;
     private boolean preparedThisFrame = false;
     private int pendingWritePing = 0;
@@ -157,12 +154,10 @@ public final class RtSpecularManager {
     private StorageBufferDescriptor dTileFlagsDesc;
     private ImageDescriptor dPrevDistDesc;
 
-    private final VulkanImage[] traceWriteBatch = new VulkanImage[1];
     private final VulkanImage[] denoiseReadBatch = new VulkanImage[3];
     private final VulkanImage[] denoiseWriteBatch = new VulkanImage[2];
     private final VulkanImage[] finalReadBatch = new VulkanImage[2];
     private final VulkanImage[] clearReadBatch = new VulkanImage[4];
-    private final VulkanImage[] dummyClearBatch = new VulkanImage[1];
 
     private boolean pipelinesActive = false;
     private boolean pipelinesUseRt = false;
@@ -175,12 +170,6 @@ public final class RtSpecularManager {
 
     public void init(int renderW, int renderH, int framesNum) {
         updateDimensions(renderW, renderH);
-        this.dummyZero = createClearableTarget("Hybrid SpecDummyZero", 1, 1, VK_FORMAT_R16G16B16A16_SFLOAT, false);
-        this.dummyZeroCleared = false;
-        this.dummyAtmoParams = new StorageBuffer(
-                "Hybrid SpecDummyAtmoParams", AtmosphereManager.PARAMS_BYTES,
-                VK_BUFFER_USAGE_TRANSFER_DST_BIT, MemoryTypes.GPU_MEM);
-        this.dummyAtmoParamsCleared = false;
 
         createHalfTargets();
         this.paramsBuffers = new PerFrameParamBuffer("Hybrid SpecularParams", PARAMS_BYTES, framesNum);
@@ -475,33 +464,13 @@ public final class RtSpecularManager {
 
     public VulkanImage getDenoisedSpecular() {
         if (!isActive() || !this.hasHistory) {
-            return this.dummyZero;
+            return SharedDummyResources.getBlack2D();
         }
         return this.specularHistory[this.lastOutputPing];
     }
 
     public void ensureDummyZeroCleared(VkCommandBuffer cmd) {
-        if (cmd == null) {
-            return;
-        }
-        boolean clearDummyZero = !this.dummyZeroCleared && this.dummyZero != null;
-        boolean clearDummyAtmo = !this.dummyAtmoParamsCleared && this.dummyAtmoParams != null;
-        if (!clearDummyZero && !clearDummyAtmo) {
-            return;
-        }
-        try (MemoryStack stack = stackPush()) {
-            if (clearDummyZero) {
-                this.dummyClearBatch[0] = this.dummyZero;
-                clearImagesToZero(cmd, stack, this.dummyClearBatch);
-                VulkanImage.batchTransitionToShaderRead(stack, cmd, this.dummyClearBatch);
-                this.dummyZeroCleared = true;
-            }
-            if (clearDummyAtmo) {
-                vkCmdFillBuffer(cmd, this.dummyAtmoParams.getId(), 0L, VK_WHOLE_SIZE, 0);
-                RtBufferUtil.barrierTransferToComputeBuffer(stack, cmd);
-                this.dummyAtmoParamsCleared = true;
-            }
-        }
+        SharedDummyResources.ensureCleared(cmd);
     }
 
     public boolean prepareParams(
@@ -800,6 +769,7 @@ public final class RtSpecularManager {
             return;
         }
 
+        SharedDummyResources.ensureCleared(cmd);
         int writePing = this.pendingWritePing;
         int readPing = 1 - writePing;
 
@@ -816,9 +786,48 @@ public final class RtSpecularManager {
                 this.pendingHistoryClear = false;
             }
 
-            // 1. Pre-trace barrier: specularRawHalf -> GENERAL, and Window A tile/indirect buffers -> read
-            this.traceWriteBatch[0] = this.specularRawHalf;
-            VulkanImage.batchTransitionToCompute(stack, cmd, null, this.traceWriteBatch);
+            // 1. Pre-trace barrier (single merged VkDependencyInfo):
+            //    specularRawHalf -> GENERAL, and Window A tile/indirect buffers -> read
+            int rawOldLayout = this.specularRawHalf.getCurrentLayout();
+            long rawSrcStage = switch (rawOldLayout) {
+                case VK_IMAGE_LAYOUT_UNDEFINED -> VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT_KHR;
+                case VK_IMAGE_LAYOUT_GENERAL ->
+                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR | VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR;
+                case VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL ->
+                        VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR;
+                case VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL ->
+                        VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR;
+                default -> VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT_KHR;
+            };
+            long rawSrcAccess = switch (rawOldLayout) {
+                case VK_IMAGE_LAYOUT_UNDEFINED,
+                     VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                     VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL -> 0L;
+                case VK_IMAGE_LAYOUT_GENERAL ->
+                        VK_ACCESS_2_SHADER_WRITE_BIT_KHR | VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR;
+                case VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL ->
+                        VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR;
+                default -> VK_ACCESS_2_MEMORY_WRITE_BIT_KHR;
+            };
+            VkImageMemoryBarrier2KHR.Buffer rawImgBarrier = VkImageMemoryBarrier2KHR.calloc(1, stack);
+            VkImageMemoryBarrier2 imgB = rawImgBarrier.get(0);
+            imgB.sType(VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2_KHR)
+                    .srcStageMask(rawSrcStage)
+                    .srcAccessMask(rawSrcAccess)
+                    .dstStageMask(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR)
+                    .dstAccessMask(VK_ACCESS_2_SHADER_WRITE_BIT_KHR)
+                    .oldLayout(rawOldLayout)
+                    .newLayout(VK_IMAGE_LAYOUT_GENERAL)
+                    .srcQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED)
+                    .dstQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED)
+                    .image(this.specularRawHalf.getId());
+            imgB.subresourceRange()
+                    .aspectMask(this.specularRawHalf.aspect)
+                    .baseMipLevel(0)
+                    .levelCount(VK_REMAINING_MIP_LEVELS)
+                    .baseArrayLayer(0)
+                    .layerCount(VK_REMAINING_ARRAY_LAYERS);
+            this.specularRawHalf.setCurrentLayout(VK_IMAGE_LAYOUT_GENERAL);
 
             VkBufferMemoryBarrier2KHR.Buffer bufBarriers = VkBufferMemoryBarrier2KHR.calloc(3, stack);
             bufBarriers.get(0)
@@ -854,10 +863,11 @@ public final class RtSpecularManager {
                     .buffer(this.specTileFlags.getId())
                     .offset(0L)
                     .size(VK_WHOLE_SIZE);
-            VkDependencyInfoKHR bufDep = VkDependencyInfoKHR.calloc(stack)
+            VkDependencyInfoKHR preTraceDep = VkDependencyInfoKHR.calloc(stack)
                     .sType(VK_STRUCTURE_TYPE_DEPENDENCY_INFO_KHR)
+                    .pImageMemoryBarriers(rawImgBarrier)
                     .pBufferMemoryBarriers(bufBarriers);
-            vkCmdPipelineBarrier2KHR(cmd, bufDep);
+            vkCmdPipelineBarrier2KHR(cmd, preTraceDep);
 
             // 2. Half-res hybrid specular trace (indirect dispatch over active 8x8 tiles)
             this.tParamsDesc.setBuffer(paramsBuf);
@@ -869,7 +879,7 @@ public final class RtSpecularManager {
             this.tEmissiveDesc.setImage(gbuffer.getEmissive());
             this.tSunIrrDesc.setImage(directLight.getSunIrradiance());
             this.tDenoisedIrrDesc.setImage(svgf.getDenoisedIrradiance());
-            this.tSkyCloudEnvDesc.setImage(skyCloudEnvLUT != null ? skyCloudEnvLUT : this.dummyZero);
+            this.tSkyCloudEnvDesc.setImage(skyCloudEnvLUT != null ? skyCloudEnvLUT : SharedDummyResources.getBlack2D());
             this.tVoxelOccDesc.setImage(voxelWorld.getVoxelOccupancy());
             this.tVoxelAlbedoDesc.setImage(voxelWorld.getVoxelAlbedoEmit());
             this.tIrcDesc.setImage(gi.getIrcReadImage());
@@ -879,14 +889,14 @@ public final class RtSpecularManager {
             this.tTileListDesc.setBuffer(this.specTileList);
             StorageBuffer atmoBuf = (atmosphereManager != null && atmosphereManager.getParamsBuffer(frameIndex) != null)
                     ? atmosphereManager.getParamsBuffer(frameIndex)
-                    : this.dummyAtmoParams;
+                    : SharedDummyResources.getZeroBuffer();
             VulkanImage bsmImg = beerShadowMap != null ? beerShadowMap
                     : (atmosphereManager != null && atmosphereManager.getDummyWhiteBsm() != null
                             ? atmosphereManager.getDummyWhiteBsm()
-                            : this.dummyZero);
+                            : SharedDummyResources.getWhite2D());
             this.tBeerShadowDesc.setImage(bsmImg);
             this.tAtmoParamsDesc.setBuffer(atmoBuf);
-            this.tDynLightsDesc.setBuffer(dynLightsBuf != null ? dynLightsBuf : this.dummyAtmoParams);
+            this.tDynLightsDesc.setBuffer(dynLightsBuf != null ? dynLightsBuf : SharedDummyResources.getZeroBuffer());
 
             if (this.pipelinesUseRt) {
                 long tlasHandle = rtManager != null ? rtManager.getCurrentTlasHandle(frameIndex) : VK_NULL_HANDLE;
@@ -894,13 +904,13 @@ public final class RtSpecularManager {
                 this.tTlasDesc.setAccelerationStructure(tlasHandle, tlasGen);
 
                 StorageBuffer metaBuf = rtManager != null ? rtManager.getSectionVertexMetaBuffer(frameIndex) : null;
-                this.tSectionMetaDesc.setBuffer(metaBuf != null ? metaBuf : lightGrid.getLightGridBuffer());
-                this.tBlockAtlasDesc.setImage(resolveBlockAtlas(this.dummyZero));
+                this.tSectionMetaDesc.setBuffer(metaBuf != null ? metaBuf : SharedDummyResources.getZeroBuffer());
+                this.tBlockAtlasDesc.setImage(resolveBlockAtlas(SharedDummyResources.getBlack2D()));
 
                 StorageBuffer sharcKeys = sharcCache != null ? sharcCache.getKeysBufferForRead() : null;
                 StorageBuffer sharcResolved = sharcCache != null ? sharcCache.getResolvedBufferForRead() : null;
-                this.tSharcKeysDesc.setBuffer(sharcKeys != null ? sharcKeys : lightGrid.getLightGridBuffer());
-                this.tSharcResolvedDesc.setBuffer(sharcResolved != null ? sharcResolved : lightGrid.getLightGridBuffer());
+                this.tSharcKeysDesc.setBuffer(sharcKeys != null ? sharcKeys : SharedDummyResources.getZeroBuffer());
+                this.tSharcResolvedDesc.setBuffer(sharcResolved != null ? sharcResolved : SharedDummyResources.getZeroBuffer());
             }
 
             this.tracePipeline.dispatchIndirect(cmd, frameIndex, this.specIndirectArgs.getId(), 0L);
@@ -927,7 +937,7 @@ public final class RtSpecularManager {
             this.dTileFlagsDesc.setBuffer(this.specTileFlags);
             VulkanImage prevDist = directLight.getPrevDistHistory();
             VulkanImage currDist = directLight.getCurrDistHistory();
-            this.dPrevDistDesc.setImage(prevDist != null ? prevDist : (currDist != null ? currDist : this.dummyZero));
+            this.dPrevDistDesc.setImage(prevDist != null ? prevDist : (currDist != null ? currDist : SharedDummyResources.getBlack2D()));
 
             this.denoisePipeline.dispatch(cmd, frameIndex, this.tileCountX, this.tileCountY, 1);
 
@@ -1139,12 +1149,5 @@ public final class RtSpecularManager {
             this.paramsBuffers = null;
         }
         freeHalfTargets();
-        this.dummyZero = HybridResourceUtil.freeImage(this.dummyZero);
-        this.dummyZeroCleared = false;
-        if (this.dummyAtmoParams != null) {
-            this.dummyAtmoParams.scheduleFree();
-            this.dummyAtmoParams = null;
-        }
-        this.dummyAtmoParamsCleared = false;
     }
 }

@@ -42,6 +42,7 @@ constexpr unsigned int kNodeMask = 0x1u;
 
 std::mutex g_dlssLifecycleMutex;
 std::unordered_map<VkDevice, uint32_t> g_ngxDeviceRefCounts;
+std::unordered_map<const NVSDK_NGX_Parameter *, float> g_lastSharpnessByParams;
 
 template <typename Fn>
 auto runOnLargeStack(Fn &&fn) -> decltype(fn()) {
@@ -292,8 +293,23 @@ bool containsDlss37Library(const std::vector<std::string> &dirs) {
             }
 #else
             const std::string name = entry.path().filename().string();
-            if (name.find("libnvidia-ngx-dlss.so.3.") != std::string::npos) {
-                return true;
+            static constexpr const char kPrefix[] = "libnvidia-ngx-dlss.so.";
+            static constexpr size_t kPrefixLen = sizeof(kPrefix) - 1;
+            if (name.size() > kPrefixLen && name.compare(0, kPrefixLen, kPrefix) == 0) {
+                const char *p = name.c_str() + kPrefixLen;
+                if (std::isdigit(static_cast<unsigned char>(*p))) {
+                    char *endMajor = nullptr;
+                    unsigned long major = std::strtoul(p, &endMajor, 10);
+                    if (endMajor != p && *endMajor == '.' &&
+                        std::isdigit(static_cast<unsigned char>(endMajor[1]))) {
+                        char *endMinor = nullptr;
+                        unsigned long minor = std::strtoul(endMajor + 1, &endMinor, 10);
+                        if (endMinor != endMajor + 1 && (*endMinor == '\0' || *endMinor == '.') &&
+                            major == 3UL && minor < 10UL) {
+                            return true;
+                        }
+                    }
+                }
             }
 #endif
         }
@@ -688,6 +704,7 @@ bool DlssBackend::createDlssFeatureOnCurrentStack(
     std::ostringstream oss;
     oss << "NGX DLSS SR (preset=" << presetName_ << ", code=" << presetCode_ << ")";
     providerInfo_ = oss.str();
+    g_lastSharpnessByParams.erase(ngxParams_);
     return true;
 }
 
@@ -763,7 +780,11 @@ bool DlssBackend::dispatch(const UpscaleDispatchParams &params) {
     eval.InMVScaleY = params.mvScaleY;
     eval.InPreExposure = preExposure;
     eval.InFrameTimeDeltaInMsec = frameTimeMs;
-    ngxParams_->Set(NVSDK_NGX_Parameter_Sharpness, sharpness);
+    auto sharpIt = g_lastSharpnessByParams.find(ngxParams_);
+    if (sharpIt == g_lastSharpnessByParams.end() || sharpIt->second != sharpness) {
+        ngxParams_->Set(NVSDK_NGX_Parameter_Sharpness, sharpness);
+        g_lastSharpnessByParams[ngxParams_] = sharpness;
+    }
 
     NVSDK_NGX_Result res = NGX_VULKAN_EVALUATE_DLSS_EXT(params.commandBuffer, dlssHandle_, ngxParams_, &eval);
     if (NVSDK_NGX_FAILED(res)) {
@@ -785,6 +806,7 @@ void DlssBackend::destroyOnCurrentStack() {
         dlssHandle_ = nullptr;
     }
     if (ngxParams_ != nullptr) {
+        g_lastSharpnessByParams.erase(ngxParams_);
         NVSDK_NGX_VULKAN_DestroyParameters(ngxParams_);
         ngxParams_ = nullptr;
     }

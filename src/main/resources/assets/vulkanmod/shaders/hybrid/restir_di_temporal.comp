@@ -36,34 +36,6 @@ layout (binding = 10, rgba16ui) uniform writeonly uimage2D outResStateTmp;
 layout (binding = 11, rg32ui) uniform writeonly uimage2D outResStatsTmp;
 layout (binding = 12) uniform usampler3D voxelOccupancy;
 
-float evalTargetPDF(vec3 surfPos, vec3 N, uint matId, vec3 lightPosCamRel, vec3 lightColor, float power, float radius) {
-    vec3 toLight = lightPosCamRel - surfPos;
-    float dist2 = dot(toLight, toLight);
-    if (dist2 > radius * radius) {
-        return 0.0;
-    }
-    float dist = sqrt(max(dist2, 1e-4));
-    vec3 L = toLight / dist;
-
-    float ndotl = (matId == 2u || matId == 5u) ? max(abs(dot(N, L)), 0.30) : max(dot(N, L), 0.0);
-    if (ndotl <= 0.0) {
-        return 0.0;
-    }
-    float dirW = evalDirectionalEmitterWeight(lightPosCamRel + params.lightGridCamOffset.xyz, -L);
-    if (dirW <= 0.001) {
-        return 0.0;
-    }
-
-    float rRatio = dist / max(radius, 1.0);
-    float r4 = rRatio * rRatio * rRatio * rRatio;
-    float window = clamp(1.0 - r4, 0.0, 1.0);
-    window *= window;
-
-    float atten = (power * 0.25) / (dist2 + 0.65) * window * dirW;
-    float lum = max(dot(lightColor, vec3(0.2126, 0.7152, 0.0722)), 0.05);
-    return lum * atten * ndotl;
-}
-
 void main() {
     ivec2 px = ivec2(gl_GlobalInvocationID.xy);
     ivec2 size = params.renderSize.xy;
@@ -129,7 +101,10 @@ void main() {
                 EmissiveLight l = lights[lightIdx];
                 vec3 lPosCamRel = l.posAndRadius.xyz - gridOriginToCam;
                 float radius = min(l.posAndRadius.w, maxLightRange);
-                float pHat = evalTargetPDF(camRelPos, N, matId, lPosCamRel, l.colorAndPower.rgb, l.colorAndPower.w, radius);
+                float pHat = evalRestirLightContribAndPdf(
+                        camRelPos, N, matId, lPosCamRel, gridOriginToCam,
+                        l.colorAndPower.rgb, l.colorAndPower.w, radius
+                ).w;
                 wSum += pHat;
                 if (pHat > 0.0 && nextRand(rng) * wSum < pHat) {
                     selPosCamRel = lPosCamRel;
@@ -150,7 +125,10 @@ void main() {
                 EmissiveLight l = lights[lightIdx];
                 vec3 lPosCamRel = l.posAndRadius.xyz - gridOriginToCam;
                 float radius = min(l.posAndRadius.w, maxLightRange);
-                float pHat = evalTargetPDF(camRelPos, N, matId, lPosCamRel, l.colorAndPower.rgb, l.colorAndPower.w, radius);
+                float pHat = evalRestirLightContribAndPdf(
+                        camRelPos, N, matId, lPosCamRel, gridOriginToCam,
+                        l.colorAndPower.rgb, l.colorAndPower.w, radius
+                ).w;
                 float w = pHat * float(cellLightCount);
                 wSum += w;
                 M += 1.0;
@@ -205,7 +183,10 @@ void main() {
                     }
                     if (lightStillValid) {
                         float prevRadius = min(min(48.0, 10.0 + prevPower * 2.5), maxLightRange);
-                        float pHatPrev = evalTargetPDF(camRelPos, N, matId, prevLightCamRel, pColorM.rgb, prevPower, prevRadius);
+                        float pHatPrev = evalRestirLightContribAndPdf(
+                                camRelPos, N, matId, prevLightCamRel, params.lightGridCamOffset.xyz,
+                                pColorM.rgb, prevPower, prevRadius
+                        ).w;
                         float wTemporal = pHatPrev * prevW * prevM;
                         wSum += wTemporal;
                         M += prevM;

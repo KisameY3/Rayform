@@ -19,6 +19,12 @@ const uint RT_INVALID_TERRAIN_CUSTOM_INDEX = 0x007FFFFFu;
 #define HYBRID_RT_ENTITY_INDEX_BIT_DEFINED
 const uint RT_ENTITY_INDEX_BIT = 0x00800000u;
 #endif
+#ifndef HYBRID_RT_TERRAIN_PACK_DEFINED
+#define HYBRID_RT_TERRAIN_PACK_DEFINED
+const uint RT_TERRAIN_SLOT_MASK   = 0x3FFFu;
+const uint RT_TERRAIN_LAYER_SHIFT = 14u;
+const uint RT_TERRAIN_LAYER_MASK  = 3u;
+#endif
 const uint RT_ENTITY_CUSTOM_INDEX = 0x00FFFFFFu;
 
 // Outward unit-cube face normals indexed by (primIndex >> 1u), matching TlasBuilder.UNIT_CUBE_INDICES:
@@ -35,6 +41,12 @@ const vec3 RT_UNIT_CUBE_FACE_NORMALS[6] = vec3[6](
 
 bool rtIsEntityHit(uint customIndex) {
     return (customIndex & RT_ENTITY_INDEX_BIT) != 0u;
+}
+
+bool rtIsValidTerrainCustomIndex(uint customIndex) {
+    return (customIndex & RT_ENTITY_INDEX_BIT) == 0u
+        && customIndex != RT_INVALID_TERRAIN_CUSTOM_INDEX
+        && (customIndex & RT_TERRAIN_SLOT_MASK) < RT_MAX_META_SLOTS;
 }
 
 void rtUnpackEntityPart(uint customIndex, out vec3 albedoLin, out float emitStrength, out bool glossy) {
@@ -105,8 +117,8 @@ bool rtTraceDetailedOpaque(
     hit.customIndex = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, true);
     hit.primIndex = rayQueryGetIntersectionPrimitiveIndexEXT(rq, true);
     hit.bary = rayQueryGetIntersectionBarycentricsEXT(rq, true);
-    hit.layer = (hit.customIndex < RT_MAX_META_SLOTS)
-            ? (sectionMeta[hit.customIndex].addrAndMeta.w & 3u)
+    hit.layer = rtIsValidTerrainCustomIndex(hit.customIndex)
+            ? ((hit.customIndex >> RT_TERRAIN_LAYER_SHIFT) & RT_TERRAIN_LAYER_MASK)
             : 3u;
 
     vec3 outN = -normalize(dir);
@@ -130,8 +142,8 @@ bool rtTraceDetailedOpaque(
             outN = (dot(geoN, dir) > 0.0) ? -geoN : geoN;
         }
 #else
-        if (hit.customIndex < RT_MAX_META_SLOTS) {
-            RtSectionVertexMeta meta = sectionMeta[hit.customIndex];
+        if (rtIsValidTerrainCustomIndex(hit.customIndex)) {
+            RtSectionVertexMeta meta = sectionMeta[hit.customIndex & RT_TERRAIN_SLOT_MASK];
             if ((meta.addrAndMeta.x | meta.addrAndMeta.y) != 0u) {
                 RtTerrainVertexWords vbuf = RtTerrainVertexWords(meta.addrAndMeta.xy);
                 uint v0 = meta.addrAndMeta.z + (hit.primIndex >> 1u) * 4u;
@@ -202,11 +214,12 @@ bool rtTraceDetailedAlphaTested(
     while (rayQueryProceedEXT(rq)) {
         if (rayQueryGetIntersectionTypeEXT(rq, false) == gl_RayQueryCandidateIntersectionTriangleEXT) {
             uint cIdx = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, false);
-            if (cIdx >= RT_MAX_META_SLOTS) {
+            if (!rtIsValidTerrainCustomIndex(cIdx)
+                    || ((cIdx >> RT_TERRAIN_LAYER_SHIFT) & RT_TERRAIN_LAYER_MASK) != 1u) {
                 rayQueryConfirmIntersectionEXT(rq);
                 continue;
             }
-            RtSectionVertexMeta meta = sectionMeta[cIdx];
+            RtSectionVertexMeta meta = sectionMeta[cIdx & RT_TERRAIN_SLOT_MASK];
             if ((meta.addrAndMeta.x | meta.addrAndMeta.y) == 0u || (meta.addrAndMeta.w & 3u) != 1u) {
                 rayQueryConfirmIntersectionEXT(rq);
                 continue;
@@ -227,8 +240,8 @@ bool rtTraceDetailedAlphaTested(
     hit.customIndex = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, true);
     hit.primIndex = rayQueryGetIntersectionPrimitiveIndexEXT(rq, true);
     hit.bary = rayQueryGetIntersectionBarycentricsEXT(rq, true);
-    hit.layer = (hit.customIndex < RT_MAX_META_SLOTS)
-            ? (sectionMeta[hit.customIndex].addrAndMeta.w & 3u)
+    hit.layer = rtIsValidTerrainCustomIndex(hit.customIndex)
+            ? ((hit.customIndex >> RT_TERRAIN_LAYER_SHIFT) & RT_TERRAIN_LAYER_MASK)
             : 3u;
 
     vec3 outN = -normalize(dir);
@@ -252,8 +265,8 @@ bool rtTraceDetailedAlphaTested(
             outN = (dot(geoN, dir) > 0.0) ? -geoN : geoN;
         }
 #else
-        if (hit.customIndex < RT_MAX_META_SLOTS) {
-            RtSectionVertexMeta meta = sectionMeta[hit.customIndex];
+        if (rtIsValidTerrainCustomIndex(hit.customIndex)) {
+            RtSectionVertexMeta meta = sectionMeta[hit.customIndex & RT_TERRAIN_SLOT_MASK];
             if ((meta.addrAndMeta.x | meta.addrAndMeta.y) != 0u) {
                 RtTerrainVertexWords vbuf = RtTerrainVertexWords(meta.addrAndMeta.xy);
                 uint v0 = meta.addrAndMeta.z + (hit.primIndex >> 1u) * 4u;
@@ -285,10 +298,10 @@ bool rtSampleDistantSurface(
     outEmitNorm = 0.0;
     outMatId = 1u;
 
-    if (hit.customIndex >= RT_MAX_META_SLOTS) {
+    if (!rtIsValidTerrainCustomIndex(hit.customIndex)) {
         return false;
     }
-    RtSectionVertexMeta meta = sectionMeta[hit.customIndex];
+    RtSectionVertexMeta meta = sectionMeta[hit.customIndex & RT_TERRAIN_SLOT_MASK];
     if ((meta.addrAndMeta.x | meta.addrAndMeta.y) == 0u) {
         return false;
     }

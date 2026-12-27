@@ -1,4 +1,5 @@
 #version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
 
 layout (local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 
@@ -13,9 +14,9 @@ layout (binding = 2, std430) buffer ExposureState {
     vec4 state; // x = adaptedExposure, y = sceneLum, z = initialized, w = maxExp
 } exposureOut;
 
-shared float sLogLum[256];
-shared float sLinLum[256];
-shared float sWeight[256];
+shared float sLogLum[64];
+shared float sLinLum[64];
+shared float sWeight[64];
 
 void main() {
     uint idx = gl_LocalInvocationIndex;
@@ -45,24 +46,34 @@ void main() {
         wLocal += w;
     }
 
-    sLogLum[idx] = logSum * 0.25;
-    sLinLum[idx] = linSum * 0.25;
-    sWeight[idx] = wLocal * 0.25;
+    float myLog = logSum * 0.25;
+    float myLin = linSum * 0.25;
+    float myW   = wLocal * 0.25;
+
+    float sgLog = subgroupAdd(myLog);
+    float sgLin = subgroupAdd(myLin);
+    float sgW   = subgroupAdd(myW);
+    if (subgroupElect() && gl_SubgroupID < 64u) {
+        sLogLum[gl_SubgroupID] = sgLog;
+        sLinLum[gl_SubgroupID] = sgLin;
+        sWeight[gl_SubgroupID] = sgW;
+    }
     barrier();
 
-    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
-        if (idx < stride) {
-            sLogLum[idx] += sLogLum[idx + stride];
-            sLinLum[idx] += sLinLum[idx + stride];
-            sWeight[idx] += sWeight[idx + stride];
-        }
-        barrier();
-    }
-
     if (idx == 0u) {
-        float wSum = max(sWeight[0], 1e-4);
-        float geomAvgLum = exp(sLogLum[0] / wSum);
-        float arithAvgLum = sLinLum[0] / wSum;
+        float totalLog = 0.0;
+        float totalLin = 0.0;
+        float totalW = 0.0;
+        uint numSubgroups = min(gl_NumSubgroups, 64u);
+        for (uint i = 0u; i < numSubgroups; ++i) {
+            totalLog += sLogLum[i];
+            totalLin += sLinLum[i];
+            totalW   += sWeight[i];
+        }
+
+        float wSum = max(totalW, 1e-4);
+        float geomAvgLum = exp(totalLog / wSum);
+        float arithAvgLum = totalLin / wSum;
         float sceneLum = mix(geomAvgLum, arithAvgLum, 0.35);
 
         bool hasSkyLight = (params.swapchainFlags.y != 0);

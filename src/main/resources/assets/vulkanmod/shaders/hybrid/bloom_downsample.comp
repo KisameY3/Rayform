@@ -2,13 +2,12 @@
 
 layout (local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
-layout (binding = 0, std430) readonly buffer BloomParams {
-    ivec4 displayAndRenderSize; // xy = displaySize, zw = renderSize
-    vec4 exposureParams;
-} params;
+layout (push_constant) uniform BloomDownPC {
+    ivec4 srcAndPass; // xy = srcSize, z = dstW, w = isThresholdPass (1 or 0)
+} pc;
 
-layout (binding = 1) uniform sampler2D inSrc;
-layout (binding = 2, r11f_g11f_b10f) uniform writeonly image2D outDst;
+layout (binding = 0) uniform sampler2D inSrc;
+layout (binding = 1, r11f_g11f_b10f) uniform writeonly image2D outDst;
 
 vec3 karisSample(vec2 uv) {
     vec3 raw = texture(inSrc, uv).rgb;
@@ -39,8 +38,7 @@ void main() {
     vec3 c3 = karisSample(uv + vec2(-stepUv.x,  stepUv.y));
     vec3 c4 = karisSample(uv + vec2( stepUv.x,  stepUv.y));
 
-    bool isFirstPass = (srcSize.x == params.displayAndRenderSize.x && srcSize.y == params.displayAndRenderSize.y)
-            || (srcSize.x == params.displayAndRenderSize.z && srcSize.y == params.displayAndRenderSize.w);
+    bool isFirstPass = (pc.srcAndPass.w != 0);
     vec3 col;
     if (isFirstPass) {
         float w0 = 1.0 / (1.0 + max(c0.r, max(c0.g, c0.b)));

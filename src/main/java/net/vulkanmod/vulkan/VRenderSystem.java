@@ -377,4 +377,14 @@ public abstract class VRenderSystem {
         }
     }
 
+    public static boolean isPolygonOffsetEnabled() {
+        return depthBiasEnabled;
+    }
+
+    public static void resetPolygonOffsetState() {
+        depthBiasEnabled = false;
+        depthBiasConstant = 0.0f;
+        depthBiasSlope = 0.0f;
+    }
+
 }

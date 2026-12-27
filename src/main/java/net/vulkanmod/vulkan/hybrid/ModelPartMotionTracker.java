@@ -99,6 +99,7 @@ public final class ModelPartMotionTracker {
         float worldCenterY;
         float worldCenterZ;
         int frameSlot;
+        int activeIdx = -1;
     }
 
     private final EntityBox[] nearbyEntities = new EntityBox[MAX_NEARBY_ENTITIES];
@@ -106,6 +107,10 @@ public final class ModelPartMotionTracker {
 
     private Long2ObjectOpenHashMap<PoseEntry> prevPoses = new Long2ObjectOpenHashMap<>(INITIAL_POSE_POOL);
     private Long2ObjectOpenHashMap<PoseEntry> currPoses = new Long2ObjectOpenHashMap<>(INITIAL_POSE_POOL);
+    private PoseEntry[] prevActive = new PoseEntry[INITIAL_POSE_POOL];
+    private int prevActiveCount = 0;
+    private PoseEntry[] currActive = new PoseEntry[INITIAL_POSE_POOL];
+    private int currActiveCount = 0;
     private PoseEntry[] freeStack = new PoseEntry[INITIAL_POSE_POOL];
     private int freeTop = 0;
 
@@ -153,8 +158,8 @@ public final class ModelPartMotionTracker {
     }
 
     public void reset() {
-        releaseAll(this.prevPoses);
-        releaseAll(this.currPoses);
+        releasePrevAll();
+        releaseCurrAll();
         this.nearbyEntityCount = 0;
         this.usedSlots = 0;
         this.hasAnchor = false;
@@ -201,7 +206,7 @@ public final class ModelPartMotionTracker {
         this.partMetallicBuf = partMetallicBuf;
         this.usedSlots = 0;
         this.nearbyEntityCount = 0;
-        releaseAll(this.currPoses);
+        releaseCurrAll();
         Arrays.fill(this.selfLitBitWords, 0);
         Arrays.fill(this.metallicBitWords, 0);
         if (partSelfLitBuf != null) {
@@ -212,8 +217,8 @@ public final class ModelPartMotionTracker {
         }
 
         if (level == null || !HybridConfig.ENABLED || partMatsBuf == null || partSelfLitBuf == null) {
-            releaseAll(this.prevPoses);
-            releaseAll(this.currPoses);
+            releasePrevAll();
+            releaseCurrAll();
             this.frameActive = false;
             return;
         }
@@ -223,7 +228,7 @@ public final class ModelPartMotionTracker {
         double camJumpY = camY - prevCamY;
         double camJumpZ = camZ - prevCamZ;
         if (!hasPrevFrame || (camJumpX * camJumpX + camJumpY * camJumpY + camJumpZ * camJumpZ) > CAM_TELEPORT_SQ) {
-            releaseAll(this.prevPoses);
+            releasePrevAll();
             this.hasAnchor = false;
         }
 
@@ -235,11 +240,12 @@ public final class ModelPartMotionTracker {
             double newAnchorX = Math.floor(camX / ANCHOR_SNAP) * ANCHOR_SNAP;
             double newAnchorY = Math.floor(camY / ANCHOR_SNAP) * ANCHOR_SNAP;
             double newAnchorZ = Math.floor(camZ / ANCHOR_SNAP) * ANCHOR_SNAP;
-            if (this.hasAnchor && !this.prevPoses.isEmpty()) {
+            if (this.hasAnchor && this.prevActiveCount > 0) {
                 float shiftX = (float) (this.anchorX - newAnchorX);
                 float shiftY = (float) (this.anchorY - newAnchorY);
                 float shiftZ = (float) (this.anchorZ - newAnchorZ);
-                for (PoseEntry entry : this.prevPoses.values()) {
+                for (int i = 0; i < this.prevActiveCount; i++) {
+                    PoseEntry entry = this.prevActive[i];
                     entry.worldPose.m30(entry.worldPose.m30() + shiftX);
                     entry.worldPose.m31(entry.worldPose.m31() + shiftY);
                     entry.worldPose.m32(entry.worldPose.m32() + shiftZ);
@@ -377,7 +383,7 @@ public final class ModelPartMotionTracker {
         this.partMetallicBuf = partMetallicBuf;
         this.usedSlots = 0;
         this.nearbyEntityCount = 0;
-        releaseAll(this.currPoses);
+        releaseCurrAll();
         Arrays.fill(this.selfLitBitWords, 0);
         Arrays.fill(this.metallicBitWords, 0);
         if (partSelfLitBuf != null) {
@@ -387,7 +393,7 @@ public final class ModelPartMotionTracker {
             clearFlagBuffer(partMetallicBuf);
         }
         if (!hasPrevFrame) {
-            releaseAll(this.prevPoses);
+            releasePrevAll();
             this.hasAnchor = false;
         }
         if (!this.hasAnchor) {
@@ -558,7 +564,7 @@ public final class ModelPartMotionTracker {
             }
         }
 
-        PoseEntry prev = this.prevPoses.remove(ownerKey);
+        PoseEntry prev = removePrevPose(ownerKey);
         int assignedSlot;
 
         if (!isDynamicEntity) {
@@ -584,7 +590,7 @@ public final class ModelPartMotionTracker {
         store.worldCenterY = worldCenterY;
         store.worldCenterZ = worldCenterZ;
         store.frameSlot = assignedSlot;
-        this.currPoses.put(ownerKey, store);
+        putCurrPose(ownerKey, store);
         return assignedSlot;
     }
 
@@ -638,10 +644,15 @@ public final class ModelPartMotionTracker {
         if (!this.frameActive) {
             return;
         }
-        releaseAll(this.prevPoses);
+        releasePrevAll();
         Long2ObjectOpenHashMap<PoseEntry> tmp = this.prevPoses;
         this.prevPoses = this.currPoses;
         this.currPoses = tmp;
+        PoseEntry[] tmpActive = this.prevActive;
+        this.prevActive = this.currActive;
+        this.currActive = tmpActive;
+        this.prevActiveCount = this.currActiveCount;
+        this.currActiveCount = 0;
         this.frameActive = false;
     }
 
@@ -728,23 +739,65 @@ public final class ModelPartMotionTracker {
         return entry;
     }
 
+    private PoseEntry removePrevPose(long key) {
+        PoseEntry entry = this.prevPoses.remove(key);
+        if (entry != null) {
+            int idx = entry.activeIdx;
+            if (idx >= 0 && idx < this.prevActiveCount) {
+                int last = --this.prevActiveCount;
+                if (idx != last) {
+                    PoseEntry moved = this.prevActive[last];
+                    this.prevActive[idx] = moved;
+                    moved.activeIdx = idx;
+                }
+                this.prevActive[last] = null;
+            }
+            entry.activeIdx = -1;
+        }
+        return entry;
+    }
+
+    private void putCurrPose(long key, PoseEntry entry) {
+        this.currPoses.put(key, entry);
+        if (this.currActiveCount >= this.currActive.length) {
+            this.currActive = Arrays.copyOf(this.currActive, this.currActive.length * 2);
+        }
+        entry.activeIdx = this.currActiveCount;
+        this.currActive[this.currActiveCount++] = entry;
+    }
+
     private void releasePoseEntry(PoseEntry entry) {
         if (entry == null) {
             return;
         }
+        entry.activeIdx = -1;
         if (this.freeTop >= this.freeStack.length) {
             this.freeStack = Arrays.copyOf(this.freeStack, this.freeStack.length * 2);
         }
         this.freeStack[this.freeTop++] = entry;
     }
 
-    private void releaseAll(Long2ObjectOpenHashMap<PoseEntry> map) {
-        if (map.isEmpty()) {
+    private void releasePrevAll() {
+        if (this.prevActiveCount == 0 && this.prevPoses.isEmpty()) {
             return;
         }
-        for (PoseEntry e : map.values()) {
-            releasePoseEntry(e);
+        for (int i = 0; i < this.prevActiveCount; i++) {
+            releasePoseEntry(this.prevActive[i]);
+            this.prevActive[i] = null;
         }
-        map.clear();
+        this.prevActiveCount = 0;
+        this.prevPoses.clear();
+    }
+
+    private void releaseCurrAll() {
+        if (this.currActiveCount == 0 && this.currPoses.isEmpty()) {
+            return;
+        }
+        for (int i = 0; i < this.currActiveCount; i++) {
+            releasePoseEntry(this.currActive[i]);
+            this.currActive[i] = null;
+        }
+        this.currActiveCount = 0;
+        this.currPoses.clear();
     }
 }

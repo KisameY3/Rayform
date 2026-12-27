@@ -1,6 +1,8 @@
 #ifndef HYBRID_COMMON_GLSL
 #define HYBRID_COMMON_GLSL
 
+#include "hybrid/constants.glsl"
+
 uint hashUint(uint x) {
     x ^= x >> 16u;
     x *= 0x7feb352du;
@@ -22,7 +24,8 @@ float ignHash(vec2 p) {
 float phaseHG(float cosTheta, float g) {
     float g2 = g * g;
     float denom = max(1.0 + g2 - 2.0 * g * cosTheta, 1e-4);
-    return (1.0 - g2) / (4.0 * 3.14159265 * denom * sqrt(denom));
+    float invSqrt = inversesqrt(max(denom, 1e-6));
+    return (1.0 - g2) * (invSqrt * invSqrt * invSqrt) * (1.0 / (4.0 * 3.14159265));
 }
 
 float sanitizeFloat(float v) {
@@ -70,6 +73,10 @@ vec3 reconstructSkyRay(mat4 invCurrMVP, vec2 uv) {
 
 uint unpackMatId(float nmAlpha) {
     return uint(floor(nmAlpha + 0.001));
+}
+
+bool isEntityMat(uint matId) {
+    return matId == GBUF_MAT_ENTITY || matId == GBUF_MAT_ENTITY_METAL;
 }
 
 float unpackSkyLight(float nmAlpha) {

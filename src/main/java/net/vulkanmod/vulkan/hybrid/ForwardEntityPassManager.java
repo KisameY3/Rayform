@@ -19,6 +19,7 @@ import net.vulkanmod.render.engine.VkGpuTexture;
 import net.vulkanmod.render.engine.VkRenderPass;
 import net.vulkanmod.render.engine.VkSampler;
 import net.vulkanmod.render.engine.VkTextureView;
+import net.vulkanmod.vulkan.RenderTargetKind;
 import net.vulkanmod.vulkan.Renderer;
 import net.vulkanmod.vulkan.VRenderSystem;
 import net.vulkanmod.vulkan.framebuffer.MrtGbuffer;
@@ -71,6 +72,8 @@ public final class ForwardEntityPassManager {
     public static final int MAX_CAPTURED_TEXTURES = 4;
     public static final int MAX_CAPTURED_UNIFORMS = 6;
     private static final int ARENA_ALIGN = 16;
+    private static final Vector4f IDENTITY_COLOR = new Vector4f(1.0f, 1.0f, 1.0f, 1.0f);
+    private static final Vector3f ZERO_MODEL_OFFSET = new Vector3f(0.0f, 0.0f, 0.0f);
 
     static final class DeferredDraw {
         boolean isEncoderDraw;
@@ -91,7 +94,6 @@ public final class ForwardEntityPassManager {
         int indexBytes;
         final Matrix4f modelView = new Matrix4f();
         final Matrix4f textureMat = new Matrix4f();
-        final Vector4f colorModulator = new Vector4f(1.0f, 1.0f, 1.0f, 1.0f);
 
         // Encoder draw GPU buffers & snapshotted UBO slices
         VkGpuBuffer vertexGpuBuffer;
@@ -148,8 +150,12 @@ public final class ForwardEntityPassManager {
     private int activeDrawCount;
     private boolean replaying;
 
-    private final Vector3f zeroModelOffset = new Vector3f(0.0f, 0.0f, 0.0f);
     private final VulkanImage[] savedTextures = new VulkanImage[MAX_CAPTURED_TEXTURES];
+    private boolean lastScissorEnabled;
+    private int lastScissorX;
+    private int lastScissorY;
+    private int lastScissorW;
+    private int lastScissorH;
 
     public ForwardEntityPassManager() {
         allocateArena(INITIAL_ARENA_BYTES);
@@ -235,9 +241,7 @@ public final class ForwardEntityPassManager {
                 this.drawPool[i] = new DeferredDraw();
             }
         }
-        DeferredDraw d = this.drawPool[this.activeDrawCount++];
-        d.clearReferences();
-        return d;
+        return this.drawPool[this.activeDrawCount++];
     }
 
     public boolean isReplaying() {
@@ -317,10 +321,9 @@ public final class ForwardEntityPassManager {
         d.indexBytes = iBytes;
         d.modelView.set(modelView);
         d.textureMat.set(textureMat);
-        d.colorModulator.set(1.0f, 1.0f, 1.0f, 1.0f);
 
         int tIdx = 0;
-        if (textures != null) {
+        if (textures != null && !textures.isEmpty()) {
             for (Map.Entry<String, RenderSetup.TextureAndSampler> entry : textures.entrySet()) {
                 if (tIdx >= MAX_CAPTURED_TEXTURES) {
                     break;
@@ -361,7 +364,11 @@ public final class ForwardEntityPassManager {
             @Nullable VertexFormat.IndexType indexType,
             int instanceCount
     ) {
-        if (this.replaying || renderPass == null || renderPass.getPipeline() == null || vertexCount <= 0) {
+        if (this.replaying || renderPass == null || vertexCount <= 0) {
+            return false;
+        }
+        RenderPipeline renderPipeline = renderPass.getPipeline();
+        if (renderPipeline == null) {
             return false;
         }
         GpuBuffer vbRaw = renderPass.getVertexBuffer(0);
@@ -373,9 +380,9 @@ public final class ForwardEntityPassManager {
 
         DeferredDraw d = acquireDrawSlot();
         d.isEncoderDraw = true;
-        d.renderPipeline = renderPass.getPipeline();
-        d.mode = d.renderPipeline.getVertexFormatMode();
-        d.vertexFormat = d.renderPipeline.getVertexFormat();
+        d.renderPipeline = renderPipeline;
+        d.mode = renderPipeline.getVertexFormatMode();
+        d.vertexFormat = renderPipeline.getVertexFormat();
         d.indexType = indexType != null ? indexType : VertexFormat.IndexType.SHORT;
         d.vertexOffset = Math.max(0, vertexOffset);
         d.firstIndex = Math.max(0, firstIndex);
@@ -387,47 +394,53 @@ public final class ForwardEntityPassManager {
 
         // Snapshot bound uniform slices (DynamicTransforms, Projection, Fog, Globals) into arena
         int uIdx = 0;
-        for (Map.Entry<String, GpuBufferSlice> entry : renderPass.getUniformSlices().entrySet()) {
-            if (uIdx >= MAX_CAPTURED_UNIFORMS) {
-                break;
-            }
-            GpuBufferSlice slice = entry.getValue();
-            if (slice == null || !(slice.buffer() instanceof VkGpuBuffer uBuf) || uBuf.isClosed()) {
-                continue;
-            }
-            int len = (int) slice.length();
-            if (len <= 0 || slice.offset() < 0L || slice.offset() + len > uBuf.size()) {
-                continue;
-            }
-            long srcPtr = 0L;
-            if (uBuf.hasCpuShadow()) {
-                srcPtr = uBuf.getCpuShadowPtr() + slice.offset();
-            } else if (uBuf.getBuffer() != null && uBuf.getBuffer().getDataPtr() != 0L) {
-                srcPtr = uBuf.getBuffer().getDataPtr() + slice.offset();
-            }
-            if (srcPtr != 0L) {
-                int off = stageRawPtr(srcPtr, len);
-                if (off >= 0) {
-                    d.uniformNames[uIdx] = entry.getKey();
-                    d.uniformArenaOffsets[uIdx] = off;
-                    d.uniformLengths[uIdx] = len;
-                    uIdx++;
+        Map<String, GpuBufferSlice> uniformSlices = renderPass.getUniformSlices();
+        if (!uniformSlices.isEmpty()) {
+            for (Map.Entry<String, GpuBufferSlice> entry : uniformSlices.entrySet()) {
+                if (uIdx >= MAX_CAPTURED_UNIFORMS) {
+                    break;
+                }
+                GpuBufferSlice slice = entry.getValue();
+                if (slice == null || !(slice.buffer() instanceof VkGpuBuffer uBuf) || uBuf.isClosed()) {
+                    continue;
+                }
+                int len = (int) slice.length();
+                if (len <= 0 || slice.offset() < 0L || slice.offset() + len > uBuf.size()) {
+                    continue;
+                }
+                long srcPtr = 0L;
+                if (uBuf.hasCpuShadow()) {
+                    srcPtr = uBuf.getCpuShadowPtr() + slice.offset();
+                } else if (uBuf.getBuffer() != null && uBuf.getBuffer().getDataPtr() != 0L) {
+                    srcPtr = uBuf.getBuffer().getDataPtr() + slice.offset();
+                }
+                if (srcPtr != 0L) {
+                    int off = stageRawPtr(srcPtr, len);
+                    if (off >= 0) {
+                        d.uniformNames[uIdx] = entry.getKey();
+                        d.uniformArenaOffsets[uIdx] = off;
+                        d.uniformLengths[uIdx] = len;
+                        uIdx++;
+                    }
                 }
             }
         }
         d.uniformCount = uIdx;
 
         int tIdx = 0;
-        for (Map.Entry<String, VkRenderPass.TextureViewAndSampler> entry : renderPass.getSamplerBindings().entrySet()) {
-            if (tIdx >= MAX_CAPTURED_TEXTURES) {
-                break;
-            }
-            VkRenderPass.TextureViewAndSampler ts = entry.getValue();
-            if (ts != null && ts.view() != null && ts.sampler() != null) {
-                d.texNames[tIdx] = entry.getKey();
-                d.texViews[tIdx] = ts.view();
-                d.texSamplers[tIdx] = ts.sampler();
-                tIdx++;
+        Map<String, VkRenderPass.TextureViewAndSampler> samplerBindings = renderPass.getSamplerBindings();
+        if (!samplerBindings.isEmpty()) {
+            for (Map.Entry<String, VkRenderPass.TextureViewAndSampler> entry : samplerBindings.entrySet()) {
+                if (tIdx >= MAX_CAPTURED_TEXTURES) {
+                    break;
+                }
+                VkRenderPass.TextureViewAndSampler ts = entry.getValue();
+                if (ts != null && ts.view() != null && ts.sampler() != null) {
+                    d.texNames[tIdx] = entry.getKey();
+                    d.texViews[tIdx] = ts.view();
+                    d.texSamplers[tIdx] = ts.sampler();
+                    tIdx++;
+                }
             }
         }
         d.texCount = tIdx;
@@ -513,7 +526,7 @@ public final class ForwardEntityPassManager {
                 vkCmdBeginRenderingKHR(cmd, info);
                 renderingStarted = true;
                 renderer.setDynamicRenderingActive(true);
-                renderer.setActiveTargetSignature(3);
+                renderer.setActiveTargetSignature(RenderTargetKind.LINEAR_HDR_FORWARD);
                 renderer.setBoundFramebuffer(gbuffer.asFramebuffer());
 
                 VkViewport.Buffer viewport = VkViewport.malloc(1, stack);
@@ -532,8 +545,20 @@ public final class ForwardEntityPassManager {
             }
 
             encoder.invalidateCachedPipelineState();
+            this.lastScissorEnabled = false;
+            this.lastScissorX = 0;
+            this.lastScissorY = 0;
+            this.lastScissorW = renderWidth;
+            this.lastScissorH = renderHeight;
+
+            GpuBufferSlice projSlice = RenderSystem.getProjectionMatrixBuffer();
+            GpuBufferSlice fogSlice = RenderSystem.getShaderFog();
+            GpuBuffer globalsBuf = RenderSystem.getGlobalSettingsUniform();
+            GpuBufferSlice lightsSlice = RenderSystem.getShaderLights();
+
             for (int i = 0; i < this.activeDrawCount; i++) {
-                replayDraw(cmd, renderer, encoder, this.drawPool[i], renderWidth, renderHeight);
+                replayDraw(cmd, renderer, encoder, this.drawPool[i], renderWidth, renderHeight,
+                        projSlice, fogSlice, globalsBuf, lightsSlice);
             }
         } finally {
             this.replaying = false;
@@ -578,7 +603,11 @@ public final class ForwardEntityPassManager {
             VkCommandEncoder encoder,
             DeferredDraw d,
             int renderWidth,
-            int renderHeight
+            int renderHeight,
+            GpuBufferSlice projSlice,
+            GpuBufferSlice fogSlice,
+            GpuBuffer globalsBuf,
+            GpuBufferSlice lightsSlice
     ) {
         if (d.renderPipeline == null) {
             return;
@@ -595,14 +624,9 @@ public final class ForwardEntityPassManager {
         encoder.applyPipelineState(d.renderPipeline, d.renderTypeName);
 
         // Bind UBOs
-        GpuBufferSlice projSlice = RenderSystem.getProjectionMatrixBuffer();
-        GpuBufferSlice fogSlice = RenderSystem.getShaderFog();
-        GpuBuffer globalsBuf = RenderSystem.getGlobalSettingsUniform();
-        GpuBufferSlice lightsSlice = RenderSystem.getShaderLights();
-
         if (!d.isEncoderDraw) {
             GpuBufferSlice dynSlice = RenderSystem.getDynamicUniforms()
-                    .writeTransform(d.modelView, d.colorModulator, this.zeroModelOffset, d.textureMat);
+                    .writeTransform(d.modelView, IDENTITY_COLOR, ZERO_MODEL_OFFSET, d.textureMat);
 
             for (UBO ubo : pipeline.getBuffers()) {
                 if ("Globals".equals(ubo.name)) {
@@ -696,15 +720,31 @@ public final class ForwardEntityPassManager {
             vkImg.setSampler(samplerId);
         }
 
-        // Apply scissor (clamped strictly to [0, renderWidth] x [0, renderHeight] so VkRect2D.offset >= 0)
+        // Apply scissor only when changed (clamped strictly to [0, renderWidth] x [0, renderHeight] so VkRect2D.offset >= 0)
         if (d.scissorEnabled) {
             int sx = Math.clamp(d.scissorX, 0, renderWidth);
             int sy = Math.clamp(d.scissorY, 0, renderHeight);
             int sw = Math.clamp(d.scissorW, 0, renderWidth - sx);
             int sh = Math.clamp(d.scissorH, 0, renderHeight - sy);
-            Renderer.setScissor(sx, sy, sw, sh);
-        } else {
+            if (!this.lastScissorEnabled
+                    || sx != this.lastScissorX
+                    || sy != this.lastScissorY
+                    || sw != this.lastScissorW
+                    || sh != this.lastScissorH) {
+                Renderer.setScissor(sx, sy, sw, sh);
+                this.lastScissorEnabled = true;
+                this.lastScissorX = sx;
+                this.lastScissorY = sy;
+                this.lastScissorW = sw;
+                this.lastScissorH = sh;
+            }
+        } else if (this.lastScissorEnabled) {
             Renderer.setScissor(0, 0, renderWidth, renderHeight);
+            this.lastScissorEnabled = false;
+            this.lastScissorX = 0;
+            this.lastScissorY = 0;
+            this.lastScissorW = renderWidth;
+            this.lastScissorH = renderHeight;
         }
 
         renderer.bindGraphicsPipeline(gfxPipeline);

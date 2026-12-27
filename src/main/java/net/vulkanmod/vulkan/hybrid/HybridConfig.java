@@ -132,11 +132,11 @@ public final class HybridConfig {
 		"vulkanmod.hybrid",
 		STARTUP_CONFIG == null || STARTUP_CONFIG.hybridEnabled
 	);
-	public static float RENDER_SCALE = parseScale(
+	public static volatile float RENDER_SCALE = parseScale(
 		"vulkanmod.hybrid.scale",
 		STARTUP_CONFIG != null ? STARTUP_CONFIG.hybridRenderScale : 0.5f
 	);
-	public static DebugView DEBUG_VIEW = DebugView.parse(
+	public static volatile DebugView DEBUG_VIEW = DebugView.parse(
 		resolveString(
 			"vulkanmod.hybrid.debugView",
 			STARTUP_CONFIG != null ? STARTUP_CONFIG.hybridDebugView : "LIT",
@@ -173,14 +173,14 @@ public final class HybridConfig {
 		"vulkanmod.hybrid.nativeLibPath",
 		""
 	);
-	public static float SHARPNESS = parseFloatProperty(
+	public static volatile float SHARPNESS = parseFloatProperty(
 		"vulkanmod.hybrid.sharpness",
 		STARTUP_CONFIG != null ? STARTUP_CONFIG.hybridSharpness : 0.2f,
 		0.2f,
 		0.0f,
 		1.0f
 	);
-	public static boolean JITTER_ENABLED = parseJitterEnabled(STARTUP_CONFIG);
+	public static volatile boolean JITTER_ENABLED = parseJitterEnabled(STARTUP_CONFIG);
 	public static final String AUTO_SCREENSHOT = System.getProperty(
 		"vulkanmod.hybrid.autoScreenshot",
 		""
@@ -216,14 +216,14 @@ public final class HybridConfig {
 		"vulkanmod.hybrid.testDayTime",
 		-1L
 	);
-	public static float TEST_RAIN = parseFloatProperty(
+	public static volatile float TEST_RAIN = parseFloatProperty(
 		"vulkanmod.hybrid.testRain",
 		-1.0f,
 		-1.0f,
 		-1.0f,
 		1.0f
 	);
-	public static float TEST_THUNDER = parseFloatProperty(
+	public static volatile float TEST_THUNDER = parseFloatProperty(
 		"vulkanmod.hybrid.testThunder",
 		-1.0f,
 		-1.0f,
@@ -264,20 +264,23 @@ public final class HybridConfig {
 	 * block scattering). {@code -Dvulkanmod.hybrid.blockFog=false} disables the update/march
 	 * passes entirely and contributes zero to the final image.
 	 */
-	public static boolean BLOCK_FOG_ENABLED = parseBooleanProperty(
+	public static volatile boolean BLOCK_FOG_ENABLED = parseBooleanProperty(
 		"vulkanmod.hybrid.blockFog",
 		STARTUP_CONFIG == null || STARTUP_CONFIG.hybridBlockFog
 	);
+	public static final float BLOCK_FOG_CALIBRATION_MIN = 0.0f;
+	public static final float BLOCK_FOG_CALIBRATION_MAX = 1024.0f;
+
 	/**
 	 * Single global calibration scalar for the block-fog in-scatter (radiance per unit density).
 	 * Clear air stays visually clean; raise for a stronger lamp glow, lower to fade it out.
 	 */
-	public static float BLOCK_FOG_CALIBRATION = parseFloatProperty(
+	public static volatile float BLOCK_FOG_CALIBRATION = parseFloatProperty(
 		"vulkanmod.hybrid.blockFogCalibration",
 		STARTUP_CONFIG != null ? STARTUP_CONFIG.hybridBlockFogCalibration : 40.0f,
 		40.0f,
-		0.0f,
-		1024.0f
+		BLOCK_FOG_CALIBRATION_MIN,
+		BLOCK_FOG_CALIBRATION_MAX
 	);
 
 	public static volatile int SHADOW_RESOLUTION = parseShadowResolution(
@@ -402,7 +405,27 @@ public final class HybridConfig {
 		"vulkanmod.hybrid.profileAtmoDetail",
 		false
 	);
+	public static volatile boolean PROFILE_OVERLAP_DETAIL = parseBooleanProperty(
+		"vulkanmod.hybrid.profileOverlapDetail",
+		false
+	);
 
+	// 4-bit material IDs (slots 1..15; slot 0 is reserved for particles).
+	// Slots 9, 11, and 15 are intentionally reused across disjoint passes:
+	//   - Vertex-encoded translucent IDs (terrain_translucent.fsh / shadow_colored.fsh / ColoredGlassBlasBuffer;
+	//     never written to opaque gNormalMat):
+	//       MAT_WATER (3), MAT_STAINED_GLASS (6), MAT_TRANSLUCENT_GEL (7), MAT_SLIME (9), MAT_HONEY (10).
+	//   - Vertex-encoded opaque-terrain pre-remap IDs (consumed and remapped by terrain_gbuffer*.fsh
+	//     before packing gNormalMat.a):
+	//       MAT_EMISSIVE_WARM (11), MAT_EMISSIVE_WARM_FOLIAGE (12), MAT_EMISSIVE_CYAN (13),
+	//       MAT_EMISSIVE_PURPLE (14) -> remapped to MAT_FOLIAGE (5), MAT_EMISSIVE (4), or MAT_SOLID (1).
+	//       MAT_SPECULAR (15) + high-nibble subtype (SPEC_SUBTYPE_POLISHED=1 / SPEC_SUBTYPE_METAL=2)
+	//         -> remapped to MAT_GBUF_POLISHED (11) or MAT_GBUF_METAL (15).
+	//   - Opaque G-Buffer output IDs (stored in gNormalMat.a and read by lighting/specular compute passes):
+	//       MAT_SOLID (1), MAT_LEAVES (2), MAT_EMISSIVE (4), MAT_FOLIAGE (5), MAT_ENTITY (8),
+	//       MAT_ENTITY_METAL (9, reuses translucent-only MAT_SLIME slot),
+	//       MAT_GBUF_POLISHED (11, reuses pre-remap MAT_EMISSIVE_WARM slot),
+	//       MAT_GBUF_METAL (15, resolved metallic surface from MAT_SPECULAR + SPEC_SUBTYPE_METAL).
 	public static final int MAT_SOLID = 1;
 	public static final int MAT_LEAVES = 2;
 	public static final int MAT_WATER = 3;
@@ -411,18 +434,18 @@ public final class HybridConfig {
 	public static final int MAT_STAINED_GLASS = 6;
 	public static final int MAT_TRANSLUCENT_GEL = 7;
 	public static final int MAT_ENTITY = 8;
-	public static final int MAT_ENTITY_METAL = 9; // Opaque G-Buffer metallic entity/armor (slime=9 is translucent-only)
-	public static final int MAT_SLIME = 9;
-	public static final int MAT_HONEY = 10;
-	public static final int MAT_EMISSIVE_WARM = 11;
-	public static final int MAT_EMISSIVE_WARM_FOLIAGE = 12;
-	public static final int MAT_EMISSIVE_CYAN = 13;
-	public static final int MAT_EMISSIVE_PURPLE = 14;
-	public static final int MAT_SPECULAR = 15;
+	public static final int MAT_ENTITY_METAL = 9; // Opaque G-Buffer only (reuses translucent-only MAT_SLIME = 9)
+	public static final int MAT_SLIME = 9; // Translucent vertex/pass only
+	public static final int MAT_HONEY = 10; // Translucent vertex/pass only
+	public static final int MAT_EMISSIVE_WARM = 11; // Opaque vertex input only (remapped before gNormalMat)
+	public static final int MAT_EMISSIVE_WARM_FOLIAGE = 12; // Opaque vertex input only (remapped to MAT_FOLIAGE)
+	public static final int MAT_EMISSIVE_CYAN = 13; // Opaque vertex input only (remapped before gNormalMat)
+	public static final int MAT_EMISSIVE_PURPLE = 14; // Opaque vertex input only (remapped before gNormalMat)
+	public static final int MAT_SPECULAR = 15; // Opaque vertex input only (remapped via SPEC_SUBTYPE_*)
 	public static final int SPEC_SUBTYPE_POLISHED = 1;
 	public static final int SPEC_SUBTYPE_METAL = 2;
-	public static final int MAT_GBUF_POLISHED = 11;
-	public static final int MAT_GBUF_METAL = 15;
+	public static final int MAT_GBUF_POLISHED = 11; // Opaque G-Buffer only (reuses pre-remap MAT_EMISSIVE_WARM = 11)
+	public static final int MAT_GBUF_METAL = 15; // Opaque G-Buffer only (resolved from MAT_SPECULAR + SPEC_SUBTYPE_METAL)
 
 	// Step 3: 128^3 toroidal voxel volume (+-64 blocks) and 64x32x64 2m-cell LightGrid
 	public static final int VOXEL_SECTION_SIZE = 16;
@@ -550,7 +573,7 @@ public final class HybridConfig {
 
 	public static void setBlockFogCalibration(float calibration) {
 		float clamped = Float.isFinite(calibration)
-			? Math.max(0.0f, Math.min(1024.0f, calibration))
+			? Math.max(BLOCK_FOG_CALIBRATION_MIN, Math.min(BLOCK_FOG_CALIBRATION_MAX, calibration))
 			: 40.0f;
 		BLOCK_FOG_CALIBRATION = clamped;
 		if (Initializer.CONFIG != null) {

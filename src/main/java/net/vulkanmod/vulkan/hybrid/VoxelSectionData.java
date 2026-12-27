@@ -10,6 +10,7 @@ public final class VoxelSectionData {
 
     private static final AtomicLong REVISION_GEN = new AtomicLong(1L);
     public static final AtomicLong VOXEL_CHANGE_GEN = new AtomicLong();
+    private static final AtomicLong EMISSIVE_CHANGE_GEN = new AtomicLong(1L);
     private static final int[] EMPTY_EMISSIVES = new int[0];
 
     public static final int VOXELS_PER_SECTION = 16 * 16 * 16;
@@ -78,10 +79,26 @@ public final class VoxelSectionData {
 
     public static void notifySectionChanged() {
         VOXEL_CHANGE_GEN.incrementAndGet();
+        EMISSIVE_CHANGE_GEN.incrementAndGet();
+    }
+
+    public static void notifySectionChanged(VoxelSectionData prev, VoxelSectionData next) {
+        VOXEL_CHANGE_GEN.incrementAndGet();
+        if ((prev != null && prev.emissiveCount() > 0) || (next != null && next.emissiveCount() > 0)) {
+            EMISSIVE_CHANGE_GEN.incrementAndGet();
+        }
+    }
+
+    public static void notifyEmissiveChanged() {
+        EMISSIVE_CHANGE_GEN.incrementAndGet();
     }
 
     public static long getVoxelChangeGeneration() {
         return VOXEL_CHANGE_GEN.get();
+    }
+
+    public static long getEmissiveChangeGeneration() {
+        return EMISSIVE_CHANGE_GEN.get();
     }
 
     public int emissiveCount() {

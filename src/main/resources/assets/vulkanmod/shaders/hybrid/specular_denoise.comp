@@ -1,5 +1,6 @@
 #version 460
 #extension GL_GOOGLE_include_directive : enable
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 
 #include "hybrid/common.glsl"
 #include "hybrid/specular_common.glsl"
@@ -29,6 +30,11 @@ layout (binding = 10, std430) readonly buffer SpecTileFlagsBuf {
 layout (binding = 11) uniform sampler2D prevDistHistory;
 
 const float SPEC_MAX_DIST = 160.0;
+
+// 10x10 shared-memory neighborhood cache for the 3x3 bilateral spatial filter on active 8x8 tiles
+shared f16vec4 sSpec[100];     // rgb = sanitized raw specular, a = packed quadIdx + hitT/SPEC_MAX_DIST
+shared f16vec4 sNormMat[100];  // exact rgba16f gNormalMat at decoded full-res pixel
+shared float sDepth[100];      // FP32 gDepth at decoded full-res pixel
 
 vec3 rgbToYCoCg(vec3 c) {
     return vec3(
@@ -70,12 +76,52 @@ void main() {
         return;
     }
 
+    // Workgroup-uniform active tile: cooperatively load 10x10 neighborhood into shared memory
+    // before any per-thread bounds or raw.a early-outs so barrier() is 100% uniform.
+    ivec2 tileOrigin = tileCoord * 8 - 1;
+    int localIdx = int(gl_LocalInvocationIndex);
+    for (int idx = localIdx; idx < 100; idx += 64) {
+        int ty = idx / 10;
+        int tx = idx - ty * 10;
+        ivec2 nHPx = tileOrigin + ivec2(tx, ty);
+        bool validSlot = (nHPx.x >= 0 && nHPx.y >= 0 && nHPx.x < halfSize.x && nHPx.y < halfSize.y);
+        if (validSlot) {
+            ivec2 nTile = nHPx >> 3;
+            if (nTile != tileCoord && tileFlags.flags[nTile.y * tileCountX + nTile.x] == 0u) {
+                validSlot = false;
+            }
+        }
+        if (validSlot) {
+            vec4 nRaw = texelFetch(inSpecRaw, nHPx, 0);
+            if (nRaw.a > 0.001) {
+                ivec2 nFullPx = decodeQuadFullPx(nHPx, nRaw.a, renderSize);
+                sSpec[idx] = f16vec4(f16vec3(sanitizeRgb(nRaw.rgb, 60000.0)), float16_t(nRaw.a));
+                sNormMat[idx] = f16vec4(texelFetch(gNormalMat, nFullPx, 0));
+                sDepth[idx] = texelFetch(gDepth, nFullPx, 0).r;
+            } else {
+                sSpec[idx] = f16vec4(0.0hf);
+                sNormMat[idx] = f16vec4(0.0hf);
+                sDepth[idx] = 1.0;
+            }
+        } else {
+            sSpec[idx] = f16vec4(0.0hf);
+            sNormMat[idx] = f16vec4(0.0hf);
+            sDepth[idx] = 1.0;
+        }
+    }
+    barrier();
+
     if (hPx.x >= halfSize.x || hPx.y >= halfSize.y) {
         return;
     }
 
-    vec4 raw = texelFetch(inSpecRaw, hPx, 0);
-    if (raw.a <= 0.001) {
+    int cx = int(gl_LocalInvocationID.x) + 1;
+    int cy = int(gl_LocalInvocationID.y) + 1;
+    int cIdx = cy * 10 + cx;
+
+    f16vec4 raw16 = sSpec[cIdx];
+    float rawA = float(raw16.a);
+    if (rawA <= 0.001) {
         imageStore(outSpecHistory, hPx, vec4(0.0));
         imageStore(outSpecMoments, hPx, vec4(0.0));
         return;
@@ -83,15 +129,15 @@ void main() {
 
     int envFlags = params.lightGridOriginCell.w;
 
-    ivec2 fullPx = decodeQuadFullPx(hPx, raw.a, renderSize);
-    float centerDepth = texelFetch(gDepth, fullPx, 0).r;
-    vec4 centerNm = texelFetch(gNormalMat, fullPx, 0);
+    ivec2 fullPx = decodeQuadFullPx(hPx, rawA, renderSize);
+    float centerDepth = sDepth[cIdx];
+    vec4 centerNm = vec4(sNormMat[cIdx]);
     uint currMatId = unpackMatId(centerNm.a);
     vec3 currN = (length(centerNm.rgb) > 0.001) ? normalize(centerNm.rgb) : vec3(0.0, 1.0, 0.0);
     float depthScale = max(1.0 - centerDepth, 1e-4);
 
     // Shoreline-aware 3x3 bilateral spatial filter + YCoCg AABB bounds
-    vec3 centerRgb = sanitizeRgb(raw.rgb, 60000.0);
+    vec3 centerRgb = vec3(raw16.rgb);
     vec3 centerYcc = rgbToYCoCg(centerRgb);
     vec3 yccMin = centerYcc;
     vec3 yccMax = centerYcc;
@@ -99,24 +145,17 @@ void main() {
     float wSum = 1.0;
 
     for (int dy = -1; dy <= 1; ++dy) {
+        int row = (cy + dy) * 10 + cx;
         for (int dx = -1; dx <= 1; ++dx) {
             if (dx == 0 && dy == 0) {
                 continue;
             }
-            ivec2 nHPx = hPx + ivec2(dx, dy);
-            if (nHPx.x < 0 || nHPx.y < 0 || nHPx.x >= halfSize.x || nHPx.y >= halfSize.y) {
+            int nbIdx = row + dx;
+            f16vec4 nRaw = sSpec[nbIdx];
+            if (nRaw.a <= 0.001hf) {
                 continue;
             }
-            ivec2 nTile = nHPx >> 3;
-            if (nTile != tileCoord && tileFlags.flags[nTile.y * tileCountX + nTile.x] == 0u) {
-                continue;
-            }
-            vec4 nRaw = texelFetch(inSpecRaw, nHPx, 0);
-            if (nRaw.a <= 0.001) {
-                continue;
-            }
-            ivec2 nFullPx = decodeQuadFullPx(nHPx, nRaw.a, renderSize);
-            vec4 nNm = texelFetch(gNormalMat, nFullPx, 0);
+            vec4 nNm = vec4(sNormMat[nbIdx]);
             if (unpackMatId(nNm.a) != currMatId) {
                 continue;
             }
@@ -125,7 +164,7 @@ void main() {
             if (nd < 0.75) {
                 continue;
             }
-            float nDepth = texelFetch(gDepth, nFullPx, 0).r;
+            float nDepth = sDepth[nbIdx];
             float relDepth = abs(nDepth - centerDepth) / depthScale;
             float wDepth = exp(-relDepth * 5.0);
             float wNorm = nd * nd * nd * nd;
@@ -134,7 +173,7 @@ void main() {
                     : ((abs(dx) + abs(dy) == 1) ? 0.65 : 0.40);
             float w = wSpatial * wDepth * wNorm;
 
-            vec3 nRgb = sanitizeRgb(nRaw.rgb, 60000.0);
+            vec3 nRgb = vec3(nRaw.rgb);
             vec3 nYcc = rgbToYCoCg(nRgb);
             yccMin = min(yccMin, nYcc);
             yccMax = max(yccMax, nYcc);
@@ -155,7 +194,7 @@ void main() {
     vec3 toSurf = camRelPos - eyeCamRel;
     float camDist = length(toSurf);
     vec3 rayDir = (camDist > 1e-4) ? (toSurf / camDist) : vec3(0.0, 0.0, -1.0);
-    float hitT = clamp(fract(raw.a) * SPEC_MAX_DIST, 0.25, SPEC_MAX_DIST);
+    float hitT = clamp(fract(rawA) * SPEC_MAX_DIST, 0.25, SPEC_MAX_DIST);
 
     vec3 prevVirtCamRel = (camRelPos + rayDir * hitT) + params.cameraDeltaAndPad.xyz;
     vec4 prevVirtClip = params.prevUnjitteredVP * vec4(prevVirtCamRel, 1.0);

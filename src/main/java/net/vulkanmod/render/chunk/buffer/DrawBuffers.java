@@ -522,8 +522,35 @@ public class DrawBuffers {
     /** Draws all non-empty quad facings of sections in {@code queue} without camera backface culling via a single indirect draw per ChunkArea. */
     public void buildShadowBatchesIndirect(IndirectBuffer indirectBuffer, StaticQueue<RenderSection> queue,
                                            TerrainRenderType terrainRenderType, int maxAutoIndexCount) {
+        buildShadowBatchesIndirect(indirectBuffer, queue, terrainRenderType, maxAutoIndexCount,
+                false, 0.0f, 1.0f, 0.0f);
+    }
+
+    /**
+     * Draws quad facings of sections in {@code queue} via a single indirect draw per ChunkArea.
+     * When {@code cullBackFacing} is true (for CUTOUT with hardware backface culling enabled),
+     * skips axis-aligned {@link QuadFacing} buckets facing away from {@code (sunDirX, sunDirY, sunDirZ)}
+     * while always retaining {@link QuadFacing#UNDEFINED}. Keep {@code cullBackFacing == false} for SOLID
+     * so downward-facing cave ceilings cast watertight shadows.
+     */
+    public void buildShadowBatchesIndirect(IndirectBuffer indirectBuffer, StaticQueue<RenderSection> queue,
+                                           TerrainRenderType terrainRenderType, int maxAutoIndexCount,
+                                           boolean cullBackFacing, float sunDirX, float sunDirY, float sunDirZ) {
         if (this.getAreaBuffer(terrainRenderType) == null || queue.size() == 0) {
             return;
+        }
+
+        int facingMask;
+        if (cullBackFacing) {
+            facingMask = 1 << UNDEFINED_FACING_IDX;
+            if (sunDirX >= -0.05f) facingMask |= 1 << QuadFacing.X_POS.ordinal();
+            if (sunDirY >= -0.05f) facingMask |= 1 << QuadFacing.Y_POS.ordinal();
+            if (sunDirZ >= -0.05f) facingMask |= 1 << QuadFacing.Z_POS.ordinal();
+            if (-sunDirX >= -0.05f) facingMask |= 1 << QuadFacing.X_NEG.ordinal();
+            if (-sunDirY >= -0.05f) facingMask |= 1 << QuadFacing.Y_NEG.ordinal();
+            if (-sunDirZ >= -0.05f) facingMask |= 1 << QuadFacing.Z_NEG.ordinal();
+        } else {
+            facingMask = (1 << QuadFacing.COUNT) - 1;
         }
 
         long drawParamsBasePtr = this.drawParamsPtr + (terrainRenderType.ordinal() * DrawParametersBuffer.SECTIONS * DrawParametersBuffer.FACINGS) * DrawParametersBuffer.STRIDE;
@@ -542,6 +569,9 @@ public class DrawBuffers {
             int baseInstance = 0;
 
             for (int i = 0; i < QuadFacing.COUNT; i++) {
+                if ((facingMask & (1 << i)) == 0) {
+                    continue;
+                }
                 long drawParamsPtr = drawParamsBasePtr2 + (long) i * DrawParametersBuffer.STRIDE;
                 final int indexCount_i = DrawParametersBuffer.getIndexCount(drawParamsPtr);
                 if (indexCount_i <= 0) {
@@ -673,6 +703,29 @@ public class DrawBuffers {
         mask |= camera.z - (secZ + 16) < 0 ? 1 << QuadFacing.Z_NEG.ordinal() : 0;
 
         return mask;
+    }
+
+    public void bindBuffersForShadow(VkCommandBuffer commandBuffer, Pipeline pipeline, TerrainRenderType terrainRenderType,
+                                     UBO sectionData,
+                                     double camX, double camY, double camZ
+    ) {
+        try (MemoryStack stack = MemoryStack.stackPush()) {
+            var vertexBuffer = getAreaBuffer(terrainRenderType);
+            nvkCmdBindVertexBuffers(commandBuffer, 0, 1, stack.npointer(vertexBuffer.getId()), stack.npointer(0));
+            updateChunkAreaOrigin(commandBuffer, pipeline, camX, camY, camZ, stack);
+        }
+
+        UniformBuffer sectionBuf = ensureSectionDataBuffer();
+        sectionData.getBufferSlice().set(sectionBuf, 0, (int) sectionBuf.getBufferSize());
+
+        if (terrainRenderType == TerrainRenderType.TRANSLUCENT) {
+            if (this.indexBuffer != null) {
+                vkCmdBindIndexBuffer(commandBuffer, this.indexBuffer.getId(), 0, VK_INDEX_TYPE_UINT16);
+            } else {
+                IndexBuffer autoIdx = Renderer.getDrawer().getQuadsIndexBuffer().getIndexBuffer();
+                Renderer.getDrawer().bindIndexBuffer(commandBuffer, autoIdx, autoIdx.indexType.value);
+            }
+        }
     }
 
     public void bindBuffers(VkCommandBuffer commandBuffer, Pipeline pipeline, TerrainRenderType terrainRenderType,

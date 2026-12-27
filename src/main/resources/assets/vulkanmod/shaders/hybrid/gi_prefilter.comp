@@ -3,6 +3,7 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 
 #include "hybrid/common.glsl"
+#include "hybrid/light_common.glsl"
 
 layout (local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
@@ -34,14 +35,6 @@ shared f16vec3 sNorm[144];
 shared float sLinDepth[144]; // FP32 linDepth (negative for sky/OOB)
 shared f16vec3 sRad[144];
 shared uint sMat[144];       // precomputed material class (matClassOf)
-
-uint matClassOf(uint matId) {
-    if (matId == 0u) return 0u;                // sky
-    if (matId == 2u || matId == 5u) return 1u; // foliage
-    if (matId == 3u) return 2u;                // water
-    if (matId == 8u) return 4u;                // moving entities
-    return 3u;                                 // solid / emissive
-}
 
 void main() {
     ivec2 giSize = params.renderAndGiSize.zw;

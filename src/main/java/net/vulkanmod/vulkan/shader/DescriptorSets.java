@@ -703,7 +703,7 @@ public class DescriptorSets {
             this.currentTick++;
             return;
         }
-        if (this.pipeline.buffers.isEmpty() && this.currentIdx >= 0 && this.sets != null && this.sets.length > 0) {
+        if (this.currentIdx == 0 && this.sets != null && this.sets.length > 0) {
             this.frameReset = true;
         } else {
             this.currentIdx = -1;

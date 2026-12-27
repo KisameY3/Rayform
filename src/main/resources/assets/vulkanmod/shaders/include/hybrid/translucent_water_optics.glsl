@@ -168,17 +168,39 @@ vec3 evalWaterSkyAndClouds(
     return sky * skyGate;
 }
 
+// Fast 4-trig analytical wave-interference caustics (replaces 18-tap Voronoi).
+float evalFastWaterCaustics(vec2 p, float t) {
+    vec2 p1 = p * 1.05 + vec2(t * 0.42, -t * 0.28);
+    vec2 p2 = HYBRID_CAUSTIC_ROT * p * 1.45 + vec2(-t * 0.34, t * 0.48);
+    float w1 = sin(p1.x) * cos(p1.y);
+    float w2 = sin(p2.x + w1 * 1.15) * cos(p2.y - w1 * 1.05);
+    float ridge = clamp(1.0 - abs(w1 * 0.55 + w2 * 0.45), 0.0, 1.0);
+    float r2 = ridge * ridge;
+    return r2 * r2 * 1.45;
+}
+
 // Screen-space perspective-correct linear + binary-search SSR using already-bound GDepth & HdrOpaqueBg.
 // Continues marching past foreground occluders instead of terminating on the first failed thickness check.
 vec4 traceWaterSSR(
     sampler2D gDepthTex, sampler2D hdrOpaqueBgTex, mat4 mvp, mat4 invCurrMVP,
     vec3 originCamRel, vec3 R, float surfDist, vec2 fragCoord, vec2 uv0
 ) {
+    // Immediate early-out when reflection points backward toward camera or steeply into zenith sky.
+    float origLen = length(originCamRel);
+    vec3 toCam = (origLen > 1e-4) ? (-originCamRel / origLen) : vec3(0.0, 0.0, 1.0);
+    if (dot(R, toCam) > 0.35 || R.y > 0.88) {
+        return vec4(0.0);
+    }
+
     vec4 clip0 = mvp * vec4(originCamRel, 1.0);
     if (clip0.w <= 0.05) {
         return vec4(0.0);
     }
     vec4 clipDir = mvp * vec4(R, 0.0);
+    // Reject rays whose initial step crosses behind the near plane (clip w <= 0).
+    if ((clip0.w + clipDir.w * 0.25) <= 0.05) {
+        return vec4(0.0);
+    }
     float tFar = 220.0;
     if (clipDir.w < -1e-5) {
         tFar = min(tFar, (0.15 - clip0.w) / clipDir.w);
@@ -206,16 +228,20 @@ vec4 traceWaterSSR(
     if (sMax <= 1e-4) {
         return vec4(0.0);
     }
+    vec2 uvSpan = duv * sMax;
+    if (dot(uvSpan, uvSpan) < 1e-6) {
+        return vec4(0.0);
+    }
 
-    const int STEPS = 28;
+    const int STEPS = 14;
     float jitter = ignHash(fragCoord);
     float sPrev = 0.0;
     float tPrev = 0.0;
-    int refineBudget = 3;
+    int refineBudget = 1;
 
     for (int i = 0; i < STEPS; ++i) {
         float u = (float(i) + 0.35 + 0.65 * jitter) / float(STEPS);
-        float sCurr = sMax * (u * u * 0.65 + u * 0.35);
+        float sCurr = sMax * (u * u * 0.72 + u * 0.28);
         vec2 suv = uvStart + duv * sCurr;
         float rayZ = mix(z0, z1, sCurr);
         if (rayZ <= 0.0 || rayZ >= 0.999999) {
@@ -235,7 +261,7 @@ vec4 traceWaterSSR(
                 float hi = sCurr;
                 vec2 hitUV = suv;
                 float hitD = sceneD;
-                for (int b = 0; b < 5; ++b) {
+                for (int b = 0; b < 4; ++b) {
                     float mid = 0.5 * (lo + hi);
                     vec2 uvm = uvStart + duv * mid;
                     float zm = mix(z0, z1, mid);

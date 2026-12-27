@@ -76,7 +76,7 @@ public class CompileResult {
         VoxelSectionData prev = this.renderSection.getVoxelSectionData();
         this.renderSection.setVoxelSectionData(voxelSectionData);
         if (prev != voxelSectionData) {
-            VoxelSectionData.notifySectionChanged();
+            VoxelSectionData.notifySectionChanged(prev, voxelSectionData);
         }
     }
 }

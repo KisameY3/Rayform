@@ -25,8 +25,10 @@ float specularPeriodicNoise(vec2 p, float period) {
     vec2 i = floor(p);
     vec2 f = p - i;
     vec2 u = f * f * (3.0 - 2.0 * f);
-    vec2 i0 = mod(i, period);
-    vec2 i1 = mod(i + 1.0, period);
+    float invPeriod = 1.0 / period;
+    vec2 i0 = i - period * floor(i * invPeriod);
+    vec2 ip1 = i + 1.0;
+    vec2 i1 = ip1 - period * floor(ip1 * invPeriod);
     float a = specularHash21(vec2(i0.x, i0.y));
     float b = specularHash21(vec2(i1.x, i0.y));
     float c = specularHash21(vec2(i0.x, i1.y));

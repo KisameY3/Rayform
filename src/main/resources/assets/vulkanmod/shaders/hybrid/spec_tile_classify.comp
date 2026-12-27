@@ -1,5 +1,6 @@
 #version 460
 #extension GL_GOOGLE_include_directive : enable
+#extension GL_KHR_shader_subgroup_vote : enable
 
 #include "hybrid/common.glsl"
 #include "hybrid/specular_common.glsl"
@@ -54,57 +55,105 @@ void main() {
     ivec2 halfSize = params.renderAndHalfSize.zw;
     ivec2 hPx = tileCoord * 8 + lid;
 
-    if (!isUnderwater && hPx.x < halfSize.x && hPx.y < halfSize.y) {
-        float rainWetness = clamp(params.voxelCamOffset.w, 0.0, 1.0);
+    float rainWetness = clamp(params.voxelCamOffset.w, 0.0, 1.0);
+    bool checkRain = (!isUnderwater && dimMode == 0 && rainWetness > 0.02);
+    bool inBounds = (!isUnderwater && hPx.x < halfSize.x && hPx.y < halfSize.y);
+
+    if (!isUnderwater) {
         ivec2 basePx = hPx * 2;
+        ivec2 maxPx = renderSize - 1;
         bool hasSpec = false;
-        for (int dy = 0; dy < 2 && !hasSpec; ++dy) {
-            for (int dx = 0; dx < 2 && !hasSpec; ++dx) {
-                ivec2 candPx = min(basePx + ivec2(dx, dy), renderSize - 1);
+        uint puddleMask = 0u;
+
+        // Pass 1: fast classification for unconditionally specular materials and wet entities.
+        // Skips reconstructCamRelPos, gAlbedo, pow(2.2), voxelOccupancy, and puddle noise.
+        for (int idx = 0; idx < 4; ++idx) {
+            if (inBounds) {
+                ivec2 candPx = min(basePx + ivec2(idx & 1, idx >> 1), maxPx);
                 float candDepth = texelFetch(gDepth, candPx, 0).r;
-                if (candDepth >= 0.999999) {
-                    continue;
-                }
-                vec4 candNm = texelFetch(gNormalMat, candPx, 0);
-                uint candMatId = unpackMatId(candNm.a);
-                if (candMatId == 0u) {
-                    continue;
-                }
-                vec3 candN = (length(candNm.rgb) > 0.001) ? normalize(candNm.rgb) : vec3(0.0, 1.0, 0.0);
-                float candSky = unpackSkyLight(candNm.a);
-                bool maybeSpec = (candMatId == SPEC_MAT_METAL)
-                        || (candMatId == SPEC_MAT_POLISHED)
-                        || (candMatId == SPEC_MAT_ENTITY_METAL)
-                        || (candMatId == SPEC_MAT_ENTITY && dimMode == 0 && rainWetness > 0.02 && candSky > 0.55 && candN.y > -0.15)
-                        || (candMatId == 1u && dimMode == 0 && rainWetness > 0.02 && candN.y > 0.92 && candSky > 0.72);
-                if (!maybeSpec) {
-                    continue;
-                }
-                vec2 candUV = (vec2(candPx) + 0.5) / vec2(renderSize);
-                vec3 candPos = reconstructCamRelPos(params.invCurrMVP, candUV, candDepth);
-                vec3 candAlbLin = pow(max(texelFetch(gAlbedo, candPx, 0).rgb, vec3(0.0)), vec3(2.2));
-                vec2 candWorldXZ = params.camWorldPosAndTime.xz + candPos.xz;
-                float poolBias = 0.0;
-                float roofBlock = 0.0;
-                if (dimMode == 0 && rainWetness > 0.02 && candMatId != SPEC_MAT_METAL
-                        && candMatId != SPEC_MAT_ENTITY_METAL && candMatId != SPEC_MAT_ENTITY
-                        && candN.y > 0.92 && candSky > 0.72) {
-                    evalVoxelPuddleCues(
-                            voxelOccupancy, candPos, params.voxelCamOffset.xyz,
-                            params.voxelOriginMod.xyz, candN, poolBias, roofBlock);
-                }
-                WetSurfaceState ws = evalWetSurfaceState(
-                        candMatId, candAlbLin, candN, candSky, rainWetness,
-                        candWorldXZ, dimMode, poolBias, roofBlock, false);
-                float cR, cM, cW;
-                vec3 cF0;
-                if (evalSpecularMaterialWet(candMatId, candAlbLin, ws, cR, cF0, cM, cW)) {
-                    hasSpec = true;
+                if (candDepth < 0.999999) {
+                    vec4 candNm = texelFetch(gNormalMat, candPx, 0);
+                    uint candMatId = unpackMatId(candNm.a);
+                    if (candMatId == SPEC_MAT_METAL
+                            || candMatId == SPEC_MAT_POLISHED
+                            || candMatId == SPEC_MAT_ENTITY_METAL) {
+                        hasSpec = true;
+                    } else if (checkRain && (candMatId == SPEC_MAT_ENTITY || candMatId == 1u)) {
+                        float candSky = unpackSkyLight(candNm.a);
+                        if (candMatId == SPEC_MAT_ENTITY) {
+                            if (candSky > 0.55) {
+                                vec3 candN = (length(candNm.rgb) > 0.001) ? normalize(candNm.rgb) : vec3(0.0, 1.0, 0.0);
+                                if (candN.y > -0.15) {
+                                    float wetMask = rainWetness
+                                            * smoothstep(0.55, 0.92, candSky)
+                                            * smoothstep(-0.15, 0.45, candN.y);
+                                    if (wetMask > 0.08) {
+                                        hasSpec = true;
+                                    }
+                                }
+                            }
+                        } else if (candSky > 0.76) {
+                            vec3 candN = (length(candNm.rgb) > 0.001) ? normalize(candNm.rgb) : vec3(0.0, 1.0, 0.0);
+                            if (candN.y > 0.92) {
+                                float puddleEnvMax = rainWetness
+                                        * smoothstep(0.76, 0.95, candSky)
+                                        * smoothstep(0.92, 0.98, candN.y);
+                                if (puddleEnvMax > 0.02) {
+                                    puddleMask |= (1u << uint(idx));
+                                }
+                            }
+                        }
+                    }
                 }
             }
+            if (subgroupAny(hasSpec)) {
+                if (subgroupElect()) {
+                    atomicOr(sTileActive, 1u);
+                }
+                break;
+            }
         }
-        if (hasSpec) {
-            atomicOr(sTileActive, 1u);
+
+        // Pass 2 (workgroup-uniform rain gate): only evaluate voxel/noise puddles if Pass 1 did not activate the tile.
+        if (checkRain) {
+            barrier();
+            if (sTileActive == 0u && subgroupAny(puddleMask != 0u)) {
+                for (int idx = 0; idx < 4; ++idx) {
+                    if (idx > 0 && subgroupAny(subgroupElect() && (atomicOr(sTileActive, 0u) != 0u))) {
+                        break;
+                    }
+                    if ((puddleMask & (1u << uint(idx))) != 0u) {
+                        ivec2 candPx = min(basePx + ivec2(idx & 1, idx >> 1), maxPx);
+                        float candDepth = texelFetch(gDepth, candPx, 0).r;
+                        vec4 candNm = texelFetch(gNormalMat, candPx, 0);
+                        vec3 candN = (length(candNm.rgb) > 0.001) ? normalize(candNm.rgb) : vec3(0.0, 1.0, 0.0);
+                        float candSky = unpackSkyLight(candNm.a);
+                        vec2 candUV = (vec2(candPx) + 0.5) / vec2(renderSize);
+                        vec3 candPos = reconstructCamRelPos(params.invCurrMVP, candUV, candDepth);
+                        vec3 candAlbLin = pow(max(texelFetch(gAlbedo, candPx, 0).rgb, vec3(0.0)), vec3(2.2));
+                        vec2 candWorldXZ = params.camWorldPosAndTime.xz + candPos.xz;
+                        float poolBias = 0.0;
+                        float roofBlock = 0.0;
+                        evalVoxelPuddleCues(
+                                voxelOccupancy, candPos, params.voxelCamOffset.xyz,
+                                params.voxelOriginMod.xyz, candN, poolBias, roofBlock);
+                        WetSurfaceState ws = evalWetSurfaceState(
+                                1u, candAlbLin, candN, candSky, rainWetness,
+                                candWorldXZ, dimMode, poolBias, roofBlock, false);
+                        float cR, cM, cW;
+                        vec3 cF0;
+                        if (evalSpecularMaterialWet(1u, candAlbLin, ws, cR, cF0, cM, cW)) {
+                            hasSpec = true;
+                        }
+                    }
+                    if (subgroupAny(hasSpec)) {
+                        if (subgroupElect()) {
+                            atomicOr(sTileActive, 1u);
+                        }
+                        break;
+                    }
+                }
+            }
         }
     }
 

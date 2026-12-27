@@ -1,5 +1,9 @@
 package net.vulkanmod.vulkan.hybrid;
 
+import net.minecraft.client.Minecraft;
+import net.minecraft.client.renderer.texture.AbstractTexture;
+import net.minecraft.client.renderer.texture.TextureAtlas;
+import net.vulkanmod.render.engine.VkGpuTexture;
 import net.vulkanmod.vulkan.shader.Pipeline;
 import net.vulkanmod.vulkan.texture.VulkanImage;
 
@@ -60,5 +64,20 @@ public final class HybridResourceUtil {
             return 0;
         }
         return (n + groupSize - 1) / groupSize;
+    }
+
+    public static VulkanImage resolveBlockAtlas(VulkanImage fallback) {
+        Minecraft mc = Minecraft.getInstance();
+        if (mc != null && mc.getTextureManager() != null) {
+            AbstractTexture atlasTex = mc.getTextureManager().getTexture(TextureAtlas.LOCATION_BLOCKS);
+            if (atlasTex != null && atlasTex.getTextureView() != null
+                    && atlasTex.getTextureView().texture() instanceof VkGpuTexture gpuTex) {
+                VulkanImage img = gpuTex.getVulkanImage();
+                if (img != null) {
+                    return img;
+                }
+            }
+        }
+        return fallback;
     }
 }

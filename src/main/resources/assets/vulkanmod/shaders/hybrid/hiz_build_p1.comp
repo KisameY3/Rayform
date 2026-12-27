@@ -35,11 +35,20 @@ void main() {
     if (mip0.x < halfSize.x && mip0.y < halfSize.y) {
         ivec2 base = mip0 * 2;
         ivec2 maxPx = max(renderSize - 1, ivec2(0));
-        float a = sanitizeDepth(texelFetch(gDepth, clamp(base + ivec2(0, 0), ivec2(0), maxPx), 0).r);
-        float b = sanitizeDepth(texelFetch(gDepth, clamp(base + ivec2(1, 0), ivec2(0), maxPx), 0).r);
-        float c = sanitizeDepth(texelFetch(gDepth, clamp(base + ivec2(0, 1), ivec2(0), maxPx), 0).r);
-        float d = sanitizeDepth(texelFetch(gDepth, clamp(base + ivec2(1, 1), ivec2(0), maxPx), 0).r);
-        d0 = min(min(a, b), min(c, d));
+        if (base.x + 1 < renderSize.x && base.y + 1 < renderSize.y) {
+            vec4 gD = textureGather(gDepth, (vec2(base) + 1.0) / vec2(renderSize), 0);
+            float a = sanitizeDepth(gD.x);
+            float b = sanitizeDepth(gD.y);
+            float c = sanitizeDepth(gD.z);
+            float d = sanitizeDepth(gD.w);
+            d0 = min(min(a, b), min(c, d));
+        } else {
+            float a = sanitizeDepth(texelFetch(gDepth, clamp(base + ivec2(0, 0), ivec2(0), maxPx), 0).r);
+            float b = sanitizeDepth(texelFetch(gDepth, clamp(base + ivec2(1, 0), ivec2(0), maxPx), 0).r);
+            float c = sanitizeDepth(texelFetch(gDepth, clamp(base + ivec2(0, 1), ivec2(0), maxPx), 0).r);
+            float d = sanitizeDepth(texelFetch(gDepth, clamp(base + ivec2(1, 1), ivec2(0), maxPx), 0).r);
+            d0 = min(min(a, b), min(c, d));
+        }
 
         bool extraX = (mip0.x == halfSize.x - 1) && ((renderSize.x & 1) != 0);
         bool extraY = (mip0.y == halfSize.y - 1) && ((renderSize.y & 1) != 0);
@@ -69,7 +78,6 @@ void main() {
         ivec2 src = lid * 2;
         float d1 = min(min(sD0[src.y][src.x], sD0[src.y][src.x + 1]),
                        min(sD0[src.y + 1][src.x], sD0[src.y + 1][src.x + 1]));
-        d1 = sanitizeDepth(d1);
         ivec2 dst1 = wg * 4 + lid;
         ivec2 m1Size = max(hizSize >> 1, ivec2(1));
         if (dst1.x < m1Size.x && dst1.y < m1Size.y) {
@@ -83,7 +91,6 @@ void main() {
         ivec2 src = lid * 2;
         float d2 = min(min(sD1[src.y][src.x], sD1[src.y][src.x + 1]),
                        min(sD1[src.y + 1][src.x], sD1[src.y + 1][src.x + 1]));
-        d2 = sanitizeDepth(d2);
         ivec2 dst2 = wg * 2 + lid;
         ivec2 m2Size = max(hizSize >> 2, ivec2(1));
         if (dst2.x < m2Size.x && dst2.y < m2Size.y) {
@@ -95,7 +102,6 @@ void main() {
 
     if (lid.x == 0 && lid.y == 0) {
         float d3 = min(min(sD2[0][0], sD2[0][1]), min(sD2[1][0], sD2[1][1]));
-        d3 = sanitizeDepth(d3);
         ivec2 m3Size = max(hizSize >> 3, ivec2(1));
         if (wg.x < m3Size.x && wg.y < m3Size.y) {
             imageStore(outMip3, wg, vec4(d3));

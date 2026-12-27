@@ -362,6 +362,7 @@ public class DirectLightManager {
         if (paramsBuf == null || gbuffer == null || shadowMap == null || voxelWorld == null) {
             return;
         }
+        SharedDummyResources.ensureCleared(cmd);
         int gx = HybridResourceUtil.divUp(this.width, 8);
         int gy = HybridResourceUtil.divUp(this.height, 8);
 
@@ -377,12 +378,12 @@ public class DirectLightManager {
         this.dOutResStateCurrDesc.setImage(this.resState[this.currPing]);
         this.dOutResStatsCurrDesc.setImage(this.resStats[this.currPing]);
         this.dOutPrevDistDesc.setImage(this.distHistory[this.currPing]);
-        this.dBeerShadowDesc.setImage(beerShadowMap != null ? beerShadowMap : shadowMap.getDepthImage());
+        this.dBeerShadowDesc.setImage(beerShadowMap != null ? beerShadowMap : SharedDummyResources.getWhite2D());
         this.dOutSunDesc.setImage(this.sunIrradiance);
         this.dVoxelAlbedoDesc.setImage(voxelWorld.getVoxelAlbedoEmit());
         this.dColoredShadowDesc.setImage(shadowMap.getColoredShadowImage());
         this.dShadowFarDesc.setImage(shadowMap.getFarDepthImage() != null ? shadowMap.getFarDepthImage() : shadowMap.getDepthImage());
-        this.dDynLightsDesc.setBuffer(dynLightsBuf != null ? dynLightsBuf : paramsBuf);
+        this.dDynLightsDesc.setBuffer(dynLightsBuf != null ? dynLightsBuf : SharedDummyResources.getZeroBuffer());
         if (this.dTlasDesc != null) {
             long tlasHandle = rtManager != null ? rtManager.getCurrentTlasHandle(frameIndex) : VK_NULL_HANDLE;
             long tlasGen = rtManager != null ? rtManager.getCurrentTlasGeneration(frameIndex) : 0L;

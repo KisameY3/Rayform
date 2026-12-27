@@ -10,7 +10,6 @@ import net.vulkanmod.vulkan.framebuffer.MrtGbuffer;
 import net.vulkanmod.vulkan.hybrid.atmosphere.AtmosphereManager;
 import net.vulkanmod.vulkan.hybrid.rt.RtAccelerationManager;
 import net.vulkanmod.vulkan.hybrid.rt.SharcRadianceCache;
-import net.vulkanmod.vulkan.memory.MemoryTypes;
 import net.vulkanmod.vulkan.memory.buffer.StorageBuffer;
 import net.vulkanmod.vulkan.shader.ComputePipeline;
 import net.vulkanmod.vulkan.shader.descriptor.AccelerationStructureDescriptor;
@@ -20,14 +19,11 @@ import net.vulkanmod.vulkan.texture.VulkanImage;
 import org.joml.Matrix4f;
 import org.joml.Vector3f;
 import org.lwjgl.system.MemoryStack;
-import org.lwjgl.vulkan.VkBufferMemoryBarrier2KHR;
 import org.lwjgl.vulkan.VkCommandBuffer;
-import org.lwjgl.vulkan.VkDependencyInfoKHR;
 
 import java.util.Map;
 
 import static org.lwjgl.system.MemoryStack.stackPush;
-import static org.lwjgl.vulkan.KHRSynchronization2.*;
 import static org.lwjgl.vulkan.VK10.*;
 
 /**
@@ -111,9 +107,6 @@ public class GiManager {
 
     private final VulkanImage[] prefilterReadBatch = new VulkanImage[1];
     private final VulkanImage[] prefilterWriteBatch = new VulkanImage[1];
-
-    private StorageBuffer dummyAtmoParams;
-    private boolean dummyAtmoParamsCleared = false;
 
     private int frameCounter = 0;
     private boolean hasIrcHistory = false;
@@ -433,11 +426,12 @@ public class GiManager {
         if (paramsBuf == null || shadowMap == null || voxelWorld == null || lightGrid == null) {
             return;
         }
-        StorageBuffer atmoBuf = resolveAtmoParams(cmd, atmosphereManager, frameIndex);
+        SharedDummyResources.ensureCleared(cmd);
+        StorageBuffer atmoBuf = resolveAtmoParams(atmosphereManager, frameIndex);
         VulkanImage bsmImg = beerShadowMap != null ? beerShadowMap
                 : (atmosphereManager != null && atmosphereManager.getDummyWhiteBsm() != null
                         ? atmosphereManager.getDummyWhiteBsm()
-                        : shadowMap.getDepthImage());
+                        : SharedDummyResources.getWhite2D());
         this.iParamsDesc.setBuffer(paramsBuf);
         this.iLightsDesc.setBuffer(lightGrid.getActiveEmissiveLightsBuffer(frameIndex));
         this.iLightGridDesc.setBuffer(lightGrid.getLightGridBuffer());
@@ -446,10 +440,10 @@ public class GiManager {
         this.iVoxelMaskDesc.setImage(voxelWorld.getVoxelSupermask());
         this.iShadowDesc.setImage(shadowMap.getDepthImage());
         this.iIoIrcDesc.setImage(this.ircVolume);
-        this.iSkyCloudEnvDesc.setImage(skyCloudEnvLUT != null ? skyCloudEnvLUT : shadowMap.getDepthImage());
+        this.iSkyCloudEnvDesc.setImage(skyCloudEnvLUT != null ? skyCloudEnvLUT : SharedDummyResources.getBlack2D());
         this.iBeerShadowDesc.setImage(bsmImg);
         this.iAtmoParamsDesc.setBuffer(atmoBuf);
-        this.iDynLightsDesc.setBuffer(dynLightsBuf != null ? dynLightsBuf : atmoBuf);
+        this.iDynLightsDesc.setBuffer(dynLightsBuf != null ? dynLightsBuf : SharedDummyResources.getZeroBuffer());
         if (this.iTlasDesc != null) {
             long tlasHandle = rtManager != null ? rtManager.getCurrentTlasHandle(frameIndex) : VK_NULL_HANDLE;
             long tlasGen = rtManager != null ? rtManager.getCurrentTlasGeneration(frameIndex) : 0L;
@@ -457,11 +451,11 @@ public class GiManager {
         }
         if (this.iSectionMetaDesc != null) {
             StorageBuffer metaBuf = rtManager != null ? rtManager.getSectionVertexMetaBuffer(frameIndex) : null;
-            this.iSectionMetaDesc.setBuffer(metaBuf != null ? metaBuf : lightGrid.getLightGridBuffer());
+            this.iSectionMetaDesc.setBuffer(metaBuf != null ? metaBuf : SharedDummyResources.getZeroBuffer());
         }
 
         int ircGz = this.pendingIrcFullSweep ? (IRC_DIM / 4) : (IRC_DIM / 16);
-        this.ircPipeline.dispatch(cmd, frameIndex, IRC_DIM / 8, IRC_DIM / 8, ircGz);
+        this.ircPipeline.dispatch(cmd, frameIndex, IRC_DIM / 4, IRC_DIM / 4, ircGz);
     }
 
     /**
@@ -527,11 +521,12 @@ public class GiManager {
         if (paramsBuf == null || preBuf == null || gbuffer == null || shadowMap == null || voxelWorld == null || lightGrid == null) {
             return;
         }
-        StorageBuffer atmoBuf = resolveAtmoParams(cmd, atmosphereManager, frameIndex);
+        SharedDummyResources.ensureCleared(cmd);
+        StorageBuffer atmoBuf = resolveAtmoParams(atmosphereManager, frameIndex);
         VulkanImage bsmImg = beerShadowMap != null ? beerShadowMap
                 : (atmosphereManager != null && atmosphereManager.getDummyWhiteBsm() != null
                         ? atmosphereManager.getDummyWhiteBsm()
-                        : shadowMap.getDepthImage());
+                        : SharedDummyResources.getWhite2D());
 
         GpuPassProfiler.beginCurrentPass(GpuPassProfiler.Pass.DIFFUSE_GI);
         Renderer.pushDebugSection("Hybrid_DiffuseGI");
@@ -551,10 +546,10 @@ public class GiManager {
         this.gVoxelMaskDesc.setImage(voxelWorld.getVoxelSupermask());
         this.gIrcDesc.setImage(this.ircVolume);
         this.gOutGiDesc.setImage(this.giDiffuseHalf);
-        this.gSkyCloudEnvDesc.setImage(skyCloudEnvLUT != null ? skyCloudEnvLUT : shadowMap.getDepthImage());
+        this.gSkyCloudEnvDesc.setImage(skyCloudEnvLUT != null ? skyCloudEnvLUT : SharedDummyResources.getBlack2D());
         this.gBeerShadowDesc.setImage(bsmImg);
         this.gAtmoParamsDesc.setBuffer(atmoBuf);
-        this.gDynLightsDesc.setBuffer(dynLightsBuf != null ? dynLightsBuf : atmoBuf);
+        this.gDynLightsDesc.setBuffer(dynLightsBuf != null ? dynLightsBuf : SharedDummyResources.getZeroBuffer());
         if (this.gTlasDesc != null) {
             long tlasHandle = rtManager != null ? rtManager.getCurrentTlasHandle(frameIndex) : VK_NULL_HANDLE;
             long tlasGen = rtManager != null ? rtManager.getCurrentTlasGeneration(frameIndex) : 0L;
@@ -562,7 +557,7 @@ public class GiManager {
         }
         if (this.gSectionMetaDesc != null) {
             StorageBuffer metaBuf = rtManager != null ? rtManager.getSectionVertexMetaBuffer(frameIndex) : null;
-            this.gSectionMetaDesc.setBuffer(metaBuf != null ? metaBuf : lightGrid.getLightGridBuffer());
+            this.gSectionMetaDesc.setBuffer(metaBuf != null ? metaBuf : SharedDummyResources.getZeroBuffer());
         }
         if (this.gBlockAtlasDesc != null) {
             VulkanImage atlasImg = null;
@@ -576,9 +571,11 @@ public class GiManager {
             }
             this.gBlockAtlasDesc.setImage(atlasImg != null ? atlasImg : gbuffer.getAlbedo());
         }
-        if (this.gSharcKeysDesc != null && this.gSharcResolvedDesc != null && sharcCache != null) {
-            this.gSharcKeysDesc.setBuffer(sharcCache.getKeysBufferForRead());
-            this.gSharcResolvedDesc.setBuffer(sharcCache.getResolvedBufferForRead());
+        if (this.gSharcKeysDesc != null && this.gSharcResolvedDesc != null) {
+            StorageBuffer sharcKeys = sharcCache != null ? sharcCache.getKeysBufferForRead() : null;
+            StorageBuffer sharcResolved = sharcCache != null ? sharcCache.getResolvedBufferForRead() : null;
+            this.gSharcKeysDesc.setBuffer(sharcKeys != null ? sharcKeys : SharedDummyResources.getZeroBuffer());
+            this.gSharcResolvedDesc.setBuffer(sharcResolved != null ? sharcResolved : SharedDummyResources.getZeroBuffer());
         }
 
         int giGx = HybridResourceUtil.divUp(this.giWidth, 8);
@@ -656,11 +653,11 @@ public class GiManager {
                         (float) (camY - lightGrid.getGridOriginBlockY()),
                         (float) (camZ - lightGrid.getGridOriginBlockZ()),
                         (float) lightGrid.getActiveLightCount())
-                // offset 256: worldPhase (mod-64 world coords for ripple locking; w = dimMode + nightVisionScale * 0.5)
+                // offset 256: worldPhase (xyz unused; w = dimMode + nightVisionScale * 0.5)
                 .putVec4(
-                        (float) (camX - Math.floor(camX / 64.0) * 64.0),
-                        (float) (camY - Math.floor(camY / 64.0) * 64.0),
-                        (float) (camZ - Math.floor(camZ / 64.0) * 64.0),
+                        0.0f,
+                        0.0f,
+                        0.0f,
                         (float) dimMode + Math.clamp(nightVisionScale, 0.0f, 1.0f) * 0.5f)
                 // offset 272: voxelOriginMod + frameCounter
                 .putIVec4(
@@ -703,42 +700,14 @@ public class GiManager {
         }
     }
 
-    private StorageBuffer resolveAtmoParams(VkCommandBuffer cmd, AtmosphereManager atmosphereManager, int frameIndex) {
+    private static StorageBuffer resolveAtmoParams(AtmosphereManager atmosphereManager, int frameIndex) {
         if (atmosphereManager != null) {
             StorageBuffer buf = atmosphereManager.getParamsBuffer(frameIndex);
             if (buf != null) {
                 return buf;
             }
         }
-        if (this.dummyAtmoParams == null) {
-            this.dummyAtmoParams = new StorageBuffer(
-                    "Hybrid GiDummyAtmoParams", AtmosphereManager.PARAMS_BYTES,
-                    VK_BUFFER_USAGE_TRANSFER_DST_BIT, MemoryTypes.GPU_MEM);
-            this.dummyAtmoParamsCleared = false;
-        }
-        if (!this.dummyAtmoParamsCleared && cmd != null) {
-            vkCmdFillBuffer(cmd, this.dummyAtmoParams.getId(), 0L, VK_WHOLE_SIZE, 0);
-            try (MemoryStack stack = stackPush()) {
-                VkBufferMemoryBarrier2KHR.Buffer b = VkBufferMemoryBarrier2KHR.calloc(1, stack);
-                b.get(0)
-                        .sType(VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2_KHR)
-                        .srcStageMask(VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR)
-                        .srcAccessMask(VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR)
-                        .dstStageMask(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR)
-                        .dstAccessMask(VK_ACCESS_2_SHADER_READ_BIT_KHR)
-                        .srcQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED)
-                        .dstQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED)
-                        .buffer(this.dummyAtmoParams.getId())
-                        .offset(0L)
-                        .size(VK_WHOLE_SIZE);
-                VkDependencyInfoKHR dep = VkDependencyInfoKHR.calloc(stack)
-                        .sType(VK_STRUCTURE_TYPE_DEPENDENCY_INFO_KHR)
-                        .pBufferMemoryBarriers(b);
-                vkCmdPipelineBarrier2KHR(cmd, dep);
-            }
-            this.dummyAtmoParamsCleared = true;
-        }
-        return this.dummyAtmoParams;
+        return SharedDummyResources.getZeroBuffer();
     }
 
     public void cleanUp() {
@@ -748,11 +717,6 @@ public class GiManager {
         freeParamsBuffers();
         freeScreenTargets();
         this.ircVolume = HybridResourceUtil.freeImage(this.ircVolume);
-        if (this.dummyAtmoParams != null) {
-            this.dummyAtmoParams.scheduleFree();
-            this.dummyAtmoParams = null;
-        }
-        this.dummyAtmoParamsCleared = false;
     }
 
     public VulkanImage getGiDiffuseHalf() {

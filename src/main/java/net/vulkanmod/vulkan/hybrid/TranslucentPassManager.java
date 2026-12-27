@@ -39,8 +39,11 @@ import org.lwjgl.opengl.GL11;
 import org.lwjgl.system.MemoryStack;
 import org.lwjgl.system.MemoryUtil;
 import org.lwjgl.vulkan.KHRDynamicRendering;
+import org.lwjgl.vulkan.VK12;
 import org.lwjgl.vulkan.VkCommandBuffer;
+import org.lwjgl.vulkan.VkDependencyInfo;
 import org.lwjgl.vulkan.VkImageCopy;
+import org.lwjgl.vulkan.VkImageMemoryBarrier2;
 import org.lwjgl.vulkan.VkRect2D;
 import org.lwjgl.vulkan.VkRenderingAttachmentInfo;
 import org.lwjgl.vulkan.VkRenderingInfo;
@@ -75,7 +78,7 @@ public class TranslucentPassManager {
     private float cloudShadowHalfExtent = 0.0f;
     private boolean cloudShadowActive = false;
     private final float[] envFogRgbScratch = new float[3];
-    private final VulkanImage[] sampledBarrierBatch = new VulkanImage[13];
+    private final VulkanImage[] sampledBarrierBatch = new VulkanImage[12];
     private FrameLightingContext frameContext;
 
     private int width;
@@ -175,10 +178,9 @@ public class TranslucentPassManager {
                 .addImageDescriptor(13, "usampler3D", "VoxelOccupancy", 8)
                 .addImageDescriptor(14, "sampler2D", "BlockFogHalf", 9)
                 .addImageDescriptor(15, "sampler3D", "VoxelAlbedoEmit", 10)
-                .addImageDescriptor(16, "sampler3D", "BlockFogVolume", 11)
-                .addImageDescriptor(20, "sampler2D", "SkyCloudEnvLUT", 12)
-                .addImageDescriptor(21, "sampler3D", "AerialPerspectiveLUT", 13)
-                .addImageDescriptor(22, "sampler2D", "BeerShadowMap", 14)
+                .addImageDescriptor(20, "sampler2D", "SkyCloudEnvLUT", 11)
+                .addImageDescriptor(21, "sampler3D", "AerialPerspectiveLUT", 12)
+                .addImageDescriptor(22, "sampler2D", "BeerShadowMap", 13)
                 .build();
 
         this.lightsDesc = new StorageBufferDescriptor(9, "EmissiveLightsBuf", VK_SHADER_STAGE_FRAGMENT_BIT);
@@ -395,20 +397,24 @@ public class TranslucentPassManager {
         long prevAtlasSampler = atlasImg.getSampler();
 
         try (MemoryStack stack = stackPush()) {
-            // Transition sampled images before entering dynamic rendering (never inside vkCmdBeginRenderingKHR).
-            transitionSampledImagesBeforeRendering(stack, cmd, atlasImg, shadowMap, giManager, froxelAccum, blockFogHalf, blockFogVolume, voxelWorld, atmosphereManager, beerShadowMap);
+            // Ensure shared fallback dummy images are cleared and in SHADER_READ_ONLY_OPTIMAL outside the render pass.
+            SharedDummyResources.ensureCleared(cmd);
 
             // Single-pass dual-source blend (HDR rgb + reactive alpha in outHdrAdd.a).
-            // Snapshot opaque HDR once before rendering for water screen-space refraction.
-            copyImageToTarget(stack, cmd, hdrColor, this.hdrOpaqueBg);
+            // Batch 1 (pre-copy): transition sampled images (if needed) + hdrColor -> TRANSFER_SRC + hdrOpaqueBg -> TRANSFER_DST.
+            batchPreCopyBarriers(stack, cmd, atlasImg, shadowMap, giManager, froxelAccum, blockFogHalf,
+                    voxelWorld, atmosphereManager, beerShadowMap, hdrColor, this.hdrOpaqueBg);
 
-            transitionDepthForReadOnlyTest(stack, cmd, gbuffer.getDepth());
-            transitionColorForAttachment(stack, cmd, hdrColor);
+            // Snapshot opaque HDR once before rendering for water screen-space refraction.
+            copyImageCmd(stack, cmd, hdrColor, this.hdrOpaqueBg);
+
+            // Batch 2 (post-copy / pre-render): hdrOpaqueBg -> SHADER_READ_ONLY, gDepth -> DEPTH_STENCIL_READ_ONLY, hdrColor -> COLOR_ATTACHMENT.
+            batchPostCopyPreRenderBarriers(stack, cmd, this.hdrOpaqueBg, gbuffer.getDepth(), hdrColor);
 
             boolean prevDyn = renderer.isDynamicRenderingActive();
             beginHdrTranslucentRendering(stack, cmd, hdrColor, gbuffer.getDepth());
             try {
-                bindTranslucentTexturesAndSsbos(frameIndex, gbuffer, froxelAccum, blockFogHalf, blockFogVolume, voxelWorld, shadowMap, giManager, lightGrid, rtManager, rippleGridBuf, dynLightsBuf, atmosphereManager, beerShadowMap, atlasTexView, atlasImg);
+                bindTranslucentTexturesAndSsbos(frameIndex, gbuffer, froxelAccum, blockFogHalf, voxelWorld, shadowMap, giManager, lightGrid, rtManager, rippleGridBuf, dynLightsBuf, atmosphereManager, beerShadowMap, atlasTexView, atlasImg);
                 drawTranslucentGeometry(worldRenderer, camX, camY, camZ, modelView, projection);
             } finally {
                 try {
@@ -418,24 +424,8 @@ public class TranslucentPassManager {
                 }
             }
 
-            // Restore hdrColor and gDepth to SHADER_READ_ONLY_OPTIMAL for UpscalerManager / Bloom.
-            hdrColor.transitionLayout2(
-                    stack, cmd,
-                    VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT_KHR, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT_KHR,
-                    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR,
-                    VK_ACCESS_2_SHADER_READ_BIT_KHR,
-                    VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
-            );
-            gbuffer.getDepth().transitionLayout2(
-                    stack, cmd,
-                    VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT_KHR
-                            | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT_KHR
-                            | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR,
-                    VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT_KHR | VK_ACCESS_2_SHADER_READ_BIT_KHR,
-                    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR,
-                    VK_ACCESS_2_SHADER_READ_BIT_KHR,
-                    VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
-            );
+            // Batch 3 (post-render): restore hdrColor and gDepth to SHADER_READ_ONLY_OPTIMAL for UpscalerManager / Bloom.
+            batchPostRenderBarriers(stack, cmd, hdrColor, gbuffer.getDepth());
         } finally {
             atlasImg.setSampler(prevAtlasSampler);
             VRenderSystem.enableCull();
@@ -456,7 +446,6 @@ public class TranslucentPassManager {
             MrtGbuffer gbuffer,
             VulkanImage froxelAccum,
             VulkanImage blockFogHalf,
-            VulkanImage blockFogVolume,
             VoxelWorldManager voxelWorld,
             ShadowMap shadowMap,
             GiManager giManager,
@@ -471,8 +460,8 @@ public class TranslucentPassManager {
     ) {
         this.lightsDesc.setBuffer(lightGrid.getActiveEmissiveLightsBuffer(frameIndex));
         this.lightGridDesc.setBuffer(lightGrid.getLightGridBuffer());
-        this.rippleGridDesc.setBuffer(rippleGridBuf != null ? rippleGridBuf : lightGrid.getLightGridBuffer());
-        this.dynLightsDesc.setBuffer(dynLightsBuf != null ? dynLightsBuf : lightGrid.getLightGridBuffer());
+        this.rippleGridDesc.setBuffer(rippleGridBuf != null ? rippleGridBuf : SharedDummyResources.getZeroBuffer());
+        this.dynLightsDesc.setBuffer(dynLightsBuf != null ? dynLightsBuf : SharedDummyResources.getZeroBuffer());
         if (this.tlasDesc != null) {
             long tlasHandle = rtManager != null ? rtManager.getCurrentTlasHandle(frameIndex) : VK_NULL_HANDLE;
             long tlasGen = rtManager != null ? rtManager.getCurrentTlasGeneration(frameIndex) : 0L;
@@ -480,7 +469,7 @@ public class TranslucentPassManager {
         }
         if (this.sectionMetaDesc != null) {
             var metaBuf = rtManager != null ? rtManager.getSectionVertexMetaBuffer(frameIndex) : null;
-            this.sectionMetaDesc.setBuffer(metaBuf != null ? metaBuf : lightGrid.getLightGridBuffer());
+            this.sectionMetaDesc.setBuffer(metaBuf != null ? metaBuf : SharedDummyResources.getZeroBuffer());
         }
 
         if (this.translucentAtlasSampler == 0L) {
@@ -493,14 +482,14 @@ public class TranslucentPassManager {
         VTextureSelector.bindTexture(1, this.hdrOpaqueBg);
         VTextureSelector.bindTexture(2, gbuffer.getDepth());
         VTextureSelector.bindTexture(3, shadowMap.getDepthImage());
-        VTextureSelector.bindTexture(4, shadowMap.getColoredShadowImage());
+        VTextureSelector.bindTexture(4, shadowMap.getColoredShadowImage() != null
+                ? shadowMap.getColoredShadowImage()
+                : SharedDummyResources.getWhite2D());
         VTextureSelector.bindTexture(5, giManager.getIrcReadImage());
-        if (froxelAccum != null) {
-            VTextureSelector.bindTexture(6, froxelAccum);
-        }
+        VTextureSelector.bindTexture(6, froxelAccum != null ? froxelAccum : SharedDummyResources.getZero3D());
         VulkanImage skyView = (atmosphereManager != null && atmosphereManager.getSkyViewLUT() != null)
                 ? atmosphereManager.getSkyViewLUT()
-                : this.hdrOpaqueBg;
+                : SharedDummyResources.getBlack2D();
         VTextureSelector.bindTexture(7, skyView);
         if (voxelWorld != null && voxelWorld.getVoxelOccupancy() != null) {
             VTextureSelector.bindTexture(8, voxelWorld.getVoxelOccupancy());
@@ -508,26 +497,20 @@ public class TranslucentPassManager {
         if (voxelWorld != null && voxelWorld.getVoxelAlbedoEmit() != null) {
             VTextureSelector.bindTexture(10, voxelWorld.getVoxelAlbedoEmit());
         }
-        VTextureSelector.bindTexture(9, blockFogHalf != null ? blockFogHalf : this.hdrOpaqueBg);
-        VulkanImage bfVol = blockFogVolume != null ? blockFogVolume : froxelAccum;
-        if (bfVol != null) {
-            VTextureSelector.bindTexture(11, bfVol);
-        }
+        VTextureSelector.bindTexture(9, blockFogHalf != null ? blockFogHalf : SharedDummyResources.getBlack2D());
         VulkanImage skyEnv = (atmosphereManager != null && atmosphereManager.getSkyCloudEnvLUT() != null)
                 ? atmosphereManager.getSkyCloudEnvLUT()
-                : this.hdrOpaqueBg;
+                : SharedDummyResources.getBlack2D();
         VulkanImage aerialLut = (atmosphereManager != null && atmosphereManager.getAerialPerspectiveLUT() != null)
                 ? atmosphereManager.getAerialPerspectiveLUT()
-                : bfVol;
+                : SharedDummyResources.getZero3D();
         VulkanImage bsm = beerShadowMap != null ? beerShadowMap
                 : ((atmosphereManager != null && atmosphereManager.getDummyWhiteBsm() != null)
                         ? atmosphereManager.getDummyWhiteBsm()
-                        : this.hdrOpaqueBg);
-        VTextureSelector.bindTexture(12, skyEnv);
-        if (aerialLut != null) {
-            VTextureSelector.bindTexture(13, aerialLut);
-        }
-        VTextureSelector.bindTexture(14, bsm);
+                        : SharedDummyResources.getWhite2D());
+        VTextureSelector.bindTexture(11, skyEnv);
+        VTextureSelector.bindTexture(12, aerialLut);
+        VTextureSelector.bindTexture(13, bsm);
     }
 
     private void drawTranslucentGeometry(
@@ -616,12 +599,13 @@ public class TranslucentPassManager {
         }
     }
 
-    private void transitionSampledImagesBeforeRendering(
+    private void batchPreCopyBarriers(
             MemoryStack stack, VkCommandBuffer cmd,
             VulkanImage atlasImg, ShadowMap shadowMap, GiManager giManager,
-            VulkanImage froxelAccum, VulkanImage blockFogHalf, VulkanImage blockFogVolume,
+            VulkanImage froxelAccum, VulkanImage blockFogHalf,
             VoxelWorldManager voxelWorld,
-            AtmosphereManager atmosphereManager, VulkanImage beerShadowMap
+            AtmosphereManager atmosphereManager, VulkanImage beerShadowMap,
+            VulkanImage hdrColor, VulkanImage hdrOpaqueBg
     ) {
         VulkanImage[] batch = this.sampledBarrierBatch;
         batch[0] = atlasImg;
@@ -630,15 +614,260 @@ public class TranslucentPassManager {
         batch[3] = giManager != null ? giManager.getIrcReadImage() : null;
         batch[4] = froxelAccum;
         batch[5] = blockFogHalf;
-        batch[6] = blockFogVolume;
-        batch[7] = atmosphereManager != null ? atmosphereManager.getSkyViewLUT() : null;
-        batch[8] = voxelWorld != null ? voxelWorld.getVoxelOccupancy() : null;
-        batch[9] = voxelWorld != null ? voxelWorld.getVoxelAlbedoEmit() : null;
-        batch[10] = atmosphereManager != null ? atmosphereManager.getSkyCloudEnvLUT() : null;
-        batch[11] = atmosphereManager != null ? atmosphereManager.getAerialPerspectiveLUT() : null;
-        batch[12] = beerShadowMap != null ? beerShadowMap
+        batch[6] = atmosphereManager != null ? atmosphereManager.getSkyViewLUT() : null;
+        batch[7] = voxelWorld != null ? voxelWorld.getVoxelOccupancy() : null;
+        batch[8] = voxelWorld != null ? voxelWorld.getVoxelAlbedoEmit() : null;
+        batch[9] = atmosphereManager != null ? atmosphereManager.getSkyCloudEnvLUT() : null;
+        batch[10] = atmosphereManager != null ? atmosphereManager.getAerialPerspectiveLUT() : null;
+        batch[11] = beerShadowMap != null ? beerShadowMap
                 : (atmosphereManager != null ? atmosphereManager.getDummyWhiteBsm() : null);
-        VulkanImage.batchTransitionToShaderRead(stack, cmd, batch);
+
+        VkImageMemoryBarrier2.Buffer barriers = VkImageMemoryBarrier2.calloc(batch.length + 2, stack);
+        int count = 0;
+
+        for (VulkanImage img : batch) {
+            if (img == null) {
+                continue;
+            }
+            int oldLayout = img.getCurrentLayout();
+            if (oldLayout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+                continue;
+            }
+            fillImageBarrier2(
+                    barriers.get(count++), img,
+                    srcStageForSampledLayout(oldLayout), srcAccessForSampledLayout(oldLayout),
+                    VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR,
+                    VK_ACCESS_2_SHADER_READ_BIT_KHR,
+                    oldLayout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+            );
+            img.setCurrentLayout(VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        }
+
+        int srcLayout = hdrColor.getCurrentLayout();
+        if (srcLayout != VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL) {
+            long srcStage;
+            long srcAccess;
+            if (srcLayout == VK_IMAGE_LAYOUT_UNDEFINED) {
+                srcStage = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT_KHR;
+                srcAccess = 0L;
+            } else if (srcLayout == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL) {
+                srcStage = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT_KHR;
+                srcAccess = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT_KHR;
+            } else if (srcLayout == VK_IMAGE_LAYOUT_GENERAL) {
+                srcStage = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR;
+                srcAccess = VK_ACCESS_2_SHADER_WRITE_BIT_KHR;
+            } else {
+                srcStage = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR;
+                srcAccess = VK_ACCESS_2_SHADER_READ_BIT_KHR;
+            }
+            fillImageBarrier2(
+                    barriers.get(count++), hdrColor,
+                    srcStage, srcAccess,
+                    VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR, VK_ACCESS_2_TRANSFER_READ_BIT_KHR,
+                    srcLayout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL
+            );
+            hdrColor.setCurrentLayout(VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        }
+
+        int dstLayout = hdrOpaqueBg.getCurrentLayout();
+        long dstSrcStage = dstLayout == VK_IMAGE_LAYOUT_UNDEFINED
+                ? VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT_KHR
+                : VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR;
+        long dstSrcAccess = dstLayout == VK_IMAGE_LAYOUT_UNDEFINED ? 0L : VK_ACCESS_2_SHADER_READ_BIT_KHR;
+        fillImageBarrier2(
+                barriers.get(count++), hdrOpaqueBg,
+                dstSrcStage, dstSrcAccess,
+                VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR, VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR,
+                dstLayout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL
+        );
+        hdrOpaqueBg.setCurrentLayout(VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+
+        if (count > 0) {
+            barriers.limit(count);
+            VkDependencyInfo dep = VkDependencyInfo.calloc(stack);
+            dep.sType(VK_STRUCTURE_TYPE_DEPENDENCY_INFO_KHR);
+            dep.pImageMemoryBarriers(barriers);
+            vkCmdPipelineBarrier2KHR(cmd, dep);
+        }
+    }
+
+    private void copyImageCmd(MemoryStack stack, VkCommandBuffer cmd, VulkanImage src, VulkanImage dst) {
+        VkImageCopy.Buffer region = VkImageCopy.calloc(1, stack);
+        region.srcSubresource().aspectMask(VK_IMAGE_ASPECT_COLOR_BIT);
+        region.srcSubresource().layerCount(1);
+        region.dstSubresource().aspectMask(VK_IMAGE_ASPECT_COLOR_BIT);
+        region.dstSubresource().layerCount(1);
+        region.extent().set(this.width, this.height, 1);
+
+        vkCmdCopyImage(
+                cmd,
+                src.getId(), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                dst.getId(), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                region
+        );
+    }
+
+    private static void batchPostCopyPreRenderBarriers(
+            MemoryStack stack, VkCommandBuffer cmd,
+            VulkanImage hdrOpaqueBg, VulkanImage depth, VulkanImage hdrColor
+    ) {
+        VkImageMemoryBarrier2.Buffer barriers = VkImageMemoryBarrier2.calloc(3, stack);
+        int count = 0;
+
+        // 1. hdrOpaqueBg: TRANSFER_DST -> SHADER_READ_ONLY for fragment refraction reads
+        fillImageBarrier2(
+                barriers.get(count++), hdrOpaqueBg,
+                VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR, VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR,
+                VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR, VK_ACCESS_2_SHADER_READ_BIT_KHR,
+                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+        );
+        hdrOpaqueBg.setCurrentLayout(VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+
+        // 2. gDepth -> DEPTH_STENCIL_READ_ONLY_OPTIMAL for read-only depth test + fragment sampling
+        int depthCur = depth.getCurrentLayout();
+        if (depthCur != VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL) {
+            long depthSrcStage = depthCur == VK_IMAGE_LAYOUT_UNDEFINED
+                    ? VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT_KHR
+                    : (VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR);
+            long depthSrcAccess = depthCur == VK_IMAGE_LAYOUT_UNDEFINED ? 0L : VK_ACCESS_2_SHADER_READ_BIT_KHR;
+            fillImageBarrier2(
+                    barriers.get(count++), depth,
+                    depthSrcStage, depthSrcAccess,
+                    VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT_KHR
+                            | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT_KHR
+                            | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR,
+                    VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT_KHR | VK_ACCESS_2_SHADER_READ_BIT_KHR,
+                    depthCur, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL
+            );
+            depth.setCurrentLayout(VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL);
+        }
+
+        // 3. hdrColor: TRANSFER_SRC -> COLOR_ATTACHMENT_OPTIMAL
+        int colorCur = hdrColor.getCurrentLayout();
+        if (colorCur != VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL) {
+            long colorSrcStage;
+            long colorSrcAccess;
+            if (colorCur == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL) {
+                colorSrcStage = VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR;
+                colorSrcAccess = VK_ACCESS_2_TRANSFER_READ_BIT_KHR;
+            } else if (colorCur == VK_IMAGE_LAYOUT_GENERAL) {
+                colorSrcStage = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR;
+                colorSrcAccess = VK_ACCESS_2_SHADER_WRITE_BIT_KHR;
+            } else {
+                colorSrcStage = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR;
+                colorSrcAccess = VK_ACCESS_2_SHADER_READ_BIT_KHR;
+            }
+            fillImageBarrier2(
+                    barriers.get(count++), hdrColor,
+                    colorSrcStage, colorSrcAccess,
+                    VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT_KHR,
+                    VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT_KHR | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT_KHR,
+                    colorCur, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
+            );
+            hdrColor.setCurrentLayout(VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+        }
+
+        if (count > 0) {
+            barriers.limit(count);
+            VkDependencyInfo dep = VkDependencyInfo.calloc(stack);
+            dep.sType(VK_STRUCTURE_TYPE_DEPENDENCY_INFO_KHR);
+            dep.pImageMemoryBarriers(barriers);
+            vkCmdPipelineBarrier2KHR(cmd, dep);
+        }
+    }
+
+    private static void batchPostRenderBarriers(
+            MemoryStack stack, VkCommandBuffer cmd,
+            VulkanImage hdrColor, VulkanImage depth
+    ) {
+        VkImageMemoryBarrier2.Buffer barriers = VkImageMemoryBarrier2.calloc(2, stack);
+        fillImageBarrier2(
+                barriers.get(0), hdrColor,
+                VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT_KHR, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT_KHR,
+                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR,
+                VK_ACCESS_2_SHADER_READ_BIT_KHR,
+                VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+        );
+        hdrColor.setCurrentLayout(VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+
+        fillImageBarrier2(
+                barriers.get(1), depth,
+                VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT_KHR
+                        | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT_KHR
+                        | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR,
+                VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT_KHR | VK_ACCESS_2_SHADER_READ_BIT_KHR,
+                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR,
+                VK_ACCESS_2_SHADER_READ_BIT_KHR,
+                VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+        );
+        depth.setCurrentLayout(VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+
+        VkDependencyInfo dep = VkDependencyInfo.calloc(stack);
+        dep.sType(VK_STRUCTURE_TYPE_DEPENDENCY_INFO_KHR);
+        dep.pImageMemoryBarriers(barriers);
+        vkCmdPipelineBarrier2KHR(cmd, dep);
+    }
+
+    private static void fillImageBarrier2(
+            VkImageMemoryBarrier2 barrier, VulkanImage img,
+            long srcStage, long srcAccess,
+            long dstStage, long dstAccess,
+            int oldLayout, int newLayout
+    ) {
+        barrier.sType(VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2_KHR);
+        barrier.srcStageMask(srcStage);
+        barrier.srcAccessMask(srcAccess);
+        barrier.dstStageMask(dstStage);
+        barrier.dstAccessMask(dstAccess);
+        barrier.oldLayout(oldLayout);
+        barrier.newLayout(newLayout);
+        barrier.srcQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED);
+        barrier.dstQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED);
+        barrier.image(img.getId());
+        barrier.subresourceRange().aspectMask(img.aspect);
+        barrier.subresourceRange().baseMipLevel(0);
+        barrier.subresourceRange().levelCount(VK_REMAINING_MIP_LEVELS);
+        barrier.subresourceRange().baseArrayLayer(0);
+        barrier.subresourceRange().layerCount(VK_REMAINING_ARRAY_LAYERS);
+    }
+
+    private static long srcStageForSampledLayout(int oldLayout) {
+        return switch (oldLayout) {
+            case VK_IMAGE_LAYOUT_UNDEFINED -> VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT_KHR;
+            case VK_IMAGE_LAYOUT_GENERAL ->
+                    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR | VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR;
+            case VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL ->
+                    VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR;
+            case VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL ->
+                    VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT_KHR;
+            case VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL ->
+                    VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT_KHR | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT_KHR;
+            case VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL, VK12.VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL ->
+                    VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT_KHR
+                            | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT_KHR
+                            | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR
+                            | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR;
+            default -> VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT_KHR;
+        };
+    }
+
+    private static long srcAccessForSampledLayout(int oldLayout) {
+        return switch (oldLayout) {
+            case VK_IMAGE_LAYOUT_UNDEFINED,
+                 VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                 VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL,
+                 VK12.VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL,
+                 VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL -> 0L;
+            case VK_IMAGE_LAYOUT_GENERAL ->
+                    VK_ACCESS_2_SHADER_WRITE_BIT_KHR | VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR;
+            case VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL ->
+                    VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR;
+            case VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL ->
+                    VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT_KHR;
+            case VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL ->
+                    VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT_KHR;
+            default -> VK_ACCESS_2_MEMORY_WRITE_BIT_KHR;
+        };
     }
 
     private static void putVec4(MappedBuffer buf, float x, float y, float z, float w) {
@@ -757,115 +986,6 @@ public class TranslucentPassManager {
                 this.cloudShadowOriginZ,
                 this.cloudShadowHalfExtent,
                 this.cloudShadowActive ? 1.0f : 0.0f);
-    }
-
-    private void copyImageToTarget(MemoryStack stack, VkCommandBuffer cmd, VulkanImage src, VulkanImage dst) {
-        int srcLayout = src.getCurrentLayout();
-        if (srcLayout != VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL) {
-            long srcStage;
-            long srcAccess;
-            if (srcLayout == VK_IMAGE_LAYOUT_UNDEFINED) {
-                srcStage = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT_KHR;
-                srcAccess = 0L;
-            } else if (srcLayout == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL) {
-                srcStage = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT_KHR;
-                srcAccess = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT_KHR;
-            } else if (srcLayout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
-                srcStage = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR;
-                srcAccess = VK_ACCESS_2_SHADER_READ_BIT_KHR;
-            } else if (srcLayout == VK_IMAGE_LAYOUT_GENERAL) {
-                srcStage = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR;
-                srcAccess = VK_ACCESS_2_SHADER_WRITE_BIT_KHR;
-            } else {
-                srcStage = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR;
-                srcAccess = VK_ACCESS_2_SHADER_READ_BIT_KHR;
-            }
-            src.transitionLayout2(
-                    stack, cmd,
-                    srcStage, srcAccess,
-                    VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR, VK_ACCESS_2_TRANSFER_READ_BIT_KHR,
-                    srcLayout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL
-            );
-        }
-
-        int dstLayout = dst.getCurrentLayout();
-        long dstSrcStage = dstLayout == VK_IMAGE_LAYOUT_UNDEFINED
-                ? VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT_KHR
-                : VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR;
-        long dstSrcAccess = dstLayout == VK_IMAGE_LAYOUT_UNDEFINED ? 0L : VK_ACCESS_2_SHADER_READ_BIT_KHR;
-        dst.transitionLayout2(
-                stack, cmd,
-                dstSrcStage, dstSrcAccess,
-                VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR, VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR,
-                dstLayout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL
-        );
-
-        VkImageCopy.Buffer region = VkImageCopy.calloc(1, stack);
-        region.srcSubresource().aspectMask(VK_IMAGE_ASPECT_COLOR_BIT);
-        region.srcSubresource().layerCount(1);
-        region.dstSubresource().aspectMask(VK_IMAGE_ASPECT_COLOR_BIT);
-        region.dstSubresource().layerCount(1);
-        region.extent().set(this.width, this.height, 1);
-
-        vkCmdCopyImage(
-                cmd,
-                src.getId(), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                dst.getId(), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                region
-        );
-
-        dst.transitionLayout2(
-                stack, cmd,
-                VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR, VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR,
-                VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR, VK_ACCESS_2_SHADER_READ_BIT_KHR,
-                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
-        );
-    }
-
-    private static void transitionColorForAttachment(MemoryStack stack, VkCommandBuffer cmd, VulkanImage img) {
-        int cur = img.getCurrentLayout();
-        if (cur == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL) {
-            return;
-        }
-        long srcStage;
-        long srcAccess;
-        if (cur == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL) {
-            srcStage = VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR;
-            srcAccess = VK_ACCESS_2_TRANSFER_READ_BIT_KHR;
-        } else if (cur == VK_IMAGE_LAYOUT_GENERAL) {
-            srcStage = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR;
-            srcAccess = VK_ACCESS_2_SHADER_WRITE_BIT_KHR;
-        } else {
-            srcStage = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR;
-            srcAccess = VK_ACCESS_2_SHADER_READ_BIT_KHR;
-        }
-        img.transitionLayout2(
-                stack, cmd,
-                srcStage, srcAccess,
-                VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT_KHR,
-                VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT_KHR | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT_KHR,
-                cur, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
-        );
-    }
-
-    private static void transitionDepthForReadOnlyTest(MemoryStack stack, VkCommandBuffer cmd, VulkanImage depth) {
-        int cur = depth.getCurrentLayout();
-        if (cur == VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL) {
-            return;
-        }
-        long srcStage = cur == VK_IMAGE_LAYOUT_UNDEFINED
-                ? VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT_KHR
-                : (VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR);
-        long srcAccess = cur == VK_IMAGE_LAYOUT_UNDEFINED ? 0L : VK_ACCESS_2_SHADER_READ_BIT_KHR;
-        depth.transitionLayout2(
-                stack, cmd,
-                srcStage, srcAccess,
-                VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT_KHR
-                        | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT_KHR
-                        | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR,
-                VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT_KHR | VK_ACCESS_2_SHADER_READ_BIT_KHR,
-                cur, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL
-        );
     }
 
     private void freeTargets() {

@@ -26,6 +26,7 @@
 #include <iostream>
 #include <memory>
 #include <mutex>
+#include <shared_mutex>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -280,7 +281,7 @@ void emitExtensionName(const char *extName, void *user) {
     }
 }
 
-std::mutex g_contextMutex;
+std::shared_mutex g_contextMutex;
 // Intentionally heap-allocated for process lifetime so __cxa_finalize never destroys
 // UpscalerContext / calls vkDeviceWaitIdle against an already-destroyed VkDevice.
 auto *g_contexts = new std::unordered_map<jlong, std::shared_ptr<UpscalerContext>>();
@@ -290,14 +291,14 @@ std::shared_ptr<UpscalerContext> findContext(jlong handle) {
     if (handle == 0) {
         return nullptr;
     }
-    std::lock_guard<std::mutex> lock(g_contextMutex);
+    std::shared_lock<std::shared_mutex> lock(g_contextMutex);
     auto it = g_contexts->find(handle);
     return it != g_contexts->end() ? it->second : nullptr;
 }
 
 jlong registerContext(std::shared_ptr<UpscalerContext> ctx) {
     const jlong handle = g_nextHandle.fetch_add(1, std::memory_order_relaxed);
-    std::lock_guard<std::mutex> lock(g_contextMutex);
+    std::unique_lock<std::shared_mutex> lock(g_contextMutex);
     (*g_contexts)[handle] = std::move(ctx);
     return handle;
 }
@@ -509,7 +510,7 @@ Java_net_vulkanmod_vulkan_hybrid_NativeUpscaler_nGetActiveInfo(JNIEnv *env, jcla
         }
         std::string infoCopy;
         {
-            std::lock_guard<std::mutex> lock(g_contextMutex);
+            std::shared_lock<std::shared_mutex> lock(g_contextMutex);
             auto it = g_contexts->find(handle);
             if (it != g_contexts->end() && it->second) {
                 infoCopy = it->second->info;
@@ -689,7 +690,7 @@ Java_net_vulkanmod_vulkan_hybrid_NativeUpscaler_nResizeContext(
                 ctx->dlssApi->get_info(ctx->dlssHandle, infoBuf, sizeof(infoBuf));
                 infoBuf[sizeof(infoBuf) - 1] = '\0';
                 if (infoBuf[0] != '\0') {
-                    std::lock_guard<std::mutex> lock(g_contextMutex);
+                    std::unique_lock<std::shared_mutex> lock(g_contextMutex);
                     ctx->info = infoBuf;
                 }
                 return JNI_TRUE;
@@ -719,7 +720,7 @@ Java_net_vulkanmod_vulkan_hybrid_NativeUpscaler_nDestroyContext(JNIEnv *, jclass
         }
         std::shared_ptr<UpscalerContext> ctx;
         {
-            std::lock_guard<std::mutex> lock(g_contextMutex);
+            std::unique_lock<std::shared_mutex> lock(g_contextMutex);
             auto it = g_contexts->find(handle);
             if (it == g_contexts->end()) {
                 return;

@@ -44,7 +44,7 @@ void main() {
         vec3 merged = sanitizeRgb(mix(prev.rgb, newRad, alpha), 60000.0);
         sharcResolved[idx] = vec4(merged, min(prevConf + 1.0, 64.0));
     } else {
-        float nextConf = prev.a * 0.96 - 0.08;
+        float nextConf = prev.a * 0.98 - 0.02;
         if (nextConf <= 0.0) {
             sharcKeys[idx] = uvec2(0u);
             sharcResolved[idx] = vec4(0.0);

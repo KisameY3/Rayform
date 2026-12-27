@@ -13,6 +13,7 @@ import net.vulkanmod.vulkan.hybrid.LightGridManager;
 import net.vulkanmod.vulkan.hybrid.ParamWriter;
 import net.vulkanmod.vulkan.hybrid.PerFrameParamBuffer;
 import net.vulkanmod.vulkan.hybrid.ShadowMap;
+import net.vulkanmod.vulkan.hybrid.SharedDummyResources;
 import net.vulkanmod.vulkan.hybrid.VoxelWorldManager;
 import net.vulkanmod.vulkan.hybrid.atmosphere.AtmosphereManager;
 import net.vulkanmod.vulkan.memory.MemoryTypes;
@@ -25,11 +26,15 @@ import net.vulkanmod.vulkan.texture.VulkanImage;
 import org.joml.Matrix4f;
 import org.joml.Vector3f;
 import org.lwjgl.system.MemoryStack;
+import org.lwjgl.vulkan.VkBufferMemoryBarrier2;
+import org.lwjgl.vulkan.VkBufferMemoryBarrier2KHR;
 import org.lwjgl.vulkan.VkCommandBuffer;
+import org.lwjgl.vulkan.VkDependencyInfoKHR;
 
 import java.util.Map;
 
 import static org.lwjgl.system.MemoryStack.stackPush;
+import static org.lwjgl.vulkan.KHRSynchronization2.*;
 import static org.lwjgl.vulkan.VK10.*;
 
 /**
@@ -55,12 +60,6 @@ public final class SharcRadianceCache {
     private static final long KEYS_BYTES = (long) CAPACITY * 8L;      // 2 MB
     private static final long ACCUM_BYTES = (long) CAPACITY * 16L;    // 4 MB
     private static final long RESOLVED_BYTES = (long) CAPACITY * 16L; // 4 MB
-    private static final long DUMMY_BYTES = 16L;
-
-    private StorageBuffer dummyKeysBuffer;
-    private StorageBuffer dummyResolvedBuffer;
-    private StorageBuffer dummyAtmoParamsBuffer;
-    private boolean dummyCleared = false;
 
     private StorageBuffer keysBuffer;
     private StorageBuffer accumBuffer;
@@ -112,14 +111,6 @@ public final class SharcRadianceCache {
         if (this.framesNum <= 0) {
             return;
         }
-
-        this.dummyKeysBuffer = new StorageBuffer(
-                "Hybrid SharcDummyKeys", DUMMY_BYTES, VK_BUFFER_USAGE_TRANSFER_DST_BIT, MemoryTypes.GPU_MEM);
-        this.dummyResolvedBuffer = new StorageBuffer(
-                "Hybrid SharcDummyResolved", DUMMY_BYTES, VK_BUFFER_USAGE_TRANSFER_DST_BIT, MemoryTypes.GPU_MEM);
-        this.dummyAtmoParamsBuffer = new StorageBuffer(
-                "Hybrid SharcDummyAtmoParams", AtmosphereManager.PARAMS_BYTES, VK_BUFFER_USAGE_TRANSFER_DST_BIT, MemoryTypes.GPU_MEM);
-        this.dummyCleared = false;
 
         this.paramsBuffers = new PerFrameParamBuffer("Hybrid SharcParams", PARAMS_BYTES, this.framesNum);
         initDescriptors();
@@ -288,37 +279,26 @@ public final class SharcRadianceCache {
         if (cmd == null) {
             return;
         }
-        boolean clearDummy = !this.dummyCleared
-                && this.dummyKeysBuffer != null && this.dummyResolvedBuffer != null
-                && this.dummyAtmoParamsBuffer != null;
+        SharedDummyResources.ensureCleared(cmd);
         boolean clearActive = this.active && this.pendingClear
                 && this.keysBuffer != null && this.accumBuffer != null && this.resolvedBuffer != null;
-        if (clearDummy || clearActive) {
+        if (clearActive) {
             try (MemoryStack stack = stackPush()) {
-                if (clearActive) {
-                    RtBufferUtil.barrierComputeToTransferWrite(stack, cmd);
-                }
-                if (clearDummy) {
-                    vkCmdFillBuffer(cmd, this.dummyKeysBuffer.getId(), 0L, VK_WHOLE_SIZE, 0);
-                    vkCmdFillBuffer(cmd, this.dummyResolvedBuffer.getId(), 0L, VK_WHOLE_SIZE, 0);
-                    vkCmdFillBuffer(cmd, this.dummyAtmoParamsBuffer.getId(), 0L, VK_WHOLE_SIZE, 0);
-                    this.dummyCleared = true;
-                }
-                if (clearActive) {
-                    vkCmdFillBuffer(cmd, this.keysBuffer.getId(), 0L, VK_WHOLE_SIZE, 0);
-                    vkCmdFillBuffer(cmd, this.accumBuffer.getId(), 0L, VK_WHOLE_SIZE, 0);
-                    vkCmdFillBuffer(cmd, this.resolvedBuffer.getId(), 0L, VK_WHOLE_SIZE, 0);
-                    this.pendingClear = false;
-                    this.hasHistory = false;
-                }
-                RtBufferUtil.barrierTransferToComputeBuffer(stack, cmd);
-                if (this.active && !clearActive) {
-                    RtBufferUtil.barrierComputeToCompute(stack, cmd);
-                }
-            }
-        } else if (this.active) {
-            try (MemoryStack stack = stackPush()) {
-                RtBufferUtil.barrierComputeToCompute(stack, cmd);
+                recordBufferBarriers(stack, cmd,
+                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR,
+                        VK_ACCESS_2_SHADER_READ_BIT_KHR | VK_ACCESS_2_SHADER_WRITE_BIT_KHR,
+                        VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR,
+                        VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR);
+                vkCmdFillBuffer(cmd, this.keysBuffer.getId(), 0L, VK_WHOLE_SIZE, 0);
+                vkCmdFillBuffer(cmd, this.accumBuffer.getId(), 0L, VK_WHOLE_SIZE, 0);
+                vkCmdFillBuffer(cmd, this.resolvedBuffer.getId(), 0L, VK_WHOLE_SIZE, 0);
+                this.pendingClear = false;
+                this.hasHistory = false;
+                recordBufferBarriers(stack, cmd,
+                        VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR,
+                        VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR,
+                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR,
+                        VK_ACCESS_2_SHADER_READ_BIT_KHR | VK_ACCESS_2_SHADER_WRITE_BIT_KHR);
             }
         }
     }
@@ -436,13 +416,14 @@ public final class SharcRadianceCache {
         if (paramsBuf == null) {
             return;
         }
+        SharedDummyResources.ensureCleared(cmd);
         StorageBuffer atmoBuf = (atmosphereManager != null && atmosphereManager.getParamsBuffer(frameIndex) != null)
                 ? atmosphereManager.getParamsBuffer(frameIndex)
-                : this.dummyAtmoParamsBuffer;
+                : SharedDummyResources.getZeroBuffer();
         VulkanImage bsmImg = beerShadowMap != null ? beerShadowMap
                 : (atmosphereManager != null && atmosphereManager.getDummyWhiteBsm() != null
                         ? atmosphereManager.getDummyWhiteBsm()
-                        : shadowMap.getDepthImage());
+                        : SharedDummyResources.getWhite2D());
 
         this.uParamsDesc.setBuffer(paramsBuf);
         this.uLightsDesc.setBuffer(lightGrid.getActiveEmissiveLightsBuffer(frameIndex));
@@ -456,12 +437,12 @@ public final class SharcRadianceCache {
         long tlasGen = rtManager != null ? rtManager.getCurrentTlasGeneration(frameIndex) : 0L;
         this.uTlasDesc.setAccelerationStructure(tlasHandle, tlasGen);
         StorageBuffer metaBuf = rtManager != null ? rtManager.getSectionVertexMetaBuffer(frameIndex) : null;
-        this.uSectionMetaDesc.setBuffer(metaBuf != null ? metaBuf : lightGrid.getLightGridBuffer());
+        this.uSectionMetaDesc.setBuffer(metaBuf != null ? metaBuf : SharedDummyResources.getZeroBuffer());
         this.uBlockAtlasDesc.setImage(resolveBlockAtlas(gbuffer.getAlbedo()));
         this.uKeysDesc.setBuffer(this.keysBuffer);
         this.uAccumDesc.setBuffer(this.accumBuffer);
         this.uResolvedDesc.setBuffer(this.resolvedBuffer);
-        this.uSkyCloudEnvDesc.setImage(skyCloudEnvLUT != null ? skyCloudEnvLUT : shadowMap.getDepthImage());
+        this.uSkyCloudEnvDesc.setImage(skyCloudEnvLUT != null ? skyCloudEnvLUT : SharedDummyResources.getBlack2D());
         this.uBeerShadowDesc.setImage(bsmImg);
         this.uAtmoParamsDesc.setBuffer(atmoBuf);
 
@@ -472,7 +453,12 @@ public final class SharcRadianceCache {
         if (!isActive() || cmd == null) {
             return;
         }
-        RtBufferUtil.barrierComputeToCompute(stack, cmd);
+        // Targeted buffer barriers on SHaRC SSBOs only (never global memory barrier, which stalls irc_update.comp)
+        recordBufferBarriers(stack, cmd,
+                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR,
+                VK_ACCESS_2_SHADER_WRITE_BIT_KHR,
+                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR,
+                VK_ACCESS_2_SHADER_READ_BIT_KHR | VK_ACCESS_2_SHADER_WRITE_BIT_KHR);
     }
 
     public void dispatchResolve(VkCommandBuffer cmd, int frameIndex) {
@@ -498,7 +484,52 @@ public final class SharcRadianceCache {
         if (!isActive() || cmd == null) {
             return;
         }
-        RtBufferUtil.barrierComputeToCompute(stack, cmd);
+        recordBufferBarriers(stack, cmd,
+                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR,
+                VK_ACCESS_2_SHADER_WRITE_BIT_KHR,
+                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR,
+                VK_ACCESS_2_SHADER_READ_BIT_KHR | VK_ACCESS_2_SHADER_WRITE_BIT_KHR);
+    }
+
+    private void recordBufferBarriers(
+            MemoryStack stack,
+            VkCommandBuffer cmd,
+            long srcStage,
+            long srcAccess,
+            long dstStage,
+            long dstAccess
+    ) {
+        if (this.keysBuffer == null || this.accumBuffer == null || this.resolvedBuffer == null) {
+            return;
+        }
+        VkBufferMemoryBarrier2KHR.Buffer barriers = VkBufferMemoryBarrier2KHR.calloc(3, stack);
+        fillBufferBarrier(barriers.get(0), this.keysBuffer.getId(), srcStage, srcAccess, dstStage, dstAccess);
+        fillBufferBarrier(barriers.get(1), this.accumBuffer.getId(), srcStage, srcAccess, dstStage, dstAccess);
+        fillBufferBarrier(barriers.get(2), this.resolvedBuffer.getId(), srcStage, srcAccess, dstStage, dstAccess);
+        VkDependencyInfoKHR dep = VkDependencyInfoKHR.calloc(stack)
+                .sType(VK_STRUCTURE_TYPE_DEPENDENCY_INFO_KHR)
+                .pBufferMemoryBarriers(barriers);
+        vkCmdPipelineBarrier2KHR(cmd, dep);
+    }
+
+    private static void fillBufferBarrier(
+            VkBufferMemoryBarrier2 barrier,
+            long bufferId,
+            long srcStage,
+            long srcAccess,
+            long dstStage,
+            long dstAccess
+    ) {
+        barrier.sType(VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2_KHR)
+                .srcStageMask(srcStage)
+                .srcAccessMask(srcAccess)
+                .dstStageMask(dstStage)
+                .dstAccessMask(dstAccess)
+                .srcQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED)
+                .dstQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED)
+                .buffer(bufferId)
+                .offset(0L)
+                .size(VK_WHOLE_SIZE);
     }
 
     public boolean isActive() {
@@ -506,11 +537,11 @@ public final class SharcRadianceCache {
     }
 
     public StorageBuffer getKeysBufferForRead() {
-        return (isActive() && this.keysBuffer != null) ? this.keysBuffer : this.dummyKeysBuffer;
+        return (isActive() && this.keysBuffer != null) ? this.keysBuffer : SharedDummyResources.getZeroBuffer();
     }
 
     public StorageBuffer getResolvedBufferForRead() {
-        return (isActive() && this.resolvedBuffer != null) ? this.resolvedBuffer : this.dummyResolvedBuffer;
+        return (isActive() && this.resolvedBuffer != null) ? this.resolvedBuffer : SharedDummyResources.getZeroBuffer();
     }
 
     public void cleanUp() {
@@ -519,19 +550,6 @@ public final class SharcRadianceCache {
             this.paramsBuffers.free();
             this.paramsBuffers = null;
         }
-        if (this.dummyKeysBuffer != null) {
-            this.dummyKeysBuffer.scheduleFree();
-            this.dummyKeysBuffer = null;
-        }
-        if (this.dummyResolvedBuffer != null) {
-            this.dummyResolvedBuffer.scheduleFree();
-            this.dummyResolvedBuffer = null;
-        }
-        if (this.dummyAtmoParamsBuffer != null) {
-            this.dummyAtmoParamsBuffer.scheduleFree();
-            this.dummyAtmoParamsBuffer = null;
-        }
-        this.dummyCleared = false;
         this.framesNum = 0;
     }
 

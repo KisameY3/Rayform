@@ -85,13 +85,9 @@ public class VolumetricManager {
     private VulkanImage froxelAccum;
     private VulkanImage hdrColor;
 
-    // Fallback dummy resources (lazy, cleared once)
+    // Fallback dummy storage-image outputs (lazy)
     private VulkanImage dummyDepthR32f;
-    private VulkanImage dummySpecular;
-    private boolean dummySpecularCleared = false;
     private VulkanImage dummyMotionOut;
-    private VulkanImage dummyWhite2D;
-    private boolean dummyWhite2DCleared = false;
 
     private PerFrameParamBuffer paramsBuffers;
     private final ParamWriter paramWriter = new ParamWriter();
@@ -730,15 +726,12 @@ public class VolumetricManager {
                 camX, camY, camZ, timeSec, isUnderwater, dimMode, fogMode, cloudsEnabled,
                 nightVisionScale, eyeSkyLight, renderDistanceBlocks, envR, envG, envB);
 
-        if (cmd != null && (!this.bsmInitialized || !this.dummyWhite2DCleared)) {
-            try (MemoryStack stack = stackPush()) {
-                if (!this.bsmInitialized && this.beerShadowMap != null) {
+        if (cmd != null) {
+            SharedDummyResources.ensureCleared(cmd);
+            if (!this.bsmInitialized && this.beerShadowMap != null) {
+                try (MemoryStack stack = stackPush()) {
                     clearImageColor(stack, cmd, this.beerShadowMap, 1.0f, 1.0f, 1.0f, 1.0f);
                     this.bsmInitialized = true;
-                }
-                if (!this.dummyWhite2DCleared && this.dummyWhite2D != null) {
-                    clearImageToWhiteTransmittance(stack, cmd, this.dummyWhite2D);
-                    this.dummyWhite2DCleared = true;
                 }
             }
         }
@@ -831,11 +824,14 @@ public class VolumetricManager {
             return;
         }
 
+        SharedDummyResources.ensureCleared(cmd);
         VulkanImage bsmImg = (beerShadowImg != null)
                 ? beerShadowImg
                 : ((this.bsmActive && this.beerShadowMap != null)
                         ? this.beerShadowMap
-                        : atmoMgr.getDummyWhiteBsm());
+                        : (atmoMgr.getDummyWhiteBsm() != null
+                                ? atmoMgr.getDummyWhiteBsm()
+                                : SharedDummyResources.getWhite2D()));
 
         this.crVolParamsDesc.setBuffer(volBuf);
         this.crAtmoParamsDesc.setBuffer(atmoBuf);
@@ -963,18 +959,19 @@ public class VolumetricManager {
         if (paramsBuf == null || shadowMap == null || voxelWorld == null) {
             return;
         }
+        SharedDummyResources.ensureCleared(cmd);
         int prevPing = 1 - this.ping;
         VulkanImage bsmImg = (beerShadowImg != null)
                 ? beerShadowImg
                 : (atmoMgr != null && atmoMgr.getDummyWhiteBsm() != null
                         ? atmoMgr.getDummyWhiteBsm()
-                        : getOrCreateDummyWhite2D(cmd));
+                        : SharedDummyResources.getWhite2D());
         VulkanImage skyEnvImg = (atmoMgr != null && atmoMgr.getSkyCloudEnvLUT() != null)
                 ? atmoMgr.getSkyCloudEnvLUT()
-                : getOrCreateDummyWhite2D(cmd);
+                : SharedDummyResources.getBlack2D();
         StorageBuffer atmoBuf = (atmoMgr != null && atmoMgr.getParamsBuffer(frameIndex) != null)
                 ? atmoMgr.getParamsBuffer(frameIndex)
-                : paramsBuf;
+                : SharedDummyResources.getZeroBuffer();
 
         this.fParamsDesc.setBuffer(paramsBuf);
         this.fShadowDesc.setImage(shadowMap.getDepthImage());
@@ -985,7 +982,7 @@ public class VolumetricManager {
         this.fBeerShadowDesc.setImage(bsmImg);
         this.fSkyCloudEnvDesc.setImage(skyEnvImg);
         this.fAtmoParamsDesc.setBuffer(atmoBuf);
-        this.fEntityCapsulesDesc.setBuffer(entityCapsulesBuf != null ? entityCapsulesBuf : paramsBuf);
+        this.fEntityCapsulesDesc.setBuffer(entityCapsulesBuf != null ? entityCapsulesBuf : SharedDummyResources.getZeroBuffer());
         if (this.fTlasDesc != null) {
             long tlasHandle = rtManager != null ? rtManager.getCurrentTlasHandle(frameIndex) : VK_NULL_HANDLE;
             long tlasGen = rtManager != null ? rtManager.getCurrentTlasGeneration(frameIndex) : 0L;
@@ -1081,12 +1078,13 @@ public class VolumetricManager {
     ) {
         StorageBuffer paramsBuf = this.paramsBuffers != null ? this.paramsBuffers.get(frameIndex) : null;
         if (this.blockFog != null && this.blockFog.isMarchReady() && paramsBuf != null) {
+            SharedDummyResources.ensureCleared(cmd);
             VulkanImage bsmImg = (beerShadowImg != null)
                     ? beerShadowImg
                     : (atmoMgr != null && atmoMgr.getDummyWhiteBsm() != null
                             ? atmoMgr.getDummyWhiteBsm()
-                            : getOrCreateDummyWhite2D(cmd));
-            // Pass null as fallbackVolume3D so BlockFogManager binds its pre-cleared 1x1x1 dummyVolume3D
+                            : SharedDummyResources.getWhite2D());
+            // Pass null as fallbackVolume3D so BlockFogManager binds SharedDummyResources.getZero3D()
             // (in SHADER_READ_ONLY_OPTIMAL) instead of froxelAccum (being written in Window B).
             this.blockFog.dispatchHalfMarch(
                     cmd, frameIndex, paramsBuf, gbuffer, shadowMap, null, voxelWorld, atmoMgr, bsmImg,
@@ -1162,20 +1160,21 @@ public class VolumetricManager {
             return;
         }
 
+        SharedDummyResources.ensureCleared(cmd);
+
         VulkanImage outCloud = this.cloudHistory[this.ping];
         VulkanImage outCloudMeta = this.cloudMeta[this.ping];
         VulkanImage depthOut = (depthR32f != null) ? depthR32f : getOrCreateDummyDepthR32f();
-        VulkanImage specTex = (specularHalf != null) ? specularHalf : getOrCreateDummySpecular(cmd);
+        VulkanImage specTex = (specularHalf != null) ? specularHalf : SharedDummyResources.getBlack2D();
         // Never bind hdrColor as both sampled blockFogHalf and storage outHdrColor.
         VulkanImage blockFogHalf = (this.blockFog != null && this.blockFog.getHalfFog() != null)
                 ? this.blockFog.getHalfFog()
-                : this.cloudHistory[0];
+                : SharedDummyResources.getBlack2D();
         boolean motionStorage = gbuffer.isMotionStorageSupported() && gbuffer.getMotion() != null;
         VulkanImage motionOut = motionStorage ? gbuffer.getMotion() : getOrCreateDummyMotionOut();
-        // paramsBuf is 544 B >= WeatherParams.PARAMS_BYTES (256 B), safe fallback if weatherMgr is null.
         StorageBuffer weatherParamsBuf = (weatherMgr != null && weatherMgr.getParamsBuffer(frameIndex) != null)
                 ? weatherMgr.getParamsBuffer(frameIndex)
-                : paramsBuf;
+                : SharedDummyResources.getZeroBuffer();
 
         GpuPassProfiler.beginCurrentPass(GpuPassProfiler.Pass.CLOUDS_FOG);
         Renderer.pushDebugSection("Hybrid_Volumetrics");
@@ -1199,7 +1198,7 @@ public class VolumetricManager {
             this.mBlockFogDesc.setImage(blockFogHalf);
             this.mVoxelOccDesc.setImage(voxelWorld.getVoxelOccupancy());
             this.mSpecularDesc.setImage(specTex);
-            this.mRippleGridDesc.setBuffer(rippleGridBuf != null ? rippleGridBuf : paramsBuf);
+            this.mRippleGridDesc.setBuffer(rippleGridBuf != null ? rippleGridBuf : SharedDummyResources.getZeroBuffer());
             this.mSkyViewDesc.setImage(atmosphereManager.getSkyViewLUT());
             this.mTransDesc.setImage(atmosphereManager.getTransmittanceLUT());
             this.mAerialDesc.setImage(atmosphereManager.getAerialPerspectiveLUT());
@@ -1209,7 +1208,7 @@ public class VolumetricManager {
             this.mOutMotionDesc.setImage(motionOut);
             this.mCloudMetaDesc.setImage(outCloudMeta);
             this.mWeatherParamsDesc.setBuffer(weatherParamsBuf);
-            this.mEntityCapsulesDesc.setBuffer(entityCapsulesBuf != null ? entityCapsulesBuf : paramsBuf);
+            this.mEntityCapsulesDesc.setBuffer(entityCapsulesBuf != null ? entityCapsulesBuf : SharedDummyResources.getZeroBuffer());
             this.mOutHdrDesc.setImage(this.hdrColor);
 
             int fullGx = HybridResourceUtil.divUp(this.renderWidth, 8);
@@ -1355,10 +1354,6 @@ public class VolumetricManager {
         this.camFracCellZ = (float) (camZ * (double) (1.0f / BlockFogManager.CELL_SIZE) - cellZ);
     }
 
-    private void clearImageToWhiteTransmittance(MemoryStack stack, VkCommandBuffer cmd, VulkanImage img) {
-        clearImageColor(stack, cmd, img, 0.0f, 0.0f, 0.0f, 1.0f);
-    }
-
     private void clearImageColor(MemoryStack stack, VkCommandBuffer cmd, VulkanImage img,
                                  float r, float g, float b, float a) {
         img.transitionImageLayout(stack, cmd, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
@@ -1392,60 +1387,6 @@ public class VolumetricManager {
                     "Hybrid DummyMotionOut", 1, 1, VK_FORMAT_R16G16_SFLOAT, false, true);
         }
         return this.dummyMotionOut;
-    }
-
-    private VulkanImage getOrCreateDummyWhite2D(VkCommandBuffer cmd) {
-        if (this.dummyWhite2D == null) {
-            this.dummyWhite2D = VulkanImage.builder(1, 1)
-                    .setName("Hybrid VolumetricDummyWhite2D")
-                    .setFormat(VK_FORMAT_R16G16B16A16_SFLOAT)
-                    .setUsage(VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT)
-                    .setLinearFiltering(true)
-                    .setClamp(true)
-                    .createVulkanImage();
-            this.dummyWhite2DCleared = false;
-        }
-        if (!this.dummyWhite2DCleared && cmd != null) {
-            try (MemoryStack stack = stackPush()) {
-                clearImageToWhiteTransmittance(stack, cmd, this.dummyWhite2D);
-            }
-            this.dummyWhite2DCleared = true;
-        }
-        return this.dummyWhite2D;
-    }
-
-    private VulkanImage getOrCreateDummySpecular(VkCommandBuffer cmd) {
-        if (this.dummySpecular == null) {
-            this.dummySpecular = VulkanImage.builder(1, 1)
-                    .setName("Hybrid DummySpecular")
-                    .setFormat(VK_FORMAT_R16G16B16A16_SFLOAT)
-                    .setUsage(VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT)
-                    .setLinearFiltering(false)
-                    .setClamp(true)
-                    .createVulkanImage();
-            this.dummySpecularCleared = false;
-        }
-        if (!this.dummySpecularCleared && cmd != null) {
-            try (MemoryStack stack = stackPush()) {
-                this.dummySpecular.transitionImageLayout(stack, cmd, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-                VkClearColorValue clear = VkClearColorValue.calloc(stack);
-                clear.float32(0, 0.0f);
-                clear.float32(1, 0.0f);
-                clear.float32(2, 0.0f);
-                clear.float32(3, 0.0f);
-                VkImageSubresourceRange.Buffer range = VkImageSubresourceRange.calloc(1, stack);
-                range.aspectMask(VK_IMAGE_ASPECT_COLOR_BIT)
-                        .baseMipLevel(0)
-                        .levelCount(1)
-                        .baseArrayLayer(0)
-                        .layerCount(1);
-                vkCmdClearColorImage(cmd, this.dummySpecular.getId(), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, clear, range);
-                this.singleImageBatch[0] = this.dummySpecular;
-                VulkanImage.batchTransitionToShaderRead(stack, cmd, this.singleImageBatch);
-            }
-            this.dummySpecularCleared = true;
-        }
-        return this.dummySpecular;
     }
 
     private void freeCloudTargets() {
@@ -1489,11 +1430,7 @@ public class VolumetricManager {
         }
         this.froxelAccum = HybridResourceUtil.freeImage(this.froxelAccum);
         this.dummyDepthR32f = HybridResourceUtil.freeImage(this.dummyDepthR32f);
-        this.dummySpecular = HybridResourceUtil.freeImage(this.dummySpecular);
-        this.dummySpecularCleared = false;
         this.dummyMotionOut = HybridResourceUtil.freeImage(this.dummyMotionOut);
-        this.dummyWhite2D = HybridResourceUtil.freeImage(this.dummyWhite2D);
-        this.dummyWhite2DCleared = false;
         this.frameRtManager = null;
     }
 
@@ -1597,7 +1534,7 @@ public class VolumetricManager {
                 return this.blockFog.getDummyVolume3D();
             }
         }
-        return this.froxelAccum;
+        return SharedDummyResources.getZero3D();
     }
 
     public boolean isBlockFogVolumeActive() {

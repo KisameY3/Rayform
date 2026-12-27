@@ -88,6 +88,9 @@ public class Synchronization {
     }
 
     public void scheduleCbReset() {
+        if (this.semaphoreCbs.isEmpty()) {
+            return;
+        }
         final var frameSemaphoreCbs = this.semaphoreCbs.clone();
         MemoryManager.getInstance().addFrameOp(
                 () -> {

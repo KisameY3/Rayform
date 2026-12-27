@@ -48,6 +48,20 @@ layout (location = 5) out float skyLightNorm;
 layout (location = 6) out flat float fadeFactor;
 
 void main() {
+    materialAttr = (PackedAttr >> 24) & 0xFFu;
+    // Pre-rasterization 2x water overdraw elimination: cull underwater-only underside quads
+    // when the camera is above water so the hardware clipper discards the triangle before FS.
+    if ((materialAttr & 0xFu) == 3u && TranslucentSunDir4.w <= 0.5 && ((materialAttr & 0x20u) != 0u)) {
+        gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+        camRelPos = vec3(0.0);
+        vertexColor = vec4(0.0);
+        texCoord0 = vec2(0.0);
+        worldNormal = vec3(0.0, 1.0, 0.0);
+        skyLightNorm = 0.0;
+        fadeFactor = 0.0;
+        return;
+    }
+
     const vec3 pos = getTerrainVertexPosition(
         Position.xyz,
         SectionOffsets[gl_InstanceIndex >> 2][gl_InstanceIndex & 3],
@@ -63,7 +77,6 @@ void main() {
     float normalLen = length(decodedNormal);
     worldNormal = normalLen > 0.001 ? (decodedNormal / normalLen) : vec3(0.0, 1.0, 0.0);
 
-    materialAttr = (PackedAttr >> 24) & 0xFFu;
     skyLightNorm = unpackTerrainSkyLight(Position.a);
     fadeFactor = SectionFadeFactors[gl_InstanceIndex >> 2][gl_InstanceIndex & 3];
 }

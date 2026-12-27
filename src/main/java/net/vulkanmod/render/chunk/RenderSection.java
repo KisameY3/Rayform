@@ -409,8 +409,9 @@ public class RenderSection {
         this.visibility = 0;
         this.completelyEmpty = true;
         if (this.voxelSectionData != null) {
+            VoxelSectionData prev = this.voxelSectionData;
             this.voxelSectionData = null;
-            VoxelSectionData.notifySectionChanged();
+            VoxelSectionData.notifySectionChanged(prev, null);
         }
 
         this.resetDrawParameters();

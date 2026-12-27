@@ -20,8 +20,10 @@ import static org.lwjgl.vulkan.VK10.VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
 import static org.lwjgl.vulkan.VK12.VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
 
 /**
- * Compact GPU vertex store containing only stained/tinted glass quads
- * ({@link HybridConfig#MAT_STAINED_GLASS}) extracted from translucent section uploads.
+ * Compact GPU vertex store containing colored translucent quads
+ * ({@link HybridConfig#MAT_STAINED_GLASS}, {@link HybridConfig#MAT_SLIME}, and
+ * {@link HybridConfig#MAT_HONEY}) extracted from translucent section uploads.
+ * The underlying GPU vertex buffer is lazy-allocated on first extracted quad.
  */
 public final class ColoredGlassBlasBuffer {
 
@@ -61,19 +63,9 @@ public final class ColoredGlassBlasBuffer {
     public void init(boolean concurrentSharing) {
         cleanUp();
         this.concurrentSharing = concurrentSharing;
-        this.capacityBytes = INITIAL_CAPACITY_BYTES;
-        this.gpuBuffer = RtBufferUtil.createRtBuffer(
-                "Hybrid RtColoredGlassVB",
-                this.capacityBytes,
-                BUFFER_USAGE,
-                MemoryTypes.GPU_MEM,
-                concurrentSharing
-        );
-        this.freeOffsets[0] = 0;
-        this.freeSizes[0] = this.capacityBytes;
-        this.freeCount = 1;
-        this.scratch = MemoryUtil.memAlloc(INITIAL_SCRATCH_BYTES);
-        this.scratchAddr = MemoryUtil.memAddress(this.scratch);
+        this.capacityBytes = 0;
+        this.gpuBuffer = null;
+        this.freeCount = 0;
         this.alive = true;
         this.epoch++;
     }
@@ -95,14 +87,15 @@ public final class ColoredGlassBlasBuffer {
     }
 
     /**
-     * Extracts {@code MAT_STAINED_GLASS} quads from {@code uploadBuffer} and uploads them.
-     * Removes any prior entry for the section if no colored-glass quads remain.
+     * Extracts {@code MAT_STAINED_GLASS}, {@code MAT_SLIME}, and {@code MAT_HONEY} quads from
+     * {@code uploadBuffer} and uploads them, lazy-allocating the GPU vertex buffer on first quad.
+     * Removes any prior entry for the section if no matching quads remain.
      *
-     * @return the updated {@link Entry}, or {@code null} if this section has no colored glass
+     * @return the updated {@link Entry}, or {@code null} if this section has no colored glass/slime/honey
      */
     public Entry uploadSection(int areaIndex, int inAreaIndex, UploadBuffer uploadBuffer) {
         long key = packSectionKey(areaIndex, inAreaIndex);
-        if (!this.alive || this.gpuBuffer == null || uploadBuffer == null) {
+        if (!this.alive || uploadBuffer == null) {
             removeSection(key);
             return null;
         }
@@ -125,6 +118,21 @@ public final class ColoredGlassBlasBuffer {
         }
 
         int alignedSize = (int) RtBufferUtil.alignUp(extractedBytes, QUAD_BYTES);
+        if (this.gpuBuffer == null) {
+            int initialCap = (int) RtBufferUtil.alignUp(Math.max(INITIAL_CAPACITY_BYTES, alignedSize), QUAD_BYTES);
+            this.gpuBuffer = RtBufferUtil.createRtBuffer(
+                    "Hybrid RtColoredGlassVB",
+                    initialCap,
+                    BUFFER_USAGE,
+                    MemoryTypes.GPU_MEM,
+                    this.concurrentSharing
+            );
+            this.capacityBytes = initialCap;
+            this.freeOffsets[0] = 0;
+            this.freeSizes[0] = this.capacityBytes;
+            this.freeCount = 1;
+        }
+
         int dstOffset = allocSlice(alignedSize);
         if (dstOffset < 0) {
             growBuffer(Math.max(this.capacityBytes * 2, this.capacityBytes + alignedSize));
@@ -170,13 +178,12 @@ public final class ColoredGlassBlasBuffer {
     public void clear() {
         this.entries.clear();
         this.epoch++;
-        if (this.alive && this.capacityBytes > 0) {
-            this.freeOffsets[0] = 0;
-            this.freeSizes[0] = this.capacityBytes;
-            this.freeCount = 1;
-        } else {
-            this.freeCount = 0;
+        if (this.gpuBuffer != null) {
+            this.gpuBuffer.scheduleFree();
+            this.gpuBuffer = null;
         }
+        this.capacityBytes = 0;
+        this.freeCount = 0;
     }
 
     public void cleanUp() {
@@ -212,7 +219,9 @@ public final class ColoredGlassBlasBuffer {
                 long qPtr = srcBase + (long) q * QUAD_BYTES;
                 int packedAttr = MemoryUtil.memGetInt(qPtr + 16L);
                 int matId = (packedAttr >>> 24) & 0xF;
-                if (matId != HybridConfig.MAT_STAINED_GLASS) {
+                if (matId != HybridConfig.MAT_STAINED_GLASS
+                        && matId != HybridConfig.MAT_SLIME
+                        && matId != HybridConfig.MAT_HONEY) {
                     continue;
                 }
                 ensureScratchCapacity(outBytes + QUAD_BYTES);

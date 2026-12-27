@@ -16,6 +16,14 @@ const uint RT_MASK_ENTITY = 0x08u;
 #define HYBRID_RT_ENTITY_INDEX_BIT_DEFINED
 const uint RT_ENTITY_INDEX_BIT = 0x00800000u;
 #endif
+const uint RT_ENTITY_GLASS_BIT = 0x00200000u;
+
+#ifndef HYBRID_RT_TERRAIN_PACK_DEFINED
+#define HYBRID_RT_TERRAIN_PACK_DEFINED
+const uint RT_TERRAIN_SLOT_MASK   = 0x3FFFu;
+const uint RT_TERRAIN_LAYER_SHIFT = 14u;
+const uint RT_TERRAIN_LAYER_MASK  = 3u;
+#endif
 
 // Runtime feature/status flags packed into tlasCamOffset.w / TranslucentTlasOffset4.w.
 const uint RT_FLAG_ACTIVE            = 1u;
@@ -24,6 +32,7 @@ const uint RT_FLAG_HAS_COLORED_GLASS = 4u;
 const uint RT_FLAG_USE_OMM           = 8u;
 const uint RT_FLAG_FULL_SUN          = 16u;
 const uint RT_FLAG_SHARC_ACTIVE      = 32u;
+const uint RT_FLAG_HAS_ENTITIES      = 64u;
 
 #if defined(HYBRID_USE_RT) && HYBRID_USE_RT
 
@@ -256,7 +265,10 @@ vec3 rtEvalCutoutTransmittance(
     return cleared ? transmittance : vec3(0.0);
 }
 
-// Fast binary occlusion check against solidMask plus opaque cutout vtypes in RT_MASK_LEAVES.
+// Fast single-loop binary occlusion check against solidMask plus opaque cutout vtypes in RT_MASK_LEAVES.
+// Open-sky misses and solid/entity hits finish in 1 TLAS traversal instead of 2.
+// Distant cutout/leaves hits outside [0, 128)^3 are treated as non-solid (fixes seabed kelp false-roof)
+// while solidMask hits still occlude at any distance.
 bool rtIsSolidOrOpaqueCutoutOccluded(
     usampler3D voxelOccupancy,
     vec3 originTlas,
@@ -268,22 +280,34 @@ bool rtIsSolidOrOpaqueCutoutOccluded(
     vec3 tlasCamOffset,
     ivec3 voxelOriginMod
 ) {
-    if (rtIsOccludedOpaque(originTlas, dir, tMin, tMax, solidMask)) {
-        return true;
-    }
-    if (!(tMax > max(tMin, 1e-4))) {
+    if (any(isnan(originTlas)) || any(isnan(dir)) || dot(dir, dir) < 1e-8 || !(tMax > max(tMin, 1e-4))) {
         return false;
     }
+    uint mask = solidMask | RT_MASK_LEAVES;
     vec3 originWin = (originTlas - tlasCamOffset) + voxelCamOffset;
     float tCur = tMin;
     bool cleared = false;
 
     for (int iter = 0; iter < 6; ++iter) {
-        float hitT;
-        if (!rtTraceClosestOpaque(originTlas, dir, tCur, tMax, RT_MASK_LEAVES, hitT)) {
+        rayQueryEXT rq;
+        rayQueryInitializeEXT(
+            rq, tlas,
+            gl_RayFlagsOpaqueEXT,
+            mask, originTlas, tCur, dir, tMax
+        );
+        while (rayQueryProceedEXT(rq)) {}
+        if (rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT) {
             cleared = true;
             break;
         }
+
+        float hitT = rayQueryGetIntersectionTEXT(rq, true);
+        uint sbtOffset = rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(rq, true);
+        if (sbtOffset != 1u) {
+            // Solid terrain or entity hit -> immediate occlusion (1 traversal).
+            return true;
+        }
+
         vec3 hitWin = originWin + dir * (hitT + 0.001);
         if (all(greaterThanEqual(hitWin, vec3(0.0))) && all(lessThan(hitWin, vec3(128.0)))) {
             ivec3 vCoord = ivec3(floor(hitWin));
@@ -329,7 +353,18 @@ bool rtIsSolidOrOpaqueCutoutOccluded(
                 }
             }
         } else {
-            return true;
+            // Distant cutout/leaves hit outside [0, 128)^3: treat as non-solid so kelp/seagrass/foliage
+            // never acts as a false solid roof while preserving solidMask occlusion at any distance.
+            bool movingAway =
+                (hitWin.x < 0.0 && dir.x <= 0.0) || (hitWin.x >= 128.0 && dir.x >= 0.0) ||
+                (hitWin.y < 0.0 && dir.y <= 0.0) || (hitWin.y >= 128.0 && dir.y >= 0.0) ||
+                (hitWin.z < 0.0 && dir.z <= 0.0) || (hitWin.z >= 128.0 && dir.z >= 0.0);
+            if (movingAway) {
+                mask &= ~RT_MASK_LEAVES;
+                tCur = hitT + 0.001;
+            } else {
+                tCur = hitT + 0.25;
+            }
         }
         if (tCur >= tMax) {
             cleared = true;
@@ -337,6 +372,9 @@ bool rtIsSolidOrOpaqueCutoutOccluded(
         }
     }
 
+    if (!cleared && (mask & RT_MASK_LEAVES) == 0u && tCur < tMax) {
+        return rtIsOccludedOpaque(originTlas, dir, tCur, tMax, solidMask);
+    }
     return !cleared;
 }
 
@@ -420,10 +458,203 @@ vec3 rtEvalColoredGlassTransmittance(
     return vec3(1.0);
 }
 
-// Turing-friendly 3-stage visibility query matching voxel DDA attenuation semantics:
-//   Stage 1: Opaque solid/entity early-out (terminate-on-first-hit).
-//   Stage 2: Cutout classification via voxelOccupancy (solid cutouts block, leaves * 0.45, glass tints).
-//   Stage 3: Optional colored glass / translucent entity tint when RT_FLAG_HAS_COLORED_GLASS is set.
+// Fused single-loop closest-hit visibility & glass transmittance query:
+//   - Uses TlasBuilder sbtOffset (0 = solid terrain / opaque entity, 1 = cutout/leaves, 2 = glass / translucent entity)
+//     so unoccluded misses and opaque hits complete in 1 TLAS traversal instead of 2..3.
+//   - Preserves exact cutoutTrans and glassTint separation for both rtTraceVisibilityTuring and rtEvalSunShadowTuring.
+bool rtTraceVisibilityCombined(
+    usampler3D voxelOccupancy,
+    sampler3D voxelAlbedoEmit,
+    vec3 originTlas,
+    vec3 dir,
+    float tMin,
+    float tMax,
+    uint rtFlags,
+    vec3 voxelCamOffset,
+    vec3 tlasCamOffset,
+    ivec3 voxelOriginMod,
+    float glassTintStrength,
+    out vec3 outCutoutTrans,
+    out vec3 outGlassTint
+) {
+    outCutoutTrans = vec3(1.0);
+    outGlassTint = vec3(1.0);
+    if (any(isnan(originTlas)) || any(isnan(dir)) || dot(dir, dir) < 1e-8 || !(tMax > max(tMin, 1e-4))) {
+        return true;
+    }
+
+    uint mask = RT_MASK_SOLID | RT_MASK_LEAVES
+        | (((rtFlags & RT_FLAG_HAS_ENTITIES) != 0u) ? RT_MASK_ENTITY : 0u)
+        | (((rtFlags & RT_FLAG_HAS_COLORED_GLASS) != 0u) ? RT_MASK_GLASS : 0u);
+
+    vec3 originWin = (originTlas - tlasCamOffset) + voxelCamOffset;
+    float tCur = tMin;
+    bool glassTinted = false;
+    bool cleared = false;
+
+    for (int iter = 0; iter < 6; ++iter) {
+        rayQueryEXT rq;
+        rayQueryInitializeEXT(
+            rq, tlas,
+            gl_RayFlagsOpaqueEXT,
+            mask, originTlas, tCur, dir, tMax
+        );
+        while (rayQueryProceedEXT(rq)) {}
+        if (rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT) {
+            cleared = true;
+            break;
+        }
+
+        float hitT = rayQueryGetIntersectionTEXT(rq, true);
+        uint sbtOffset = rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(rq, true);
+
+        // sbtOffset == 0u: SOLID terrain or OPAQUE entity -> immediate hard occlusion (1 traversal).
+        if (sbtOffset == 0u) {
+            outCutoutTrans = vec3(0.0);
+            return false;
+        }
+
+        // sbtOffset == 2u: Colored glass terrain or translucent entity (e.g. Slime).
+        if (sbtOffset == 2u) {
+            if (!glassTinted) {
+                uint customIndex = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, true);
+                if ((customIndex & RT_ENTITY_INDEX_BIT) != 0u) {
+                    vec3 srgb = vec3(
+                        float(customIndex & 0x3Fu),
+                        float((customIndex >> 6u) & 0x3Fu),
+                        float((customIndex >> 12u) & 0x3Fu)
+                    ) * (1.0 / 63.0);
+                    vec3 entColLin = srgb * srgb;
+                    bool denseCore = ((customIndex >> 22u) & 1u) != 0u;
+                    vec3 entTrans = denseCore
+                        ? (mix(vec3(1.0), entColLin, 0.68) * 0.44)
+                        : (mix(vec3(1.0), entColLin, 0.55) * 0.62);
+                    float tInnerMin = hitT + 0.02;
+                    float tInnerMax = min(tMax, hitT + 2.2);
+                    if (!denseCore && tInnerMax > tInnerMin) {
+                        rayQueryEXT rqInner;
+                        rayQueryInitializeEXT(
+                            rqInner, tlas,
+                            gl_RayFlagsOpaqueEXT,
+                            RT_MASK_GLASS, originTlas, tInnerMin, dir, tInnerMax
+                        );
+                        while (rayQueryProceedEXT(rqInner)) {}
+                        if (rayQueryGetIntersectionTypeEXT(rqInner, true) != gl_RayQueryCommittedIntersectionNoneEXT) {
+                            uint innerIdx = rayQueryGetIntersectionInstanceCustomIndexEXT(rqInner, true);
+                            if ((innerIdx & RT_ENTITY_INDEX_BIT) != 0u && ((innerIdx >> 22u) & 1u) != 0u) {
+                                vec3 coreSrgb = vec3(
+                                    float(innerIdx & 0x3Fu),
+                                    float((innerIdx >> 6u) & 0x3Fu),
+                                    float((innerIdx >> 12u) & 0x3Fu)
+                                ) * (1.0 / 63.0);
+                                entTrans *= mix(vec3(1.0), coreSrgb * coreSrgb, 0.45) * 0.68;
+                            }
+                        }
+                    }
+                    outGlassTint *= entTrans;
+                } else {
+                    vec3 hitWinGlass = originWin + dir * (hitT + 0.001);
+                    if (all(greaterThanEqual(hitWinGlass, vec3(0.0))) && all(lessThan(hitWinGlass, vec3(128.0)))) {
+                        vec3 glassCol = texelFetch(
+                            voxelAlbedoEmit,
+                            (ivec3(floor(hitWinGlass)) + voxelOriginMod) & 127,
+                            0
+                        ).rgb;
+                        outGlassTint *= mix(vec3(1.0), glassCol, glassTintStrength);
+                    }
+                }
+                glassTinted = true;
+            }
+            mask &= ~RT_MASK_GLASS;
+            tCur = hitT + 0.001;
+            if (tCur >= tMax) {
+                cleared = true;
+                break;
+            }
+            continue;
+        }
+
+        // sbtOffset == 1u: CUTOUT/LEAVES terrain -> classify via voxelOccupancy.
+        vec3 hitWin = originWin + dir * (hitT + 0.001);
+        if (all(greaterThanEqual(hitWin, vec3(0.0))) && all(lessThan(hitWin, vec3(128.0)))) {
+            ivec3 vCoord = ivec3(floor(hitWin));
+            ivec3 tc = (vCoord + voxelOriginMod) & 127;
+            uint occ = texelFetch(voxelOccupancy, tc, 0).r;
+            uint vtype = occ >> 28u;
+            if (vtype == 1u || vtype == 4u || vtype == 5u || vtype == 8u) {
+                outCutoutTrans = vec3(0.0);
+                return false;
+            }
+            if (vtype == 0u || vtype == 3u) {
+                vec3 backWin = originWin + dir * max(hitT - 0.001, tCur);
+                if (all(greaterThanEqual(backWin, vec3(0.0))) && all(lessThan(backWin, vec3(128.0)))) {
+                    uint backType = texelFetch(voxelOccupancy, (ivec3(floor(backWin)) + voxelOriginMod) & 127, 0).r >> 28u;
+                    if (backType == 1u || backType == 4u || backType == 5u || backType == 8u) {
+                        outCutoutTrans = vec3(0.0);
+                        return false;
+                    }
+                }
+            }
+            if (vtype == 0u) {
+                tCur = hitT + 0.004;
+            } else {
+                if (vtype == 2u) {
+                    outCutoutTrans *= 0.45;
+                    if (max(outCutoutTrans.r, max(outCutoutTrans.g, outCutoutTrans.b)) < 0.04) {
+                        outCutoutTrans = vec3(0.0);
+                        return false;
+                    }
+                } else if (vtype == 7u) {
+                    vec3 glassCol = texelFetch(voxelAlbedoEmit, tc, 0).rgb;
+                    outCutoutTrans *= mix(vec3(1.0), glassCol, 0.82);
+                    if (max(outCutoutTrans.r, max(outCutoutTrans.g, outCutoutTrans.b)) < 0.04) {
+                        outCutoutTrans = vec3(0.0);
+                        return false;
+                    }
+                }
+                vec3 nextPlane = vec3(vCoord) + vec3(greaterThanEqual(dir, vec3(0.0)));
+                float tx = (abs(dir.x) > 1e-6) ? ((nextPlane.x - hitWin.x) / dir.x) : 1e6;
+                float ty = (abs(dir.y) > 1e-6) ? ((nextPlane.y - hitWin.y) / dir.y) : 1e6;
+                float tz = (abs(dir.z) > 1e-6) ? ((nextPlane.z - hitWin.z) / dir.z) : 1e6;
+                float tExit = max(min(tx, min(ty, tz)), 0.0);
+                float tStepPast = hitT + 0.001 + tExit + 0.001;
+                if (tStepPast >= tMax) {
+                    cleared = true;
+                    break;
+                }
+                vec3 nextWin = originWin + dir * tStepPast;
+                if (all(greaterThanEqual(nextWin, vec3(0.0))) && all(lessThan(nextWin, vec3(128.0)))) {
+                    uint nextType = texelFetch(voxelOccupancy, (ivec3(floor(nextWin)) + voxelOriginMod) & 127, 0).r >> 28u;
+                    if (nextType == 1u || nextType == 4u) {
+                        outCutoutTrans = vec3(0.0);
+                        return false;
+                    } else if (nextType == 0u) {
+                        tCur = tStepPast;
+                    } else {
+                        tCur = hitT + 0.001 + max(tExit - 0.002, 0.001);
+                    }
+                } else {
+                    tCur = tStepPast;
+                }
+            }
+        } else {
+            outCutoutTrans = vec3(0.0);
+            return false;
+        }
+        if (tCur >= tMax) {
+            cleared = true;
+            break;
+        }
+    }
+
+    if (!cleared) {
+        outCutoutTrans = vec3(0.0);
+        return false;
+    }
+    return true;
+}
+
+// Fused visibility query matching voxel DDA attenuation semantics in 1 TLAS traversal for misses/opaque hits.
 vec3 rtTraceVisibilityTuring(
     usampler3D voxelOccupancy,
     sampler3D voxelAlbedoEmit,
@@ -436,27 +667,14 @@ vec3 rtTraceVisibilityTuring(
     vec3 tlasCamOffset,
     ivec3 voxelOriginMod
 ) {
-    if (!(tMax > max(tMin, 1e-4))) {
-        return vec3(1.0);
-    }
-    if (rtIsOccludedOpaque(originTlas, dir, tMin, tMax, RT_MASK_SOLID | RT_MASK_ENTITY)) {
+    vec3 cutoutTrans;
+    vec3 glassTint;
+    if (!rtTraceVisibilityCombined(
+            voxelOccupancy, voxelAlbedoEmit, originTlas, dir, tMin, tMax, rtFlags,
+            voxelCamOffset, tlasCamOffset, voxelOriginMod, 0.82, cutoutTrans, glassTint)) {
         return vec3(0.0);
     }
-
-    vec3 transmittance = rtEvalCutoutTransmittance(
-        voxelOccupancy, voxelAlbedoEmit, originTlas, dir, tMin, tMax,
-        voxelCamOffset, tlasCamOffset, voxelOriginMod);
-    if (max(transmittance.r, max(transmittance.g, transmittance.b)) <= 0.0) {
-        return vec3(0.0);
-    }
-
-    if ((rtFlags & RT_FLAG_HAS_COLORED_GLASS) != 0u) {
-        transmittance *= rtEvalColoredGlassTransmittance(
-            voxelAlbedoEmit, originTlas, dir, tMin, tMax,
-            voxelCamOffset, tlasCamOffset, voxelOriginMod, 0.82);
-    }
-
-    return transmittance;
+    return cutoutTrans * glassTint;
 }
 
 // Single closest-hit stained-glass / translucent-entity tint lookup along the sun ray.
@@ -475,10 +693,8 @@ vec3 rtEvalGlassSunTint(
         voxelCamOffset, tlasCamOffset, voxelOriginMod, 0.85);
 }
 
-// Turing-friendly 3-stage sun shadow query (replaces far CSM and ColoredShadowMap; full sun replaces near CSM too).
-//   Stage 1: Opaque solid/entity early-out (terminate-on-first-hit).
-//   Stage 2: Cutout classification via voxelOccupancy (solid cutouts block, leaves * 0.45, glass tints).
-//   Stage 3: Optional colored glass tint via voxelAlbedoEmit when RT_FLAG_HAS_COLORED_GLASS is set.
+// Fused sun shadow query (replaces far CSM and ColoredShadowMap; full sun replaces near CSM too)
+// in 1 TLAS traversal for misses and opaque hits.
 float rtEvalSunShadowTuring(
     usampler3D voxelOccupancy,
     sampler3D voxelAlbedoEmit,
@@ -493,25 +709,18 @@ float rtEvalSunShadowTuring(
     out vec3 outColorTint
 ) {
     outColorTint = vec3(1.0);
-    if (rtIsOccludedOpaque(origTlas, sunDir, tMin, tMax, RT_MASK_SOLID | RT_MASK_ENTITY)) {
+    vec3 cutoutTrans;
+    vec3 glassTint;
+    if (!rtTraceVisibilityCombined(
+            voxelOccupancy, voxelAlbedoEmit, origTlas, sunDir, tMin, tMax, rtFlags,
+            voxelCamOffset, tlasCamOffset, voxelOriginMod, 0.85, cutoutTrans, glassTint)) {
         return 0.0;
     }
-
-    vec3 cutoutVis = rtEvalCutoutTransmittance(
-        voxelOccupancy, voxelAlbedoEmit, origTlas, sunDir, tMin, tMax,
-        voxelCamOffset, tlasCamOffset, voxelOriginMod);
-    float vis = max(cutoutVis.r, max(cutoutVis.g, cutoutVis.b));
+    float vis = max(cutoutTrans.r, max(cutoutTrans.g, cutoutTrans.b));
     if (vis <= 0.0) {
         return 0.0;
     }
-    outColorTint *= cutoutVis / vis;
-
-    if ((rtFlags & RT_FLAG_HAS_COLORED_GLASS) != 0u) {
-        outColorTint *= rtEvalGlassSunTint(
-            voxelAlbedoEmit, origTlas, sunDir, tMin, tMax,
-            voxelCamOffset, tlasCamOffset, voxelOriginMod);
-    }
-
+    outColorTint = (cutoutTrans / vis) * glassTint;
     return vis;
 }
 

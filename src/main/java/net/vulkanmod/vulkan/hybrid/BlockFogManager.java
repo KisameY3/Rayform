@@ -3,7 +3,6 @@ package net.vulkanmod.vulkan.hybrid;
 import net.vulkanmod.vulkan.framebuffer.MrtGbuffer;
 import net.vulkanmod.vulkan.hybrid.atmosphere.AtmosphereManager;
 import net.vulkanmod.vulkan.hybrid.rt.RtAccelerationManager;
-import net.vulkanmod.vulkan.memory.MemoryTypes;
 import net.vulkanmod.vulkan.memory.buffer.StorageBuffer;
 import net.vulkanmod.vulkan.shader.ComputePipeline;
 import net.vulkanmod.vulkan.shader.descriptor.AccelerationStructureDescriptor;
@@ -11,7 +10,6 @@ import net.vulkanmod.vulkan.shader.descriptor.ImageDescriptor;
 import net.vulkanmod.vulkan.shader.descriptor.StorageBufferDescriptor;
 import net.vulkanmod.vulkan.texture.VulkanImage;
 import org.lwjgl.system.MemoryStack;
-import org.lwjgl.vulkan.VkBufferMemoryBarrier2KHR;
 import org.lwjgl.vulkan.VkClearColorValue;
 import org.lwjgl.vulkan.VkCommandBuffer;
 import org.lwjgl.vulkan.VkDependencyInfoKHR;
@@ -59,8 +57,8 @@ public class BlockFogManager {
     public static final int EXTENT_Z = 128;
     public static final float CELL_SIZE = 0.5f;
 
-    private static final int LOCAL_X = 8;
-    private static final int LOCAL_Y = 8;
+    private static final int LOCAL_X = 4;
+    private static final int LOCAL_Y = 4;
     private static final int LOCAL_Z = 4;
     /** Camera jump (in 0.5-block cells) that invalidates the whole volume, e.g. a teleport. */
     private static final int TELEPORT_CELLS = 24;
@@ -71,8 +69,6 @@ public class BlockFogManager {
     private VulkanImage volume;
     private VulkanImage meta;
     private VulkanImage halfFog;
-    private VulkanImage dummyVolume3D;
-    private boolean dummyVolume3DInitialized = false;
 
     private ComputePipeline updatePipeline;
     private StorageBufferDescriptor uParamsDesc;
@@ -84,8 +80,6 @@ public class BlockFogManager {
     private ImageDescriptor uVolumeDesc;
     private ImageDescriptor uMetaDesc;
     private StorageBufferDescriptor uEmissiveFogDesc;
-    private AccelerationStructureDescriptor uTlasDesc;
-    private boolean updatePipelineRtEnabled = false;
 
     private ComputePipeline marchPipeline;
     private StorageBufferDescriptor mParamsDesc;
@@ -99,9 +93,6 @@ public class BlockFogManager {
     private StorageBufferDescriptor mDynLightsDesc;
     private AccelerationStructureDescriptor mTlasDesc;
     private boolean marchPipelineRtEnabled = false;
-
-    private StorageBuffer dummyAtmoParams;
-    private boolean dummyAtmoParamsCleared = false;
 
     private final VulkanImage[] clearReadBatch = new VulkanImage[1];
 
@@ -125,7 +116,6 @@ public class BlockFogManager {
     }
 
     private void createImages() {
-        ensureDummyVolume3D();
         if (HybridConfig.BLOCK_FOG_ENABLED) {
             ensureVolumeImages();
         }
@@ -134,19 +124,6 @@ public class BlockFogManager {
         this.halfFogInitialized = false;
         this.wasBlockFogEnabled = HybridConfig.BLOCK_FOG_ENABLED;
         this.hasPrevCell = false;
-    }
-
-    private void ensureDummyVolume3D() {
-        if (this.dummyVolume3D == null) {
-            this.dummyVolume3D = VulkanImage.builder(1, 1, 1)
-                    .setName("Hybrid BlockFogDummy3D")
-                    .setFormat(VK_FORMAT_B10G11R11_UFLOAT_PACK32)
-                    .setUsage(VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT)
-                    .setLinearFiltering(true)
-                    .setClamp(false)
-                    .createVulkanImage();
-            this.dummyVolume3DInitialized = false;
-        }
     }
 
     private void ensureVolumeImages() {
@@ -238,10 +215,8 @@ public class BlockFogManager {
 
     private void buildUpdatePipeline() {
         this.updatePipeline = HybridResourceUtil.cleanUpPipeline(this.updatePipeline);
-        boolean useRt = HybridConfig.isRtActive();
-        this.updatePipelineRtEnabled = useRt;
 
-        ComputePipeline.Builder builder = ComputePipeline.builder("block_fog_volume_update")
+        this.updatePipeline = ComputePipeline.builder("block_fog_volume_update")
                 .setShaderResource("/assets/vulkanmod/shaders/hybrid/block_fog_volume_update.comp")
                 .addStorageBuffer(this.uParamsDesc)
                 .addStorageBuffer(this.uLightsDesc)
@@ -251,23 +226,12 @@ public class BlockFogManager {
                 .addImageDescriptor(this.uVoxelAlbedoDesc)
                 .addImageDescriptor(this.uVolumeDesc)
                 .addImageDescriptor(this.uMetaDesc)
-                .addStorageBuffer(this.uEmissiveFogDesc);
-        if (useRt) {
-            this.uTlasDesc = new AccelerationStructureDescriptor(9, "tlas", VK_SHADER_STAGE_COMPUTE_BIT);
-            builder.addAccelerationStructure(this.uTlasDesc);
-            builder.setShaderDefines(Map.of("HYBRID_USE_RT", "1"));
-        } else {
-            this.uTlasDesc = null;
-            builder.setShaderDefines(Map.of("HYBRID_USE_RT", "0"));
-        }
-        this.updatePipeline = builder.build();
+                .addStorageBuffer(this.uEmissiveFogDesc)
+                .build();
     }
 
     public void rebuildPipelinesForRt() {
         boolean wantRt = HybridConfig.isRtActive();
-        if (this.updatePipelineRtEnabled != wantRt) {
-            buildUpdatePipeline();
-        }
         if (this.marchPipelineRtEnabled != wantRt) {
             buildMarchPipeline();
         }
@@ -325,18 +289,9 @@ public class BlockFogManager {
             VkCommandBuffer cmd,
             int camCellX, int camCellY, int camCellZ
     ) {
+        SharedDummyResources.ensureCleared(cmd);
         if (this.halfFog == null) {
             return;
-        }
-        ensureDummyVolume3D();
-        if (!this.dummyVolume3DInitialized && this.dummyVolume3D != null && cmd != null) {
-            try (MemoryStack stack = stackPush()) {
-                batchTransitionToGeneralForClear(cmd, stack, this.dummyVolume3D);
-                clearImage(cmd, stack, this.dummyVolume3D, 0.0f);
-                this.clearReadBatch[0] = this.dummyVolume3D;
-                VulkanImage.batchTransitionToShaderRead(stack, cmd, this.clearReadBatch);
-            }
-            this.dummyVolume3DInitialized = true;
         }
         if (!HybridConfig.BLOCK_FOG_ENABLED) {
             if (this.wasBlockFogEnabled) {
@@ -403,18 +358,12 @@ public class BlockFogManager {
         this.uVolumeDesc.setImage(this.volume);
         this.uMetaDesc.setImage(this.meta);
         this.uEmissiveFogDesc.setBuffer(lightGrid.getActiveEmissiveFogBuffer(frameIndex));
-        if (this.uTlasDesc != null) {
-            long tlasHandle = rtManager != null ? rtManager.getCurrentTlasHandle(frameIndex) : VK_NULL_HANDLE;
-            long tlasGen = rtManager != null ? rtManager.getCurrentTlasGeneration(frameIndex) : 0L;
-            if (tlasHandle == VK_NULL_HANDLE) {
-                return;
-            }
-            this.uTlasDesc.setAccelerationStructure(tlasHandle, tlasGen);
-        }
 
         // Compact 1/16 world-anchored dispatch over 64x32x32 2x2x4-cell blocks (65,536 threads).
         this.updatePipeline.dispatch(cmd, frameIndex,
-                (EXTENT_X / 2) / LOCAL_X, (EXTENT_Y / 2) / LOCAL_Y, (EXTENT_Z / 4) / LOCAL_Z);
+                HybridResourceUtil.divUp(EXTENT_X / 2, LOCAL_X),
+                HybridResourceUtil.divUp(EXTENT_Y / 2, LOCAL_Y),
+                HybridResourceUtil.divUp(EXTENT_Z / 4, LOCAL_Z));
     }
 
     public void dispatchHalfMarch(
@@ -477,17 +426,15 @@ public class BlockFogManager {
                 || voxelWorld == null || voxelWorld.getVoxelOccupancy() == null) {
             return;
         }
+        SharedDummyResources.ensureCleared(cmd);
         VulkanImage volImg = (isVolumeActive() && this.volume != null)
                 ? this.volume
-                : (this.dummyVolume3D != null ? this.dummyVolume3D : fallbackVolume3D);
-        if (volImg == null) {
-            return;
-        }
-        StorageBuffer atmoBuf = resolveAtmoParams(cmd, atmosphereManager, frameIndex);
+                : (fallbackVolume3D != null ? fallbackVolume3D : SharedDummyResources.getZero3D());
+        StorageBuffer atmoBuf = resolveAtmoParams(atmosphereManager, frameIndex);
         VulkanImage bsmImg = beerShadowMap != null ? beerShadowMap
                 : (atmosphereManager != null && atmosphereManager.getDummyWhiteBsm() != null
                         ? atmosphereManager.getDummyWhiteBsm()
-                        : shadowMap.getDepthImage());
+                        : SharedDummyResources.getWhite2D());
         this.mParamsDesc.setBuffer(paramsBuf);
         this.mDepthDesc.setImage(gbuffer.getDepth());
         this.mVolumeDesc.setImage(volImg);
@@ -496,7 +443,7 @@ public class BlockFogManager {
         this.mVoxelOccDesc.setImage(voxelWorld.getVoxelOccupancy());
         this.mBeerShadowDesc.setImage(bsmImg);
         this.mAtmoParamsDesc.setBuffer(atmoBuf);
-        this.mDynLightsDesc.setBuffer(dynLightsBuf != null ? dynLightsBuf : atmoBuf);
+        this.mDynLightsDesc.setBuffer(dynLightsBuf != null ? dynLightsBuf : SharedDummyResources.getZeroBuffer());
         if (this.mTlasDesc != null) {
             long tlasHandle = rtManager != null ? rtManager.getCurrentTlasHandle(frameIndex) : VK_NULL_HANDLE;
             long tlasGen = rtManager != null ? rtManager.getCurrentTlasGeneration(frameIndex) : 0L;
@@ -512,42 +459,14 @@ public class BlockFogManager {
         this.halfFogInitialized = true;
     }
 
-    private StorageBuffer resolveAtmoParams(VkCommandBuffer cmd, AtmosphereManager atmosphereManager, int frameIndex) {
+    private static StorageBuffer resolveAtmoParams(AtmosphereManager atmosphereManager, int frameIndex) {
         if (atmosphereManager != null) {
             StorageBuffer buf = atmosphereManager.getParamsBuffer(frameIndex);
             if (buf != null) {
                 return buf;
             }
         }
-        if (this.dummyAtmoParams == null) {
-            this.dummyAtmoParams = new StorageBuffer(
-                    "Hybrid BlockFogDummyAtmoParams", AtmosphereManager.PARAMS_BYTES,
-                    VK_BUFFER_USAGE_TRANSFER_DST_BIT, MemoryTypes.GPU_MEM);
-            this.dummyAtmoParamsCleared = false;
-        }
-        if (!this.dummyAtmoParamsCleared && cmd != null) {
-            vkCmdFillBuffer(cmd, this.dummyAtmoParams.getId(), 0L, VK_WHOLE_SIZE, 0);
-            try (MemoryStack stack = stackPush()) {
-                VkBufferMemoryBarrier2KHR.Buffer b = VkBufferMemoryBarrier2KHR.calloc(1, stack);
-                b.get(0)
-                        .sType(VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2_KHR)
-                        .srcStageMask(VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR)
-                        .srcAccessMask(VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR)
-                        .dstStageMask(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR)
-                        .dstAccessMask(VK_ACCESS_2_SHADER_READ_BIT_KHR)
-                        .srcQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED)
-                        .dstQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED)
-                        .buffer(this.dummyAtmoParams.getId())
-                        .offset(0L)
-                        .size(VK_WHOLE_SIZE);
-                VkDependencyInfoKHR dep = VkDependencyInfoKHR.calloc(stack)
-                        .sType(VK_STRUCTURE_TYPE_DEPENDENCY_INFO_KHR)
-                        .pBufferMemoryBarriers(b);
-                vkCmdPipelineBarrier2KHR(cmd, dep);
-            }
-            this.dummyAtmoParamsCleared = true;
-        }
-        return this.dummyAtmoParams;
+        return SharedDummyResources.getZeroBuffer();
     }
 
     private static void clearImage(VkCommandBuffer cmd, MemoryStack stack, VulkanImage image, float value) {
@@ -637,7 +556,7 @@ public class BlockFogManager {
     }
 
     public VulkanImage getDummyVolume3D() {
-        return this.dummyVolume3D;
+        return SharedDummyResources.getZero3D();
     }
 
     public void cleanUp() {
@@ -646,12 +565,5 @@ public class BlockFogManager {
         this.volume = HybridResourceUtil.freeImage(this.volume);
         this.meta = HybridResourceUtil.freeImage(this.meta);
         this.halfFog = HybridResourceUtil.freeImage(this.halfFog);
-        this.dummyVolume3D = HybridResourceUtil.freeImage(this.dummyVolume3D);
-        this.dummyVolume3DInitialized = false;
-        if (this.dummyAtmoParams != null) {
-            this.dummyAtmoParams.scheduleFree();
-            this.dummyAtmoParams = null;
-        }
-        this.dummyAtmoParamsCleared = false;
     }
 }

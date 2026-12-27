@@ -1,6 +1,11 @@
-#version 450
+#version 460
 #extension GL_GOOGLE_include_directive : enable
+#if defined(HYBRID_USE_RT) && HYBRID_USE_RT
+#extension GL_EXT_ray_query : require
+layout (binding = 19) uniform accelerationStructureEXT tlas;
+#endif
 
+#include "hybrid/rt_common.glsl"
 #include "hybrid/params.glsl"
 #include "hybrid/common.glsl"
 #include "hybrid/atmosphere.glsl"
@@ -433,7 +438,19 @@ vec3 sampleIrcAir(vec3 posCamRel) {
 }
 
 float evalSplashSunVis(vec3 posCamRel) {
-    if (params.flagsAndFrame.y == 0 || params.sunColorAndIntensity.w <= 0.001) {
+    if (params.sunColorAndIntensity.w <= 0.001) {
+        return 0.0;
+    }
+#if defined(HYBRID_USE_RT) && HYBRID_USE_RT
+    uint rtFlags = uint(params.tlasCamOffset.w + 0.5);
+    if ((rtFlags & (RT_FLAG_ACTIVE | RT_FLAG_FULL_SUN)) == (RT_FLAG_ACTIVE | RT_FLAG_FULL_SUN)) {
+        vec3 sunDir = normalize(params.sunDirAndElev.xyz);
+        return rtIsOccludedOpaque(
+            posCamRel + params.tlasCamOffset.xyz + vec3(0.0, 0.08, 0.0), sunDir, 0.02, 192.0,
+            RT_MASK_SOLID | RT_MASK_LEAVES | RT_MASK_ENTITY) ? 0.0 : 1.0;
+    }
+#endif
+    if (params.flagsAndFrame.y == 0) {
         return 0.0;
     }
     vec4 sc = params.shadowVP * vec4(posCamRel, 1.0);
@@ -447,6 +464,14 @@ float evalSplashSunVis(vec3 posCamRel) {
             }
         }
     }
+#if defined(HYBRID_USE_RT) && HYBRID_USE_RT
+    if ((rtFlags & RT_FLAG_ACTIVE) != 0u) {
+        vec3 sunDir = normalize(params.sunDirAndElev.xyz);
+        return rtIsOccludedOpaque(
+            posCamRel + params.tlasCamOffset.xyz + vec3(0.0, 0.08, 0.0), sunDir, 0.02, 192.0,
+            RT_MASK_SOLID | RT_MASK_LEAVES | RT_MASK_ENTITY) ? 0.0 : 1.0;
+    }
+#endif
     return 0.50;
 }
 
@@ -592,8 +617,10 @@ void respawnRainDrop(
     uint id,
     uint lod,
     bool initialFill,
-    inout uint rng
+    inout uint rng,
+    out vec3 outWind
 ) {
+    outWind = vec3(0.0);
     float innerR, outerR, halfH;
     rainShellBounds(lod, innerR, outerR, halfH);
 
@@ -651,7 +678,7 @@ void respawnRainDrop(
 
     bool alive = true;
     float minAirY = hmInBounds ? max((surfaceY - camY) + 0.20, -halfH * 0.45) : (-halfH * 0.45);
-    if (!allowsRain || minAirY >= halfH - 0.3) {
+    if (!allowsRain || minAirY >= halfH - 0.3 || rainStrength <= 0.001) {
         alive = false;
     } else if (initialFill) {
         posCamRel.y = mix(minAirY, halfH, pow(nextRand(rng), 1.25));
@@ -661,15 +688,19 @@ void respawnRainDrop(
         posCamRel.y = mix(minAirY, halfH, pow(nextRand(rng), 1.35));
     }
 
-    vec3 worldPosMod = params.camWorldPosAndTime.xyz + posCamRel;
-    vec3 wind = evalRainWindField(
-        worldPosMod,
-        params.camWorldPosAndTime.w,
-        baseWind,
-        params.windBaseAndStorm.z,
-        params.weatherRatesAndTurb.z,
-        storm
-    );
+    vec3 wind = vec3(0.0);
+    if (alive) {
+        vec3 worldPosMod = params.camWorldPosAndTime.xyz + posCamRel;
+        wind = evalRainWindField(
+            worldPosMod,
+            params.camWorldPosAndTime.w,
+            baseWind,
+            params.windBaseAndStorm.z,
+            params.weatherRatesAndTurb.z,
+            storm
+        );
+        outWind = wind;
+    }
 
     float varScale = mix(0.95, 0.42, params.weatherRatesAndTurb.w);
     vec3 jitterVel = vec3(
@@ -681,9 +712,17 @@ void respawnRainDrop(
     p.posAndDiam = vec4(posCamRel, diam);
     p.velAndPhase = vec4(wind + vec3(0.0, -vt, 0.0) + jitterVel, nextRand(rng) * 6.2831853);
     p.auxAndState = vec4(nextRand(rng) * (initialFill ? 1.5 : 0.0), 0.0, nextRand(rng), rainEncodeState(lod, alive));
-    if (rainStrength <= 0.001) {
-        p.auxAndState.w = rainEncodeState(lod, false);
-    }
+}
+
+void respawnRainDrop(
+    inout RainParticle p,
+    uint id,
+    uint lod,
+    bool initialFill,
+    inout uint rng
+) {
+    vec3 unusedWind;
+    respawnRainDrop(p, id, lod, initialFill, rng, unusedWind);
 }
 
 void main() {
@@ -810,13 +849,16 @@ void main() {
             || (prevPos.y < -halfH - 2.0)
             || (prevPos.y > halfH + 3.0);
 
+    bool didRespawn = false;
+    vec3 wind = vec3(0.0);
     if (resetAll || !alive || outOfBounds) {
-        respawnRainDrop(p, id, lod, resetAll, rng);
+        respawnRainDrop(p, id, lod, resetAll, rng, wind);
         rainParticles[id] = p;
         if (!rainIsAlive(p.auxAndState.w)) {
             return;
         }
         prevPos = p.posAndDiam.xyz;
+        didRespawn = true;
     }
 
     // Physical drag-relaxation integration toward wind + terminal velocity.
@@ -825,15 +867,17 @@ void main() {
     float tau = max(rainRelaxationTime(diam), 0.05);
     float dragAlpha = 1.0 - exp(-dt / tau);
 
-    vec3 worldPosMod = params.camWorldPosAndTime.xyz + prevPos;
-    vec3 wind = evalRainWindField(
-        worldPosMod,
-        timeSec,
-        params.windBaseAndStorm.xy,
-        params.windBaseAndStorm.z,
-        params.weatherRatesAndTurb.z,
-        params.windBaseAndStorm.w
-    );
+    if (!didRespawn) {
+        vec3 worldPosMod = params.camWorldPosAndTime.xyz + prevPos;
+        wind = evalRainWindField(
+            worldPosMod,
+            timeSec,
+            params.windBaseAndStorm.xy,
+            params.windBaseAndStorm.z,
+            params.weatherRatesAndTurb.z,
+            params.windBaseAndStorm.w
+        );
+    }
     vec3 targetVel = wind + vec3(0.0, -vt, 0.0);
     vec3 vel = mix(p.velAndPhase.xyz, targetVel, dragAlpha);
     vel.y = clamp(vel.y, -(vt + 0.8), -1.0);

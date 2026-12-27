@@ -59,7 +59,6 @@ public final class PostProcessManager {
     private StorageBufferDescriptor eStateDesc;
 
     private ComputePipeline bloomDownPipeline;
-    private StorageBufferDescriptor bdParamsDesc;
     private ImageDescriptor bdInDesc;
     private ImageDescriptor bdOutDesc;
 
@@ -136,12 +135,11 @@ public final class PostProcessManager {
                 .addStorageBuffer(this.eStateDesc)
                 .build();
 
-        this.bdParamsDesc = new StorageBufferDescriptor(0, "BloomParams", VK_SHADER_STAGE_COMPUTE_BIT);
-        this.bdInDesc = new ImageDescriptor(1, "sampler2D", "inSrc", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
-        this.bdOutDesc = new ImageDescriptor(2, "image2D", "outDst", VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
+        this.bdInDesc = new ImageDescriptor(0, "sampler2D", "inSrc", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+        this.bdOutDesc = new ImageDescriptor(1, "image2D", "outDst", VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
         this.bloomDownPipeline = ComputePipeline.builder("bloom_down")
                 .setShaderResource("/assets/vulkanmod/shaders/hybrid/bloom_downsample.comp")
-                .addStorageBuffer(this.bdParamsDesc)
+                .setPushConstantSize(16)
                 .addImageDescriptor(this.bdInDesc)
                 .addImageDescriptor(this.bdOutDesc)
                 .build();
@@ -335,7 +333,6 @@ public final class PostProcessManager {
                 sunElevation, cameraCut, dimMode, hasSkyLight, isSrgb, stormStrength);
 
         try (MemoryStack stack = stackPush()) {
-            ensureComputeReadLayout(stack, cmd, hdrColor, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
             ensureComputeReadLayout(stack, cmd, upscaledHdr, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
 
             // Barrier 1: transition bloomMip0 -> GENERAL and add WAR/WAW barrier on exposureStateBuffer
@@ -352,7 +349,7 @@ public final class PostProcessManager {
                     srcAccess = VK_ACCESS_2_SHADER_WRITE_BIT_KHR;
                 } else {
                     srcStage = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR;
-                    srcAccess = VK_ACCESS_2_SHADER_READ_BIT_KHR;
+                    srcAccess = 0L;
                 }
 
                 VkImageMemoryBarrier2.Buffer imgBarrier = VkImageMemoryBarrier2.calloc(1, stack);
@@ -376,7 +373,7 @@ public final class PostProcessManager {
                 VkBufferMemoryBarrier2.Buffer bufBarrier = VkBufferMemoryBarrier2.calloc(1, stack);
                 bufBarrier.sType$Default();
                 bufBarrier.srcStageMask(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR);
-                bufBarrier.srcAccessMask(VK_ACCESS_2_SHADER_READ_BIT_KHR | VK_ACCESS_2_SHADER_WRITE_BIT_KHR);
+                bufBarrier.srcAccessMask(VK_ACCESS_2_SHADER_WRITE_BIT_KHR);
                 bufBarrier.dstStageMask(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR);
                 bufBarrier.dstAccessMask(VK_ACCESS_2_SHADER_READ_BIT_KHR | VK_ACCESS_2_SHADER_WRITE_BIT_KHR);
                 bufBarrier.srcQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED);
@@ -403,11 +400,12 @@ public final class PostProcessManager {
 
             // 2. Half/quarter/eighth-res bloom sourced from native upscaledHdr so held torches,
             // enchanted swords, and native-res HDR effects bloom seamlessly alongside world lights.
-            this.bdParamsDesc.setBuffer(paramsBuf);
             this.bdInDesc.setImage(upscaledHdr);
             this.bdOutDesc.setImage(this.bloomMip0);
+            this.bloomDownPipeline.bind(cmd, frameIndex);
+            this.bloomDownPipeline.pushConstantsInt4(cmd, upscaledHdr.width, upscaledHdr.height, this.bloomMip0.width, 1);
             this.bloomDownPipeline.dispatch(
-                    cmd, frameIndex,
+                    cmd,
                     HybridResourceUtil.divUp(this.bloomMip0.width, 8),
                     HybridResourceUtil.divUp(this.bloomMip0.height, 8),
                     1
@@ -417,11 +415,12 @@ public final class PostProcessManager {
             this.bloomReadBatch[0] = this.bloomMip0;
             this.bloomWriteBatch[0] = this.bloomMip1;
             VulkanImage.batchTransitionToCompute(stack, cmd, this.bloomReadBatch, this.bloomWriteBatch);
-            this.bdParamsDesc.setBuffer(paramsBuf);
             this.bdInDesc.setImage(this.bloomMip0);
             this.bdOutDesc.setImage(this.bloomMip1);
+            this.bloomDownPipeline.bind(cmd, frameIndex);
+            this.bloomDownPipeline.pushConstantsInt4(cmd, this.bloomMip0.width, this.bloomMip0.height, this.bloomMip1.width, 0);
             this.bloomDownPipeline.dispatch(
-                    cmd, frameIndex,
+                    cmd,
                     HybridResourceUtil.divUp(this.bloomMip1.width, 8),
                     HybridResourceUtil.divUp(this.bloomMip1.height, 8),
                     1
@@ -431,11 +430,12 @@ public final class PostProcessManager {
             this.bloomReadBatch[0] = this.bloomMip1;
             this.bloomWriteBatch[0] = this.bloomMip2;
             VulkanImage.batchTransitionToCompute(stack, cmd, this.bloomReadBatch, this.bloomWriteBatch);
-            this.bdParamsDesc.setBuffer(paramsBuf);
             this.bdInDesc.setImage(this.bloomMip1);
             this.bdOutDesc.setImage(this.bloomMip2);
+            this.bloomDownPipeline.bind(cmd, frameIndex);
+            this.bloomDownPipeline.pushConstantsInt4(cmd, this.bloomMip1.width, this.bloomMip1.height, this.bloomMip2.width, 0);
             this.bloomDownPipeline.dispatch(
-                    cmd, frameIndex,
+                    cmd,
                     HybridResourceUtil.divUp(this.bloomMip2.width, 8),
                     HybridResourceUtil.divUp(this.bloomMip2.height, 8),
                     1

@@ -33,6 +33,7 @@ import net.minecraft.world.phys.Vec3;
 import net.vulkanmod.Initializer;
 import net.vulkanmod.render.shader.PipelineManager;
 import net.vulkanmod.render.chunk.buffer.DrawBuffers;
+import net.vulkanmod.render.chunk.buffer.DrawParametersBuffer;
 import net.vulkanmod.render.chunk.build.RenderRegionBuilder;
 import net.vulkanmod.render.chunk.build.task.TaskDispatcher;
 import net.vulkanmod.render.chunk.build.task.ChunkTask;
@@ -569,13 +570,36 @@ public class WorldRenderer {
         this.renderRegionCache.remove(x, z);
     }
 
+    private static boolean chunkAreaHasTranslucentDraws(ChunkArea chunkArea) {
+        var queue = chunkArea.sectionQueue;
+        int size = queue.size();
+        if (size <= 0) {
+            return false;
+        }
+        DrawBuffers drawBuffers = chunkArea.drawBuffers;
+        if (drawBuffers.getAreaBuffer(TerrainRenderType.TRANSLUCENT) == null) {
+            return false;
+        }
+        long basePtr = drawBuffers.getDrawParamsPtr();
+        int rtOrd = TerrainRenderType.TRANSLUCENT.ordinal();
+        int facing = DrawBuffers.UNDEFINED_FACING_IDX;
+        for (int i = size - 1; i >= 0; i--) {
+            RenderSection section = queue.get(i);
+            long ptr = DrawParametersBuffer.getParamsPtr(basePtr, section.inAreaIndex, rtOrd, facing);
+            if (DrawParametersBuffer.getIndexCount(ptr) > 0) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     public boolean hasTranslucentSections() {
         if (this.sectionGraph == null) {
             return false;
         }
-        for (Iterator<ChunkArea> iterator = this.sectionGraph.getChunkAreaQueue().iterator(true); iterator.hasNext(); ) {
-            ChunkArea chunkArea = iterator.next();
-            if (chunkArea.sectionQueue.size() > 0 && chunkArea.drawBuffers.getAreaBuffer(TerrainRenderType.TRANSLUCENT) != null) {
+        var areaQueue = this.sectionGraph.getChunkAreaQueue().queue();
+        for (int i = areaQueue.size() - 1; i >= 0; i--) {
+            if (chunkAreaHasTranslucentDraws(areaQueue.get(i))) {
                 return true;
             }
         }
@@ -607,24 +631,38 @@ public class WorldRenderer {
         int fadeTimeMs = (int) (fadeTime * 1000);
         float fadeTimeInv = fadeTime > 0 ? 1.0f / (fadeTime * 1000.0f) : 1.0f;
 
+        final int currentFrame = Renderer.getCurrentFrame();
+        final boolean indirectDraw = Initializer.CONFIG.indirectDraw
+                && this.indirectBuffers != null
+                && currentFrame < this.indirectBuffers.length;
+
         for (Iterator<ChunkArea> iterator = this.sectionGraph.getChunkAreaQueue().iterator(true); iterator.hasNext(); ) {
             ChunkArea chunkArea = iterator.next();
+            if (!chunkAreaHasTranslucentDraws(chunkArea)) {
+                continue;
+            }
             var queue = chunkArea.sectionQueue;
             DrawBuffers drawBuffers = chunkArea.drawBuffers;
-            if (drawBuffers.getAreaBuffer(TerrainRenderType.TRANSLUCENT) != null && queue.size() > 0) {
-                drawBuffers.bindBuffers(
-                        Renderer.getCommandBuffer(), pipeline, TerrainRenderType.TRANSLUCENT,
-                        sectionData,
-                        camX, camY, camZ,
-                        currentTimeMs, fadeTimeMs, fadeTimeInv
-                );
-                renderer.uploadAndBindUBOs(pipeline);
+            drawBuffers.bindBuffers(
+                    Renderer.getCommandBuffer(), pipeline, TerrainRenderType.TRANSLUCENT,
+                    sectionData,
+                    camX, camY, camZ,
+                    currentTimeMs, fadeTimeMs, fadeTimeInv
+            );
+            renderer.uploadAndBindUBOs(pipeline);
+            if (indirectDraw) {
+                drawBuffers.buildDrawBatchesIndirect(cameraPos, this.indirectBuffers[currentFrame], queue, TerrainRenderType.TRANSLUCENT);
+            } else {
                 drawBuffers.buildDrawBatchesDirect(cameraPos, queue, TerrainRenderType.TRANSLUCENT);
             }
         }
 
-        VRenderSystem.setModelOffset(0, 0, 0);
-        renderer.pushConstants(pipeline);
+        if (indirectDraw) {
+            this.indirectBuffers[currentFrame].submitUploads();
+        } else {
+            VRenderSystem.setModelOffset(0, 0, 0);
+            renderer.pushConstants(pipeline);
+        }
     }
 
     public SectionGrid getSectionGrid() {

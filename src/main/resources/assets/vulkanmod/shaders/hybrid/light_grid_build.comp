@@ -1,4 +1,5 @@
 #version 460
+#extension GL_KHR_shader_subgroup_ballot : enable
 
 layout (local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
 
@@ -65,13 +66,28 @@ void main() {
         barrier();
 
         int idx = base + localIdx;
+        bool inRange = false;
+        vec4 pr = vec4(0.0);
         if (idx < lightCount) {
-            vec4 pr = lights[idx].posAndRadius;
+            pr = lights[idx].posAndRadius;
             vec3 closestWg = clamp(pr.xyz, wgMin, wgMax);
             vec3 diffWg = pr.xyz - closestWg;
             float r = pr.w;
-            if (dot(diffWg, diffWg) <= r * r) {
-                uint slot = atomicAdd(sHitCount, 1u);
+            inRange = dot(diffWg, diffWg) <= r * r;
+        }
+
+        uvec4 b = subgroupBallot(inRange);
+        uint cnt = subgroupBallotBitCount(b);
+        uint sgBase = 0u;
+        if (cnt > 0u) {
+            if (subgroupElect()) {
+                sgBase = atomicAdd(sHitCount, cnt);
+            }
+            sgBase = subgroupBroadcastFirst(sgBase);
+        }
+        if (inRange) {
+            uint slot = sgBase + subgroupBallotExclusiveBitCount(b);
+            if (slot < 64u) {
                 vec4 cp = lights[idx].colorAndPower;
                 float lum = dot(cp.rgb, vec3(0.2126, 0.7152, 0.0722));
                 sPosRadius[slot] = pr;
@@ -81,7 +97,7 @@ void main() {
         }
         barrier();
 
-        uint hits = sHitCount;
+        uint hits = min(sHitCount, 64u);
         for (uint j = 0u; j < hits; ++j) {
             vec4 pr = sPosRadius[j];
             vec3 closest = clamp(pr.xyz, cellMin, cellMax);

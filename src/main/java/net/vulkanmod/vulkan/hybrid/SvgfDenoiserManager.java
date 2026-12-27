@@ -248,7 +248,8 @@ public class SvgfDenoiserManager {
                 this.aOutAtrousDesc.setImage(dst);
 
                 this.atrousPipeline.bind(cmd, frameIndex);
-                this.atrousPipeline.pushConstantsInt4(cmd, this.width, this.height, ATROUS_STEPS[s], 0);
+                int isLastPass = (s == ATROUS_STEPS.length - 1) ? 1 : 0;
+                this.atrousPipeline.pushConstantsInt4(cmd, this.width, this.height, ATROUS_STEPS[s], isLastPass);
                 this.atrousPipeline.dispatch(cmd, gx, gy, 1);
             }
 

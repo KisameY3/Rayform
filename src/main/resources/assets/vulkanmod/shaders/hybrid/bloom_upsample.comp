@@ -1,4 +1,7 @@
 #version 450
+#extension GL_GOOGLE_include_directive : enable
+
+#include "hybrid/common.glsl"
 
 layout (local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
@@ -29,11 +32,6 @@ void main() {
     low *= (1.0 / 16.0);
 
     vec3 high = texelFetch(inHighMip, px, 0).rgb;
-    vec3 blended = low * 0.65 + high * 0.35;
-    blended = vec3(
-        isnan(blended.r) || isinf(blended.r) ? 0.0 : max(blended.r, 0.0),
-        isnan(blended.g) || isinf(blended.g) ? 0.0 : max(blended.g, 0.0),
-        isnan(blended.b) || isinf(blended.b) ? 0.0 : max(blended.b, 0.0)
-    );
+    vec3 blended = sanitizeRgb(low * 0.65 + high * 0.35, 65000.0);
     imageStore(outUp, px, vec4(blended, 1.0));
 }

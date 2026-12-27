@@ -216,10 +216,11 @@ public final class VoxelBlockClassifier {
     private VoxelBlockClassifier() {
     }
 
-    public static synchronized void clearCache() {
-        cacheEpoch++;
-        STATE_CACHE = null;
-        STATIC_COLOR_CACHE.clear();
+    public static void clearCache() {
+        // STATE_CACHE and STATIC_COLOR_CACHE depend strictly on immutable Block.BLOCK_STATE_REGISTRY
+        // entries (biome tints are resolved dynamically per-position via RenderRegion), never on
+        // ClientLevel. Retaining them across allChanged() / dimension switches avoids unnecessary
+        // rebuilds and synchronized lock contention across chunk worker threads.
     }
 
     public static int classifyAndPack(BlockState state, FluidState fluidState, RenderRegion region, BlockPos pos) {

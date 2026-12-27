@@ -90,11 +90,9 @@ bool sharcQuery(vec3 posTlas, vec3 normal, float camDist, out vec3 outRad, out f
     uint baseSlot = key.x & SHARC_MASK;
     for (uint i = 0u; i < SHARC_PROBE_LEN; ++i) {
         uint slot = (baseSlot + i) & SHARC_MASK;
-#ifdef SHARC_ACCUM_BINDING
-        uvec2 k = uvec2(atomicOr(sharcKeys[slot].x, 0u), atomicOr(sharcKeys[slot].y, 0u));
-#else
+        // Normal cached load: sharcResolved is strictly read-only during Window A, and any slot
+        // newly claimed in Window A still has sharcResolved[slot].a == 0.0 so v.a > 0.01 ignores it.
         uvec2 k = sharcKeys[slot];
-#endif
         if (k.x == key.x && k.y == key.y) {
             vec4 v = sharcResolved[slot];
             if (v.a > 0.01 && !any(isnan(v.rgb)) && !any(isinf(v.rgb))) {

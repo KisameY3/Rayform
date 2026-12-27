@@ -64,12 +64,29 @@ vec2 evalRainImpactRippleGrad(vec2 surfMod1024XZ, float surfWorldY, float timeSe
     ivec2 baseCell = ivec2(floor(p));
     vec2 surfLocal = p - vec2(baseCell);
     float maxLife = forWater ? RAIN_RIPPLE_MAX_LIFE_WATER : RAIN_RIPPLE_MAX_LIFE_PUDDLE;
+    float maxR = forWater ? 0.46 : 0.34;
+    float maxR2 = maxR * maxR;
+    float maxRCell = maxR * RAIN_RIPPLE_INV_CELL;
+    float maxRCell2 = maxRCell * maxRCell;
+    float k = forWater ? 88.0 : 102.0; // wavelength ~6.2-7.1 cm
+    float envW = forWater ? 0.058 : 0.046;
+    float invEnvW2 = 1.0 / max(envW * envW, 1e-5);
+    float invEnvW2Trail = 1.0 / max(envW * envW * 1.35, 1e-5);
+    float baseWaveSpeed = forWater ? 0.68 : 0.58;
+    float baseAmp = forWater ? 0.34 : 0.28;
     vec2 grad = vec2(0.0);
 
     for (int dy = -1; dy <= 1; dy++) {
+        float minDy = (dy < 0) ? surfLocal.y : ((dy > 0) ? (1.0 - surfLocal.y) : 0.0);
+        float minDy2 = minDy * minDy;
+        if (minDy2 >= maxRCell2) continue;
         for (int dx = -1; dx <= 1; dx++) {
+            float minDx = (dx < 0) ? surfLocal.x : ((dx > 0) ? (1.0 - surfLocal.x) : 0.0);
+            if (minDx * minDx + minDy2 >= maxRCell2) continue;
+
             ivec2 nCell = baseCell + ivec2(dx, dy);
             uint wrapIdx = rainRippleCellIndex(nCell);
+            if (rainRippleCursor[wrapIdx] == 0u) continue;
             uint expectedTag = rainRippleCellTag(nCell);
             uint baseSlot = wrapIdx * RAIN_RIPPLE_SLOTS_PER_CELL;
 
@@ -87,33 +104,32 @@ vec2 evalRainImpactRippleGrad(vec2 surfMod1024XZ, float surfWorldY, float timeSe
                 vec2 hitLocal = vec2(float(dx), float(dy)) + unpackUnorm2x16(slot.localXZPacked);
                 vec2 diffM = (surfLocal - hitLocal) * RAIN_RIPPLE_CELL_SIZE;
                 float dist2 = dot(diffM, diffM);
-                float maxR = forWater ? 0.46 : 0.34;
-                if (dist2 >= maxR * maxR || dist2 < 1e-6) continue;
+                if (dist2 >= maxR2 || dist2 < 1e-6) continue;
 
                 float r = sqrt(dist2);
+                vec2 dir = diffM / r;
                 float energy = 0.55 + 0.75 * rainRippleUnpackEnergy(slot.meta);
-                float waveSpeed = (forWater ? 0.68 : 0.58) + 0.14 * energy;
+                float waveSpeed = baseWaveSpeed + 0.14 * energy;
                 float lifeNorm = clamp(age / maxLife, 0.0, 1.0);
                 float fade = smoothstep(0.0, 0.032, age) * (1.0 - lifeNorm) * (1.0 - lifeNorm);
 
                 // Crisp 2-crest damped capillary ring wave (analytical dH/dr).
                 float front = waveSpeed * age;
-                float k = forWater ? 88.0 : 102.0; // wavelength ~6.2-7.1 cm
                 float dr = r - front;
-                float envW = forWater ? 0.058 : 0.046;
-                float env = exp(-(dr * dr) / max(envW * envW, 1e-5));
+                float env = exp(-(dr * dr) * invEnvW2);
                 // Leading crest + subtle trailing harmonic ring
                 float phase = dr * k;
-                float dHdr = cos(phase) * env + 0.42 * cos(phase * 1.45 + 1.1) * exp(-((dr + 0.055) * (dr + 0.055)) / max(envW * envW * 1.35, 1e-5));
+                float drTrail = dr + 0.055;
+                float dHdr = cos(phase) * env + 0.42 * cos(phase * 1.45 + 1.1) * exp(-(drTrail * drTrail) * invEnvW2Trail);
                 // Fade very center to avoid singularity at r -> 0
                 float rFade = smoothstep(0.008, 0.035, r) * (1.0 - smoothstep(maxR * 0.75, maxR, r));
-                float amp = (forWater ? 0.34 : 0.28) * energy * fade * rFade;
+                float amp = baseAmp * energy * fade * rFade;
                 vec2 biasVec = vec2(
                     float(bitfieldExtract(int(slot.meta), 18, 4)),
                     float(bitfieldExtract(int(slot.meta), 22, 4))
                 ) * (1.0 / 7.0);
-                amp *= clamp(1.0 + 0.28 * dot(diffM / r, biasVec), 0.72, 1.28);
-                grad += (diffM / r) * (dHdr * amp);
+                amp *= clamp(1.0 + 0.28 * dot(dir, biasVec), 0.72, 1.28);
+                grad += dir * (dHdr * amp);
             }
         }
     }
