@@ -10,6 +10,8 @@ import net.minecraft.world.level.chunk.LevelChunkSection;
 import net.vulkanmod.render.chunk.build.RenderRegion;
 import org.joml.Vector3f;
 
+import java.util.Arrays;
+
 public class BiomeData {
     private static final int ZOOM_LENGTH = 4;
     private static final int BIOMES_PER_SECTION = 4 * 4 * 4;
@@ -35,27 +37,25 @@ public class BiomeData {
                                   .lookupOrThrow(Registries.BIOME)
                                   .getOrThrow(Biomes.PLAINS)
                                   .value();
+        getBiomeData(defaultValue, chunkSection, secX, secY, secZ);
+    }
 
+    public void getBiomeData(Biome defaultValue, LevelChunkSection chunkSection, int secX, int secY, int secZ) {
         int baseIdx = getRelativeSectionIdx(secX, secY, secZ);
 
-        for (int x = 0; x < 4; x++) {
-            for (int y = 0; y < 4; y++) {
-                for (int z = 0; z < 4; z++) {
-                    int relIdx = getRelativeIdx(x, y, z);
-                    int idx = baseIdx + relIdx;
-
-                    if (chunkSection != null) {
-                        biomes[idx] = chunkSection.getNoiseBiome(x, y, z)
-                                                  .value();
+        if (chunkSection != null) {
+            for (int x = 0; x < 4; x++) {
+                for (int y = 0; y < 4; y++) {
+                    for (int z = 0; z < 4; z++) {
+                        int relIdx = getRelativeIdx(x, y, z);
+                        biomes[baseIdx + relIdx] = chunkSection.getNoiseBiome(x, y, z)
+                                                               .value();
                     }
-                    else {
-                        biomes[idx] = defaultValue;
-                    }
-
                 }
             }
+        } else {
+            Arrays.fill(biomes, baseIdx, baseIdx + BIOMES_PER_SECTION, defaultValue);
         }
-
     }
 
     public Biome getBiome(int blockX, int blockY, int blockZ) {

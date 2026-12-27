@@ -32,6 +32,8 @@ public class SwapChain extends Framebuffer {
     // Necessary until tearing-control-unstable-v1 is fully implemented on all GPU Drivers for Wayland
     // (As Immediate Mode (and by extension Screen tearing) doesn't exist on some Wayland installations currently)
     private static final int defUncappedMode = checkPresentMode(VK_PRESENT_MODE_IMMEDIATE_KHR, VK_PRESENT_MODE_MAILBOX_KHR);
+    // Prefer adaptive VSync (FIFO_RELAXED) so occasional frames slightly over refresh never snap to half refresh rate
+    private static final int defVsyncMode = checkPresentMode(VK_PRESENT_MODE_FIFO_RELAXED_KHR, VK_PRESENT_MODE_FIFO_KHR);
 
     private final Long2ReferenceOpenHashMap<long[]> FBO_map = new Long2ReferenceOpenHashMap<>();
 
@@ -86,9 +88,16 @@ public class SwapChain extends Framebuffer {
                 return;
             }
 
-            int requestedImages = surfaceProperties.capabilities.minImageCount() + 1;
-            if (surfaceProperties.capabilities.maxImageCount() > 0 && requestedImages > surfaceProperties.capabilities.maxImageCount()) {
-                requestedImages = surfaceProperties.capabilities.maxImageCount();
+            int minImages = surfaceProperties.capabilities.minImageCount();
+            int maxImages = surfaceProperties.capabilities.maxImageCount();
+            int framesNum = Math.max(1, Initializer.CONFIG.frameQueueSize);
+            boolean isFifoMode = presentMode == VK_PRESENT_MODE_FIFO_KHR
+                    || presentMode == VK_PRESENT_MODE_FIFO_RELAXED_KHR;
+            int requestedImages = isFifoMode
+                    ? Math.max(minImages, framesNum)
+                    : Math.max(minImages + 1, framesNum);
+            if (maxImages > 0 && requestedImages > maxImages) {
+                requestedImages = maxImages;
             }
 
             IntBuffer imageCount = stack.ints(requestedImages);
@@ -159,6 +168,12 @@ public class SwapChain extends Framebuffer {
 
             this.width = extent2D.width();
             this.height = extent2D.height();
+
+            Initializer.LOGGER.info(
+                    "[SwapChain] Created {}x{} swapchain: presentMode={}, vsync={}, requestedImages={}, actualImages={} (min={}, max={})",
+                    this.width, this.height, getDisplayModeString(presentMode), this.vsync,
+                    requestedImages, imageCount.get(0), minImages, maxImages
+            );
 
             for (int i = 0; i < pSwapchainImages.capacity(); i++) {
                 long imageId = pSwapchainImages.get(i);
@@ -281,7 +296,7 @@ public class SwapChain extends Framebuffer {
     }
 
     private int getPresentMode(IntBuffer availablePresentModes) {
-        int requestedMode = vsync ? VK_PRESENT_MODE_FIFO_KHR : defUncappedMode;
+        int requestedMode = vsync ? defVsyncMode : defUncappedMode;
 
         // FIFO mode is the only mode that has to be supported
         if (requestedMode == VK_PRESENT_MODE_FIFO_KHR)

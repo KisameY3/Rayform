@@ -11,6 +11,8 @@ import net.vulkanmod.render.shader.PipelineManager;
 import net.vulkanmod.render.chunk.WorldRenderer;
 import net.vulkanmod.render.chunk.buffer.UploadManager;
 import net.vulkanmod.render.profiling.Profiler;
+import net.vulkanmod.render.profiling.hud.CpuFrameTimings;
+import net.vulkanmod.render.profiling.hud.FrameMetricsRing;
 import net.vulkanmod.render.texture.ImageUploadHelper;
 import net.vulkanmod.vulkan.device.DeviceManager;
 import net.vulkanmod.vulkan.framebuffer.Framebuffer;
@@ -33,6 +35,7 @@ import net.vulkanmod.vulkan.texture.VulkanImage;
 import net.vulkanmod.vulkan.util.VUtil;
 import net.vulkanmod.vulkan.util.VkResult;
 import org.lwjgl.PointerBuffer;
+import org.lwjgl.glfw.GLFW;
 import org.lwjgl.system.MemoryStack;
 import org.lwjgl.system.MemoryUtil;
 import org.lwjgl.vulkan.*;
@@ -43,12 +46,14 @@ import java.nio.LongBuffer;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.locks.LockSupport;
 
 import static net.vulkanmod.vulkan.Vulkan.*;
 import static org.lwjgl.opengl.GL11.GL_COLOR_BUFFER_BIT;
 import static org.lwjgl.opengl.GL11.GL_DEPTH_BUFFER_BIT;
 import static org.lwjgl.system.MemoryStack.stackPush;
 import static org.lwjgl.vulkan.EXTDebugUtils.*;
+import static org.lwjgl.vulkan.KHRAccelerationStructure.VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR;
 import static org.lwjgl.vulkan.KHRSwapchain.*;
 import static org.lwjgl.vulkan.VK10.*;
 
@@ -58,6 +63,12 @@ public class Renderer {
     private static VkDevice device;
 
     private static boolean swapChainUpdate = false;
+
+    private static final boolean LOW_LATENCY_PACING =
+            !"false".equalsIgnoreCase(System.getProperty("vulkanmod.lowLatencyPacing", "true"));
+    private static final float PACING_GPU_CUSHION_MS = 2.0f;
+    private static final float PACING_MAX_GPU_FRACTION = 0.65f;
+    private static final long PACING_SPIN_RESERVE_NS = 250_000L;
 
     public static void initRenderer() {
         INSTANCE = new Renderer();
@@ -116,7 +127,7 @@ public class Renderer {
     private volatile boolean pendingHybridToggle = false;
     private volatile boolean pendingHybridEnabled = false;
 
-    private int activeTargetSignature = 0;
+    private int activeTargetSignature = RenderTargetKind.SWAPCHAIN;
     private MrtGbuffer activeMrtGbuffer;
     private boolean mrtBound = false;
     private boolean hybridWorldPassActive = false;
@@ -124,6 +135,14 @@ public class Renderer {
     private boolean dynamicRenderingActive = false;
 
     private final List<Runnable> onResizeCallbacks = new ObjectArrayList<>();
+
+    private float emaGpuMs = 0.0f;
+    private float emaCpuActiveMs = 0.0f;
+    private boolean hasGpuEma = false;
+    private boolean hasCpuActiveEma = false;
+    private float lastPacingSleepMs = 0.0f;
+    private long lastPacingGpuCompletedFrames = -1L;
+    private long frameActiveWorkStartNs = 0L;
 
     public Renderer() {
         device = Vulkan.getVkDevice();
@@ -263,10 +282,15 @@ public class Renderer {
         p.round();
         p.push("Frame_ops");
 
-        drawer.resetBuffers(currentFrame);
+        CpuFrameTimings.getInstance().beginSpan(CpuFrameTimings.CpuSpan.UPLOADS);
+        try {
+            drawer.resetBuffers(currentFrame);
 
-        WorldRenderer.getInstance().uploadSections();
-        UploadManager.INSTANCE.submitUploads();
+            WorldRenderer.getInstance().uploadSections();
+            UploadManager.INSTANCE.submitUploads(!HybridConfig.useRtAsyncBuild());
+        } finally {
+            CpuFrameTimings.getInstance().endSpan(CpuFrameTimings.CpuSpan.UPLOADS);
+        }
     }
 
     public void beginFrame() {
@@ -274,6 +298,9 @@ public class Renderer {
         boolean isTopLevel = (this.recursion == 1);
         boolean begun = false;
         try {
+            if (isTopLevel) {
+                CpuFrameTimings.getInstance().beginFrameWall();
+            }
             // In case this is a recursive call end prev frame before handling swapchain updates
             if (this.recursion > 1) {
                 this.endFrame();
@@ -294,9 +321,29 @@ public class Renderer {
 
             final int maxAcquireAttempts = 3;
             for (int attempt = 0; attempt < maxAcquireAttempts; attempt++) {
-                vkWaitForFences(device, inFlightFences.get(currentFrame), true, VUtil.UINT64_MAX);
+                long fenceStartNs = System.nanoTime();
+                CpuFrameTimings.getInstance().beginSpan(CpuFrameTimings.CpuSpan.FENCE_WAIT);
+                try {
+                    vkWaitForFences(device, inFlightFences.get(currentFrame), true, VUtil.UINT64_MAX);
+                } finally {
+                    CpuFrameTimings.getInstance().endSpan(CpuFrameTimings.CpuSpan.FENCE_WAIT);
+                }
+                float fenceWaitMs = (float) ((System.nanoTime() - fenceStartNs) * 1e-6);
                 markSlotFenceCompleted(currentFrame);
                 gpuPassProfiler.onFrameFenceCompleted(currentFrame);
+
+                if (isTopLevel && attempt == 0) {
+                    updateGpuPacingEma();
+                    applyLowLatencyPacing(fenceWaitMs);
+
+                    if (!swapChainUpdate) {
+                        GLFW.glfwPollEvents();
+                        if (swapChainUpdate && !recordingCmds) {
+                            recreateSwapChain();
+                            swapChainUpdate = false;
+                        }
+                    }
+                }
 
                 if (!swapChain.hasImages()) {
                     imageIndex = 0;
@@ -307,6 +354,7 @@ public class Renderer {
 
                 int vkResult;
                 int acquiredIdx;
+                CpuFrameTimings.getInstance().beginSpan(CpuFrameTimings.CpuSpan.ACQUIRE);
                 try (MemoryStack stack = stackPush()) {
                     IntBuffer pImageIndex = stack.callocInt(1);
                     long semaphore = imageAvailableSemaphores.get(currentFrame);
@@ -314,6 +362,8 @@ public class Renderer {
                     vkResult = vkAcquireNextImageKHR(device, swapChain.getId(), VUtil.UINT64_MAX,
                                                      semaphore, VK_NULL_HANDLE, pImageIndex);
                     acquiredIdx = pImageIndex.get(0);
+                } finally {
+                    CpuFrameTimings.getInstance().endSpan(CpuFrameTimings.CpuSpan.ACQUIRE);
                 }
 
                 if (vkResult == VK_ERROR_OUT_OF_DATE_KHR) {
@@ -351,6 +401,10 @@ public class Renderer {
                 break;
             }
 
+            if (isTopLevel) {
+                this.frameActiveWorkStartNs = System.nanoTime();
+            }
+
             p.pop();
             p.push("Begin_rendering");
 
@@ -372,6 +426,7 @@ public class Renderer {
             }
 
             p.pop();
+            CpuFrameTimings.getInstance().beginSpan(CpuFrameTimings.CpuSpan.TICK_AND_CULL);
             begun = true;
         } finally {
             if (!begun && this.recursion > 0) {
@@ -409,6 +464,9 @@ public class Renderer {
         }
         this.recursion--;
 
+        CpuFrameTimings.getInstance().endSpan(CpuFrameTimings.CpuSpan.POST_HAND_HUD);
+        CpuFrameTimings.getInstance().endSpan(CpuFrameTimings.CpuSpan.TICK_AND_CULL);
+
         Profiler p = Profiler.getMainProfiler();
         p.push("End_rendering");
 
@@ -435,6 +493,9 @@ public class Renderer {
         waitFences();
 
         submitFrame();
+        if (this.recursion == 0) {
+            recordCpuActiveWorkSample();
+        }
         if (capturingScreenshot) {
             hybridWorldRenderer.finalizeScreenshotAndQuitIfRequested(submittedFence, swapChain);
         }
@@ -448,6 +509,7 @@ public class Renderer {
     }
 
     private void submitFrame() {
+        CpuFrameTimings.getInstance().beginSpan(CpuFrameTimings.CpuSpan.SUBMIT_PRESENT);
         try (MemoryStack stack = stackPush()) {
             int vkResult;
 
@@ -464,8 +526,9 @@ public class Renderer {
 
             Synchronization.INSTANCE.getWaitSemaphores(waitSemaphores);
 
+            int uploadWaitStageMask = getUploadWaitDstStageMask();
             for (int i = 0; i < waitSemaphoreCount; i++) {
-                waitDstStageMask.put(i, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT);
+                waitDstStageMask.put(i, uploadWaitStageMask);
             }
 
             if (waitAcquire) {
@@ -529,6 +592,8 @@ public class Renderer {
                 swapChain.setAcquired(false);
                 this.imageAcquireWaited = false;
             }
+        } finally {
+            CpuFrameTimings.getInstance().endSpan(CpuFrameTimings.CpuSpan.SUBMIT_PRESENT);
         }
     }
 
@@ -573,8 +638,9 @@ public class Renderer {
                 IntBuffer waitDstStageMask = stack.mallocInt(totalWaitSemaphores);
 
                 Synchronization.INSTANCE.getWaitSemaphores(waitSemaphores);
+                int uploadWaitStageMask = getUploadWaitDstStageMask();
                 for (int i = 0; i < waitSemaphoreCount; i++) {
-                    waitDstStageMask.put(i, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT);
+                    waitDstStageMask.put(i, uploadWaitStageMask);
                 }
                 if (waitAcquire) {
                     waitSemaphores.put(totalWaitSemaphores - 1, imageAvailableSemaphores.get(currentFrame));
@@ -677,7 +743,7 @@ public class Renderer {
                 this.hybridWorldRenderer.endHandPassIfOpen(commandBuffer);
             } else {
                 this.hybridHandPassActive = false;
-                this.activeTargetSignature = 0;
+                this.activeTargetSignature = RenderTargetKind.SWAPCHAIN;
                 this.dynamicRenderingActive = false;
             }
             return;
@@ -690,7 +756,7 @@ public class Renderer {
                 }
             } finally {
                 this.mrtBound = false;
-                this.activeTargetSignature = 0;
+                this.activeTargetSignature = RenderTargetKind.SWAPCHAIN;
                 this.boundRenderPass = null;
                 this.boundFramebuffer = null;
                 this.dynamicRenderingActive = false;
@@ -721,7 +787,7 @@ public class Renderer {
 
         if (this.boundFramebuffer != framebuffer || this.mrtBound) {
             this.endRenderPass(currentCmdBuffer);
-            this.activeTargetSignature = 0;
+            this.activeTargetSignature = RenderTargetKind.SWAPCHAIN;
 
             try (MemoryStack stack = stackPush()) {
                 framebuffer.beginRenderPass(currentCmdBuffer, renderPass, stack);
@@ -755,7 +821,7 @@ public class Renderer {
 
         this.activeMrtGbuffer = gbuffer;
         this.mrtBound = true;
-        this.activeTargetSignature = 1;
+        this.activeTargetSignature = RenderTargetKind.MRT_GBUFFER;
         this.boundRenderPass = null;
         this.boundFramebuffer = gbuffer.asFramebuffer();
 
@@ -776,7 +842,7 @@ public class Renderer {
                 this.hybridWorldRenderer.endHandPassIfOpen(commandBuffer);
             } else {
                 this.hybridHandPassActive = false;
-                this.activeTargetSignature = 0;
+                this.activeTargetSignature = RenderTargetKind.SWAPCHAIN;
                 this.dynamicRenderingActive = false;
             }
             return;
@@ -787,7 +853,7 @@ public class Renderer {
         }
         VRenderSystem.disablePolygonOffset();
         this.hybridWorldPassActive = false;
-        this.activeTargetSignature = 0;
+        this.activeTargetSignature = RenderTargetKind.SWAPCHAIN;
     }
 
     public void setActiveTargetSignature(int signature) {
@@ -847,6 +913,10 @@ public class Renderer {
         Vulkan.waitIdle();
         markAllSubmittedFramesCompleted();
         gpuPassProfiler.invalidateAllFrames();
+        resetPacingState();
+        gpuPassProfiler.resetRollingStats();
+        FrameMetricsRing.getInstance().clear();
+        CpuFrameTimings.getInstance().clear();
 
         if (usedPipelines != null) {
             for (int i = 0; i < usedPipelines.length; i++) {
@@ -861,7 +931,7 @@ public class Renderer {
         }
         boundPipeline = null;
         boundPipelineHandle = 0;
-        activeTargetSignature = 0;
+        activeTargetSignature = RenderTargetKind.SWAPCHAIN;
         activeMrtGbuffer = null;
         mrtBound = false;
         hybridWorldPassActive = false;
@@ -956,10 +1026,136 @@ public class Renderer {
         }
     }
 
+    private static int getUploadWaitDstStageMask() {
+        int mask = VK_PIPELINE_STAGE_VERTEX_INPUT_BIT
+                | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT
+                | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT
+                | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
+                | VK_PIPELINE_STAGE_TRANSFER_BIT;
+        if (DeviceManager.rayQuerySupported) {
+            mask |= VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR;
+        }
+        return mask;
+    }
+
+    private void resetPacingState() {
+        this.emaGpuMs = 0.0f;
+        this.emaCpuActiveMs = 0.0f;
+        this.hasGpuEma = false;
+        this.hasCpuActiveEma = false;
+        this.lastPacingSleepMs = 0.0f;
+        this.lastPacingGpuCompletedFrames = -1L;
+        this.frameActiveWorkStartNs = 0L;
+        CpuFrameTimings.getInstance().setLastPacingSleepMs(0.0f);
+    }
+
+    private void updateGpuPacingEma() {
+        long completed = gpuPassProfiler.getCompletedFrames();
+        if (completed <= 0L || completed == this.lastPacingGpuCompletedFrames) {
+            return;
+        }
+        this.lastPacingGpuCompletedFrames = completed;
+
+        double sampleMs = gpuPassProfiler.getLastSampleMs(GpuPassProfiler.Pass.FRAME_TOTAL);
+        if (sampleMs <= 0.0) {
+            sampleMs = gpuPassProfiler.getAverageMs(GpuPassProfiler.Pass.FRAME_TOTAL);
+        }
+        if (Double.isFinite(sampleMs) && sampleMs > 0.05 && sampleMs < 5000.0) {
+            float gpuMs = (float) sampleMs;
+            if (!this.hasGpuEma) {
+                this.emaGpuMs = gpuMs;
+                this.hasGpuEma = true;
+            } else {
+                float alpha = (gpuMs < this.emaGpuMs) ? 0.30f : 0.15f;
+                this.emaGpuMs += alpha * (gpuMs - this.emaGpuMs);
+            }
+        }
+    }
+
+    private void recordCpuActiveWorkSample() {
+        if (this.frameActiveWorkStartNs == 0L) {
+            return;
+        }
+        long activeNs = System.nanoTime() - this.frameActiveWorkStartNs;
+        this.frameActiveWorkStartNs = 0L;
+        if (activeNs > 0L && activeNs < 5_000_000_000L) {
+            float activeMs = (float) (activeNs * 1e-6);
+            if (!this.hasCpuActiveEma) {
+                this.emaCpuActiveMs = activeMs;
+                this.hasCpuActiveEma = true;
+            } else {
+                float alpha = (activeMs > this.emaCpuActiveMs) ? 0.35f : 0.15f;
+                this.emaCpuActiveMs += alpha * (activeMs - this.emaCpuActiveMs);
+            }
+        }
+    }
+
+    private void applyLowLatencyPacing(float lastFenceWaitMs) {
+        if (!LOW_LATENCY_PACING || framesNum != 2 || !this.hasGpuEma || !this.hasCpuActiveEma
+                || gpuPassProfiler.getCompletedFrames() < 4L) {
+            this.lastPacingSleepMs = 0.0f;
+            CpuFrameTimings.getInstance().setLastPacingSleepMs(0.0f);
+            return;
+        }
+
+        double avgGpuMs = gpuPassProfiler.getAverageMs(GpuPassProfiler.Pass.FRAME_TOTAL);
+        float effectiveGpuMs = (avgGpuMs > 0.0 && Double.isFinite(avgGpuMs))
+                ? Math.min(this.emaGpuMs, (float) avgGpuMs)
+                : this.emaGpuMs;
+
+        float effectiveSlackMs = lastFenceWaitMs + this.lastPacingSleepMs;
+        if (effectiveGpuMs <= 4.0f
+                || effectiveGpuMs <= this.emaCpuActiveMs + 2.5f
+                || effectiveSlackMs <= 2.0f) {
+            this.lastPacingSleepMs = 0.0f;
+            CpuFrameTimings.getInstance().setLastPacingSleepMs(0.0f);
+            return;
+        }
+
+        float targetSleepMs = Math.min(
+                effectiveGpuMs * PACING_MAX_GPU_FRACTION,
+                Math.max(0.0f, effectiveGpuMs - this.emaCpuActiveMs - PACING_GPU_CUSHION_MS)
+        );
+
+        if (this.lastPacingSleepMs > 0.0f && lastFenceWaitMs < 0.75f) {
+            targetSleepMs = Math.max(0.0f, targetSleepMs - (1.25f - lastFenceWaitMs));
+        }
+
+        if (targetSleepMs < 0.15f) {
+            this.lastPacingSleepMs = 0.0f;
+            CpuFrameTimings.getInstance().setLastPacingSleepMs(0.0f);
+            return;
+        }
+
+        float actualSleepMs = sleepPreciseMs(targetSleepMs);
+        this.lastPacingSleepMs = actualSleepMs;
+        CpuFrameTimings.getInstance().setLastPacingSleepMs(actualSleepMs);
+    }
+
+    private static float sleepPreciseMs(float targetMs) {
+        long sleepNanos = (long) (targetMs * 1_000_000.0);
+        if (sleepNanos <= 0L) {
+            return 0.0f;
+        }
+        long startNs = System.nanoTime();
+        long deadlineNs = startNs + sleepNanos;
+        while (true) {
+            long remainingNs = deadlineNs - System.nanoTime();
+            if (remainingNs <= 0L) {
+                break;
+            }
+            if (remainingNs > PACING_SPIN_RESERVE_NS) {
+                LockSupport.parkNanos(remainingNs - PACING_SPIN_RESERVE_NS);
+            } else {
+                Thread.onSpinWait();
+            }
+        }
+        return (float) ((System.nanoTime() - startNs) * 1e-6);
+    }
+
     private void waitFences() {
         // Make sure there are no uploads/transitions scheduled
         Synchronization.INSTANCE.waitFences();
-        Vulkan.getStagingBuffer().reset();
     }
 
     private void resetDescriptors() {
@@ -997,6 +1193,7 @@ public class Renderer {
         Vulkan.waitIdle();
         markAllSubmittedFramesCompleted();
         gpuPassProfiler.invalidateAllFrames();
+        resetPacingState();
 
         mainCommandBuffers.forEach(commandBuffer -> vkResetCommandBuffer(commandBuffer, 0));
         recordingCmds = false;
@@ -1028,7 +1225,7 @@ public class Renderer {
         boundPipelineHandle = 0;
 
         if (framesNum != newFramesNum) {
-            UploadManager.INSTANCE.submitUploads();
+            UploadManager.INSTANCE.syncUploads();
 
             framesNum = newFramesNum;
             initUsedPipelines(framesNum);

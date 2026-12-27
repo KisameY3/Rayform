@@ -1,5 +1,6 @@
 package net.vulkanmod.vulkan.shader;
 
+import net.vulkanmod.vulkan.RenderTargetKind;
 import net.vulkanmod.vulkan.Renderer;
 import net.vulkanmod.vulkan.VRenderSystem;
 import net.vulkanmod.vulkan.Vulkan;
@@ -22,7 +23,14 @@ public class PipelineState {
 
     public static PipelineState.BlendInfo blendInfo = PipelineState.defaultBlendInfo();
 
-    public static final PipelineState DEFAULT = new PipelineState(getAssemblyRasterState(), getBlendState(), getDepthState(), getLogicOpState(), VRenderSystem.getColorMask(), null, 0);
+    public static final PipelineState DEFAULT = new PipelineState(getAssemblyRasterState(), getBlendState(), getDepthState(), getLogicOpState(), VRenderSystem.getColorMask(), null, RenderTargetKind.SWAPCHAIN);
+
+    // Reusable mutable lookup key populated in place by getCurrentPipelineState().
+    // GraphicsPipeline.getHandle() copies this into an immutable map key only on cache miss.
+    private static final PipelineState SCRATCH_STATE = new PipelineState(
+            DEFAULT.assemblyRasterState, DEFAULT.blendState_i, DEFAULT.depthState_i, DEFAULT.logicOp_i,
+            DEFAULT.colorMask_i, DEFAULT.renderPass, DEFAULT.targetSignature,
+            DEFAULT.useFormatKey, DEFAULT.colorFormat, DEFAULT.depthFormat);
 
     public static PipelineState currentState = DEFAULT;
 
@@ -33,19 +41,19 @@ public class PipelineState {
         int depthState = getDepthState();
         int logicOp = getLogicOpState();
         Renderer renderer = Renderer.getInstance();
-        int targetSignature = renderer != null ? renderer.getActiveTargetSignature() : 0;
+        int targetSignature = renderer != null ? renderer.getActiveTargetSignature() : RenderTargetKind.SWAPCHAIN;
 
         int colorFormat = 0;
         int depthFormat = 0;
         boolean useFormatKey = Vulkan.DYNAMIC_RENDERING && (DeviceManager.hybridSupported || renderPass == null);
         if (useFormatKey) {
-            if (targetSignature == 1) {
+            if (targetSignature == RenderTargetKind.MRT_GBUFFER) {
                 colorFormat = MRT_COLOR_FORMAT_HASH;
                 depthFormat = MrtGbuffer.DEPTH_FORMAT;
-            } else if (targetSignature == 2) {
+            } else if (targetSignature == RenderTargetKind.SHADOW_MAP) {
                 colorFormat = 0;
                 depthFormat = ShadowMap.DEPTH_FORMAT;
-            } else if (targetSignature == 3) {
+            } else if (targetSignature == RenderTargetKind.LINEAR_HDR_FORWARD) {
                 colorFormat = VK_FORMAT_R16G16B16A16_SFLOAT;
                 depthFormat = MrtGbuffer.DEPTH_FORMAT;
             } else {
@@ -59,12 +67,13 @@ public class PipelineState {
             }
         }
 
-        if (currentState.checkEquals(assemblyRasterState, blendState, depthState, logicOp, currentColorMask,
-                                     renderPass, targetSignature, useFormatKey, colorFormat, depthFormat))
-            return currentState;
-        else
-            return currentState = new PipelineState(assemblyRasterState, blendState, depthState, logicOp, currentColorMask,
-                                                    renderPass, targetSignature, useFormatKey, colorFormat, depthFormat);
+        if (!SCRATCH_STATE.checkEquals(assemblyRasterState, blendState, depthState, logicOp, currentColorMask,
+                                       renderPass, targetSignature, useFormatKey, colorFormat, depthFormat)) {
+            SCRATCH_STATE.set(assemblyRasterState, blendState, depthState, logicOp, currentColorMask,
+                              renderPass, targetSignature, useFormatKey, colorFormat, depthFormat);
+        }
+        currentState = SCRATCH_STATE;
+        return SCRATCH_STATE;
     }
 
     public static int getBlendState() {
@@ -96,22 +105,22 @@ public class PipelineState {
         return logicOpState;
     }
 
-    final RenderPass renderPass;
-    final int targetSignature;
-    final boolean useFormatKey;
-    final int colorFormat;
-    final int depthFormat;
+    RenderPass renderPass;
+    int targetSignature;
+    boolean useFormatKey;
+    int colorFormat;
+    int depthFormat;
 
     int assemblyRasterState;
     int blendState_i;
     int depthState_i;
     int colorMask_i;
     int logicOp_i;
-    private final int cachedHashCode;
+    private int cachedHashCode;
 
     public PipelineState(int assemblyRasterState, int blendState, int depthState, int logicOp, int colorMask,
                          RenderPass renderPass) {
-        this(assemblyRasterState, blendState, depthState, logicOp, colorMask, renderPass, 0);
+        this(assemblyRasterState, blendState, depthState, logicOp, colorMask, renderPass, RenderTargetKind.SWAPCHAIN);
     }
 
     public PipelineState(int assemblyRasterState, int blendState, int depthState, int logicOp, int colorMask,
@@ -124,6 +133,12 @@ public class PipelineState {
 
     public PipelineState(int assemblyRasterState, int blendState, int depthState, int logicOp, int colorMask,
                          RenderPass renderPass, int targetSignature, boolean useFormatKey, int colorFormat, int depthFormat) {
+        set(assemblyRasterState, blendState, depthState, logicOp, colorMask,
+            renderPass, targetSignature, useFormatKey, colorFormat, depthFormat);
+    }
+
+    private void set(int assemblyRasterState, int blendState, int depthState, int logicOp, int colorMask,
+                     RenderPass renderPass, int targetSignature, boolean useFormatKey, int colorFormat, int depthFormat) {
         this.renderPass = renderPass;
         this.targetSignature = targetSignature;
         this.useFormatKey = useFormatKey;
@@ -135,7 +150,12 @@ public class PipelineState {
         this.depthState_i = depthState;
         this.colorMask_i = colorMask;
         this.logicOp_i = logicOp;
+        this.cachedHashCode = computeHash(assemblyRasterState, blendState, depthState, logicOp, colorMask,
+                renderPass, targetSignature, useFormatKey, colorFormat, depthFormat);
+    }
 
+    private static int computeHash(int assemblyRasterState, int blendState, int depthState, int logicOp, int colorMask,
+                                   RenderPass renderPass, int targetSignature, boolean useFormatKey, int colorFormat, int depthFormat) {
         int h = blendState;
         h = 31 * h + depthState;
         h = 31 * h + logicOp;
@@ -150,17 +170,27 @@ public class PipelineState {
             h = 31 * h + (renderPass != null ? renderPass.hashCode() : 0);
             h = 31 * h + targetSignature;
         }
-        this.cachedHashCode = h;
+        return h;
+    }
+
+    /**
+     * Returns an immutable key copy suitable for long-lived storage in {@link GraphicsPipeline}'s map.
+     * Drops the transient {@link RenderPass} reference when {@code useFormatKey} is enabled.
+     */
+    public PipelineState copyForCache() {
+        return new PipelineState(this.assemblyRasterState, this.blendState_i, this.depthState_i, this.logicOp_i,
+                this.colorMask_i, this.useFormatKey ? null : this.renderPass, this.targetSignature,
+                this.useFormatKey, this.colorFormat, this.depthFormat);
     }
 
     private static int extractColorFormat(RenderPass renderPass, int targetSignature) {
-        if (targetSignature == 1) {
+        if (targetSignature == RenderTargetKind.MRT_GBUFFER) {
             return MRT_COLOR_FORMAT_HASH;
         }
-        if (targetSignature == 2) {
+        if (targetSignature == RenderTargetKind.SHADOW_MAP) {
             return 0;
         }
-        if (targetSignature == 3) {
+        if (targetSignature == RenderTargetKind.LINEAR_HDR_FORWARD) {
             return VK_FORMAT_R16G16B16A16_SFLOAT;
         }
         if (renderPass != null && renderPass.getFramebuffer() != null) {
@@ -170,13 +200,13 @@ public class PipelineState {
     }
 
     private static int extractDepthFormat(RenderPass renderPass, int targetSignature) {
-        if (targetSignature == 1) {
+        if (targetSignature == RenderTargetKind.MRT_GBUFFER) {
             return MrtGbuffer.DEPTH_FORMAT;
         }
-        if (targetSignature == 2) {
+        if (targetSignature == RenderTargetKind.SHADOW_MAP) {
             return ShadowMap.DEPTH_FORMAT;
         }
-        if (targetSignature == 3) {
+        if (targetSignature == RenderTargetKind.LINEAR_HDR_FORWARD) {
             return MrtGbuffer.DEPTH_FORMAT;
         }
         if (renderPass != null && renderPass.getFramebuffer() != null) {

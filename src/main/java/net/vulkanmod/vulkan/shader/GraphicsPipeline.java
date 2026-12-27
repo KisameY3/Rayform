@@ -6,6 +6,7 @@ import com.mojang.blaze3d.vertex.VertexFormatElement;
 import it.unimi.dsi.fastutil.objects.Object2LongMap;
 import it.unimi.dsi.fastutil.objects.Object2LongOpenHashMap;
 import net.vulkanmod.interfaces.VertexFormatMixed;
+import net.vulkanmod.vulkan.RenderTargetKind;
 import net.vulkanmod.vulkan.Renderer;
 import net.vulkanmod.vulkan.Vulkan;
 import net.vulkanmod.vulkan.device.DeviceManager;
@@ -69,7 +70,7 @@ public class GraphicsPipeline extends Pipeline {
             return handle;
         }
         handle = createGraphicsPipeline(state);
-        graphicsPipelines.put(state, handle);
+        graphicsPipelines.put(state.copyForCache(), handle);
         return handle;
     }
 
@@ -78,9 +79,9 @@ public class GraphicsPipeline extends Pipeline {
             ByteBuffer entryPoint = stack.UTF8("main");
 
             long activeFragModule;
-            if (state.targetSignature == 1 && this.mrtFragShaderModule != 0) {
+            if (state.targetSignature == RenderTargetKind.MRT_GBUFFER && this.mrtFragShaderModule != 0) {
                 activeFragModule = this.mrtFragShaderModule;
-            } else if (state.targetSignature == 3 && this.fwdFragShaderModule != 0) {
+            } else if (state.targetSignature == RenderTargetKind.LINEAR_HDR_FORWARD && this.fwdFragShaderModule != 0) {
                 activeFragModule = this.fwdFragShaderModule;
             } else {
                 activeFragModule = this.fragShaderModule;
@@ -164,7 +165,7 @@ public class GraphicsPipeline extends Pipeline {
             // Blended MRT passes do not write gNormalMat/gMotion (writeExtraMrt=false), so also suppress
             // depth writes to prevent stale normal/motion paired with foreground particle/overlay depth.
             depthStencil.depthWriteEnable(PipelineState.DepthState.depthMask(state.depthState_i)
-                    && !(state.targetSignature == 1 && blendEnabled));
+                    && !(state.targetSignature == RenderTargetKind.MRT_GBUFFER && blendEnabled));
             depthStencil.depthCompareOp(PipelineState.DepthState.decodeDepthFun(state.depthState_i));
             depthStencil.depthBoundsTestEnable(false);
             depthStencil.minDepthBounds(0.0f); // Optional
@@ -179,13 +180,13 @@ public class GraphicsPipeline extends Pipeline {
             if (explicitMrt) {
                 colorFormats = this.colorAttachmentFormats;
                 depthFormat = this.depthAttachmentFormat;
-            } else if (state.targetSignature == 1) {
+            } else if (state.targetSignature == RenderTargetKind.MRT_GBUFFER) {
                 colorFormats = MrtGbuffer.getDefaultColorFormats();
                 depthFormat = MrtGbuffer.DEPTH_FORMAT;
-            } else if (state.targetSignature == 2) {
+            } else if (state.targetSignature == RenderTargetKind.SHADOW_MAP) {
                 colorFormats = new int[0];
                 depthFormat = ShadowMap.DEPTH_FORMAT;
-            } else if (state.targetSignature == 3) {
+            } else if (state.targetSignature == RenderTargetKind.LINEAR_HDR_FORWARD) {
                 colorFormats = new int[]{VK_FORMAT_R16G16B16A16_SFLOAT};
                 depthFormat = MrtGbuffer.DEPTH_FORMAT;
             } else {
@@ -213,7 +214,7 @@ public class GraphicsPipeline extends Pipeline {
                     att0.srcColorBlendFactor(srcRgb);
                     att0.dstColorBlendFactor(dstRgb);
                     att0.colorBlendOp(opRgb);
-                    if (state.targetSignature == 3) {
+                    if (state.targetSignature == RenderTargetKind.LINEAR_HDR_FORWARD) {
                         // Preserve & raise hdrColor.a (FSR3/DLSS reactive mask) without overwriting prior reactive alpha.
                         if (dstRgb == VK_BLEND_FACTOR_ONE) {
                             att0.srcAlphaBlendFactor(VK_BLEND_FACTOR_ONE);
@@ -233,7 +234,7 @@ public class GraphicsPipeline extends Pipeline {
                     att0.blendEnable(false);
                 }
 
-                boolean writeExtraMrt = (explicitMrt || (state.targetSignature == 1 && this.mrtFragShaderModule != 0))
+                boolean writeExtraMrt = (explicitMrt || (state.targetSignature == RenderTargetKind.MRT_GBUFFER && this.mrtFragShaderModule != 0))
                         && state.colorMask_i != 0
                         && !blendEnabled;
                 for (int i = 1; i < colorFormats.length; i++) {

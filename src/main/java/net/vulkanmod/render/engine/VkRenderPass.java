@@ -25,7 +25,7 @@ public class VkRenderPass implements RenderPass {
     protected static final int MAX_VERTEX_BUFFERS = 1;
     public static final boolean VALIDATION = SharedConstants.IS_RUNNING_IN_IDE;
     private final VkCommandEncoder encoder;
-    private final boolean hasDepthTexture;
+    private boolean hasDepthTexture;
     private boolean closed;
     @Nullable
     protected RenderPipeline pipeline;
@@ -39,8 +39,9 @@ public class VkRenderPass implements RenderPass {
     protected final Set<String> dirtyUniforms = new HashSet<>();
     protected int pushedDebugGroups;
 
-    private final boolean autoManaged;
-    private final boolean isMainTarget;
+    private boolean autoManaged;
+    private boolean isMainTarget;
+    boolean pooled;
 
     public VkRenderPass(VkCommandEncoder commandEncoder, boolean hasDepthTexture, boolean autoManaged) {
         this(commandEncoder, hasDepthTexture, autoManaged, true);
@@ -51,6 +52,22 @@ public class VkRenderPass implements RenderPass {
         this.hasDepthTexture = hasDepthTexture;
         this.autoManaged = autoManaged;
         this.isMainTarget = isMainTarget;
+    }
+
+    void reset(boolean hasDepthTexture, boolean autoManaged, boolean isMainTarget) {
+        this.hasDepthTexture = hasDepthTexture;
+        this.autoManaged = autoManaged;
+        this.isMainTarget = isMainTarget;
+        this.closed = false;
+        this.pipeline = null;
+        this.vertexBuffers[0] = null;
+        this.indexBuffer = null;
+        this.indexType = VertexFormat.IndexType.INT;
+        this.scissorState.disable();
+        this.uniforms.clear();
+        this.samplers.clear();
+        this.dirtyUniforms.clear();
+        this.pushedDebugGroups = 0;
     }
 
     public boolean isMainTarget() {
@@ -85,7 +102,7 @@ public class VkRenderPass implements RenderPass {
 
     @Override
     public void setPipeline(RenderPipeline renderPipeline) {
-        if (this.pipeline == null || this.pipeline != renderPipeline) {
+        if ((this.pipeline == null || this.pipeline != renderPipeline) && !this.uniforms.isEmpty()) {
             this.dirtyUniforms.addAll(this.uniforms.keySet());
         }
 
@@ -214,7 +231,15 @@ public class VkRenderPass implements RenderPass {
             }
 
             this.closed = true;
-            this.encoder.finishRenderPass(!this.autoManaged);
+            boolean forceEnd = !this.autoManaged;
+            this.pipeline = null;
+            this.vertexBuffers[0] = null;
+            this.indexBuffer = null;
+            this.scissorState.disable();
+            this.uniforms.clear();
+            this.samplers.clear();
+            this.dirtyUniforms.clear();
+            this.encoder.finishRenderPass(forceEnd, this);
         }
     }
 

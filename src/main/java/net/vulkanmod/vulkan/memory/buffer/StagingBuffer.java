@@ -15,13 +15,23 @@ import static org.lwjgl.vulkan.VK10.*;
 
 public class StagingBuffer extends Buffer {
     private static final long DEFAULT_SIZE = 64 * 1024 * 1024;
+    private final StagingBuffers owner;
 
     public StagingBuffer() {
-        this(DEFAULT_SIZE);
+        this(DEFAULT_SIZE, null);
     }
 
     public StagingBuffer(long size) {
+        this(size, null);
+    }
+
+    StagingBuffer(StagingBuffers owner) {
+        this(DEFAULT_SIZE, owner);
+    }
+
+    private StagingBuffer(long size, StagingBuffers owner) {
         super("Staging buffer", VK_BUFFER_USAGE_TRANSFER_SRC_BIT, MemoryTypes.HOST_MEM);
+        this.owner = owner;
         this.createBuffer(size);
     }
 
@@ -35,7 +45,9 @@ public class StagingBuffer extends Buffer {
         }
 
         if (size > this.bufferSize - this.usedBytes) {
-            submitUploads();
+            if (this.owner == null || !this.owner.rotateOverflow(this)) {
+                submitUploads();
+            }
         }
 
         nmemcpy(this.dataPtr + this.usedBytes, scrPtr, size);
@@ -48,11 +60,39 @@ public class StagingBuffer extends Buffer {
         long alignedOffset = Util.align(usedBytes, alignment);
 
         if (alignedOffset > this.bufferSize) {
-            submitUploads();
+            if (this.owner == null || !this.owner.rotateOverflow(this)) {
+                submitUploads();
+            }
             alignedOffset = 0;
         }
 
         this.usedBytes = alignedOffset;
+    }
+
+    void swapBackingWith(StagingBuffer fresh) {
+        long oldId = this.id;
+        long oldAllocation = this.allocation;
+        long oldBufferSize = this.bufferSize;
+        long oldDataPtr = this.dataPtr;
+        long oldDeviceAddress = this.deviceAddress;
+        long oldUsedBytes = this.usedBytes;
+        long oldOffset = this.offset;
+
+        this.id = fresh.id;
+        this.allocation = fresh.allocation;
+        this.bufferSize = fresh.bufferSize;
+        this.dataPtr = fresh.dataPtr;
+        this.deviceAddress = fresh.deviceAddress;
+        this.usedBytes = 0;
+        this.offset = 0;
+
+        fresh.id = oldId;
+        fresh.allocation = oldAllocation;
+        fresh.bufferSize = oldBufferSize;
+        fresh.dataPtr = oldDataPtr;
+        fresh.deviceAddress = oldDeviceAddress;
+        fresh.usedBytes = oldUsedBytes;
+        fresh.offset = oldOffset;
     }
 
     private void submitUploads() {

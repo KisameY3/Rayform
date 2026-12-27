@@ -21,6 +21,7 @@ import net.minecraft.util.ARGB;
 import net.vulkanmod.gl.VkGlFramebuffer;
 import net.vulkanmod.gl.VkGlTexture;
 import net.vulkanmod.interfaces.shader.ExtendedRenderPipeline;
+import net.vulkanmod.vulkan.RenderTargetKind;
 import net.vulkanmod.vulkan.Renderer;
 import net.vulkanmod.vulkan.Synchronization;
 import net.vulkanmod.vulkan.VRenderSystem;
@@ -88,6 +89,10 @@ public class VkCommandEncoder implements CommandEncoder {
     @Nullable
     private EGlProgram lastProgram;
 
+    private static final int RENDER_PASS_POOL_SIZE = 2;
+    private final VkRenderPass[] renderPassPool = new VkRenderPass[RENDER_PASS_POOL_SIZE];
+    private int renderPassPoolSize;
+
     private int framebufferId = VkGlFramebuffer.genFramebufferId();
 
     protected VkCommandEncoder(VkGpuDevice glDevice) {
@@ -130,7 +135,7 @@ public class VkCommandEncoder implements CommandEncoder {
                     GlStateManager._clear(j);
                 }
 
-                return new VkRenderPass(this, depthTexture != null, true, true);
+                return acquireRenderPass(depthTexture != null, true, true);
             }
 
             if (colorAttachmentView.isClosed()) {
@@ -164,7 +169,7 @@ public class VkCommandEncoder implements CommandEncoder {
 
                 GlStateManager._viewport(0, 0, colorAttachmentView.getWidth(0), colorAttachmentView.getHeight(0));
                 this.lastPipeline = null;
-                return new VkRenderPass(this, depthTexture != null, true, false);
+                return acquireRenderPass(depthTexture != null, true, false);
             }
         }
 
@@ -335,9 +340,6 @@ public class VkCommandEncoder implements CommandEncoder {
                             commandBuffer.begin(stack);
                         }
 
-                        VkMemoryBarrier.Buffer barrier = VkMemoryBarrier.calloc(1, stack);
-                        barrier.sType$Default();
-
                         VkBufferMemoryBarrier.Buffer bufferMemoryBarriers = VkBufferMemoryBarrier.calloc(1, stack);
                         VkBufferMemoryBarrier bufferMemoryBarrier = bufferMemoryBarriers.get(0);
                         bufferMemoryBarrier.sType$Default();
@@ -349,7 +351,7 @@ public class VkCommandEncoder implements CommandEncoder {
                         vkCmdPipelineBarrier(commandBuffer.handle,
                                              VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
                                              0,
-                                             barrier,
+                                             null,
                                              bufferMemoryBarriers,
                                              null);
 
@@ -1063,7 +1065,7 @@ public class VkCommandEncoder implements CommandEncoder {
                 && renderPipeline.getDepthBiasScaleFactor() == 0.0F) {
             if (renderer.isHybridWorldPassActive() && isHybridOpaqueEntity(renderPipeline)) {
                 hybridBiasMode = 1;
-            } else if (renderer.getActiveTargetSignature() == 3
+            } else if (renderer.getActiveTargetSignature() == RenderTargetKind.LINEAR_HDR_FORWARD
                     && !renderer.isHybridHandPassActive()) {
                 if (isHybridGlint(renderPipeline)) {
                     // Exact depth-bias parity for VK_COMPARE_OP_EQUAL:
@@ -1134,12 +1136,31 @@ public class VkCommandEncoder implements CommandEncoder {
         }
     }
 
+    private VkRenderPass acquireRenderPass(boolean hasDepthTexture, boolean autoManaged, boolean isMainTarget) {
+        if (this.renderPassPoolSize > 0) {
+            VkRenderPass pass = this.renderPassPool[--this.renderPassPoolSize];
+            this.renderPassPool[this.renderPassPoolSize] = null;
+            pass.reset(hasDepthTexture, autoManaged, isMainTarget);
+            return pass;
+        }
+        VkRenderPass pass = new VkRenderPass(this, hasDepthTexture, autoManaged, isMainTarget);
+        pass.pooled = true;
+        return pass;
+    }
+
     public void finishRenderPass(boolean forceEnd) {
         if (forceEnd) {
             Renderer.getInstance().endRenderPass();
         }
 
         this.inRenderPass = false;
+    }
+
+    void finishRenderPass(boolean forceEnd, VkRenderPass pass) {
+        finishRenderPass(forceEnd);
+        if (pass.pooled && this.renderPassPoolSize < RENDER_PASS_POOL_SIZE) {
+            this.renderPassPool[this.renderPassPoolSize++] = pass;
+        }
     }
 
     protected VkGpuDevice getDevice() {

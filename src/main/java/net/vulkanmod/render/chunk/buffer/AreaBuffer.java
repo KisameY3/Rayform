@@ -17,6 +17,8 @@ import java.nio.ByteBuffer;
 public class AreaBuffer {
     private static final boolean DEBUG = false;
     private static final Logger LOGGER = Initializer.LOGGER;
+    private static final int MIN_GROWTH_BYTES = 256 * 1024;
+    private static final int MAX_GROWTH_BYTES = 16 * 1024 * 1024;
 
     private static final MemoryType MEMORY_TYPE = MemoryTypes.GPU_MEM;
 
@@ -169,7 +171,7 @@ public class AreaBuffer {
     public Segment reallocate(int uploadSize) {
         int oldSize = this.size;
 
-        int minIncrement = this.size >> 3;
+        int minIncrement = Math.min(Math.max(this.size >> 1, MIN_GROWTH_BYTES), MAX_GROWTH_BYTES);
         minIncrement = (int) Util.align(minIncrement, this.elementSize);
 
 //        int increment = Math.max(minIncrement, uploadSize << 1);

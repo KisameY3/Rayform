@@ -24,6 +24,9 @@ import org.joml.FrustumIntersection;
 import java.util.List;
 
 public class SectionGraph {
+    private static final int MAX_REBUILDS_PER_FRAME = 16;
+    private static final long MAX_REBUILD_SCHEDULE_NS = 1_800_000L; // 1.8 ms
+
     Minecraft minecraft;
     private final Level level;
 
@@ -197,14 +200,34 @@ public class SectionGraph {
     }
 
     private void scheduleRebuilds() {
-        for (int i = 0; i < this.rebuildQueue.size(); i++) {
-            RenderSection section = this.rebuildQueue.get(i);
+        int size = this.rebuildQueue.size();
+        if (size == 0) {
+            return;
+        }
 
-            var cameraPos = WorldRenderer.getCameraPos();
-            section.rebuildChunkAsync(this.taskDispatcher, this.renderRegionCache, cameraPos);
+        var cameraPos = WorldRenderer.getCameraPos();
+        long deadlineNs = System.nanoTime() + MAX_REBUILD_SCHEDULE_NS;
+        int scheduled = 0;
+        boolean hasRemaining = false;
+
+        for (int i = 0; i < size; i++) {
+            if (scheduled >= MAX_REBUILDS_PER_FRAME
+                    || (scheduled > 0 && System.nanoTime() >= deadlineNs)) {
+                hasRemaining = true;
+                break;
+            }
+
+            RenderSection section = this.rebuildQueue.get(i);
+            if (section.rebuildChunkAsync(this.taskDispatcher, this.renderRegionCache, cameraPos)) {
+                scheduled++;
+            }
             section.setNotDirty();
         }
         this.rebuildQueue.clear();
+
+        if (hasRemaining) {
+            WorldRenderer.getInstance().scheduleGraphUpdate();
+        }
     }
 
     private boolean notInFrustum(RenderSection renderSection) {

@@ -31,12 +31,16 @@ public class UploadManager {
     LongOpenHashSet dstBuffers = new LongOpenHashSet();
 
     public void submitUploads() {
+        submitUploads(false);
+    }
+
+    public void submitUploads(boolean useSemaphore) {
         if (this.commandBuffer == null)
             return;
 
-        this.queue.submitCommands(this.commandBuffer);
+        this.queue.submitCommands(this.commandBuffer, useSemaphore);
 
-        Synchronization.INSTANCE.addCommandBuffer(this.commandBuffer);
+        Synchronization.INSTANCE.addCommandBuffer(this.commandBuffer, useSemaphore);
 
         this.commandBuffer = null;
         this.dstBuffers.clear();
@@ -122,7 +126,7 @@ public class UploadManager {
     }
 
     public void syncUploads() {
-        submitUploads();
+        submitUploads(false);
 
         Synchronization.INSTANCE.waitFences();
     }

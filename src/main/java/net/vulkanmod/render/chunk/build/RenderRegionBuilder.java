@@ -2,23 +2,32 @@ package net.vulkanmod.render.chunk.build;
 
 import it.unimi.dsi.fastutil.longs.Long2ReferenceLinkedOpenHashMap;
 import net.minecraft.core.SectionPos;
+import net.minecraft.core.registries.Registries;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.LightLayer;
+import net.minecraft.world.level.biome.Biome;
+import net.minecraft.world.level.biome.Biomes;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.DataLayer;
 import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.chunk.LevelChunkSection;
 import net.minecraft.world.level.chunk.PalettedContainer;
+import net.minecraft.world.level.lighting.LayerLightEventListener;
+import net.minecraft.world.level.lighting.LevelLightEngine;
 import net.vulkanmod.interfaces.biome.BiomeManagerExtended;
 import net.vulkanmod.render.chunk.build.biome.BiomeData;
 
 public class RenderRegionBuilder {
     private static final DataLayer DEFAULT_SKY_LIGHT_DATA_LAYER = new DataLayer(15);
     private static final DataLayer DEFAULT_BLOCK_LIGHT_DATA_LAYER = new DataLayer(0);
+    private static final int BLOCK_LIGHT_ORDINAL = LightLayer.BLOCK.ordinal();
+    private static final int SKY_LIGHT_ORDINAL = LightLayer.SKY.ordinal();
 
     private static final int MAX_CACHE_ENTRIES = 256;
     private final Long2ReferenceLinkedOpenHashMap<LevelChunk> levelChunkCache = new Long2ReferenceLinkedOpenHashMap<>(MAX_CACHE_ENTRIES);
+    private Level cachedBiomeLevel;
+    private Biome cachedDefaultBiome;
 
     public RenderRegion createRegion(Level level, int secX, int secY, int secZ) {
         LevelChunk levelChunk = getLevelChunk(level, secX, secZ);
@@ -44,6 +53,14 @@ public class RenderRegionBuilder {
         long biomeZoomSeed = BiomeManagerExtended.of(level.getBiomeManager()).getBiomeZoomSeed();
         BiomeData biomeData = new BiomeData(biomeZoomSeed, minSecX, minSecY, minSecZ);
 
+        // Hoist per-region / per-level lookups out of the 27-neighbor section loop.
+        final Biome defaultBiome = getDefaultBiome(level);
+        final LevelLightEngine lightEngine = level.getLightEngine();
+        final LayerLightEventListener blockLightListener = lightEngine.getLayerListener(LightLayer.BLOCK);
+        final LayerLightEventListener skyLightListener = level.dimensionType().hasSkyLight()
+                ? lightEngine.getLayerListener(LightLayer.SKY)
+                : null;
+
         final int minHeightSec = level.getMinY() >> 4;
         for (int x = minSecX; x <= maxSecX; ++x) {
             for (int z = minSecZ; z <= maxSecZ; ++z) {
@@ -62,11 +79,11 @@ public class RenderRegionBuilder {
                     blockData[idx] = values;
 
                     SectionPos pos = SectionPos.of(x, y, z);
-                    DataLayer[] dataLayers = getSectionDataLayers(level, pos);
+                    DataLayer[] dataLayers = getSectionDataLayers(blockLightListener, skyLightListener, pos);
 
                     lightData[idx] = dataLayers;
 
-                    biomeData.getBiomeData(level, section, relX, relY, relZ);
+                    biomeData.getBiomeData(defaultBiome, section, relX, relY, relZ);
                 }
             }
         }
@@ -74,27 +91,39 @@ public class RenderRegionBuilder {
         return new RenderRegion(level, secX, secY, secZ, blockData, lightData, biomeData, blockEntityMap);
     }
 
-    private DataLayer[] getSectionDataLayers(Level level, SectionPos pos) {
+    private Biome getDefaultBiome(Level level) {
+        if (this.cachedBiomeLevel != level || this.cachedDefaultBiome == null) {
+            this.cachedDefaultBiome = level.registryAccess()
+                    .lookupOrThrow(Registries.BIOME)
+                    .getOrThrow(Biomes.PLAINS)
+                    .value();
+            this.cachedBiomeLevel = level;
+        }
+        return this.cachedDefaultBiome;
+    }
+
+    private DataLayer[] getSectionDataLayers(LayerLightEventListener blockLightListener,
+                                             LayerLightEventListener skyLightListener,
+                                             SectionPos pos) {
         DataLayer[] dataLayers = new DataLayer[2];
 
-        DataLayer blockDataLayer;
-        blockDataLayer = level.getLightEngine().getLayerListener(LightLayer.BLOCK).getDataLayerData(pos);
-
+        DataLayer blockDataLayer = blockLightListener.getDataLayerData(pos);
         if (blockDataLayer == null)
             blockDataLayer = DEFAULT_BLOCK_LIGHT_DATA_LAYER;
 
-        dataLayers[LightLayer.BLOCK.ordinal()] = blockDataLayer;
+        dataLayers[BLOCK_LIGHT_ORDINAL] = blockDataLayer;
 
         DataLayer skyDataLayer;
-        if (level.dimensionType().hasSkyLight()) {
-            skyDataLayer = level.getLightEngine().getLayerListener(LightLayer.SKY).getDataLayerData(pos);
+        if (skyLightListener != null) {
+            skyDataLayer = skyLightListener.getDataLayerData(pos);
 
             if (skyDataLayer == null)
                 skyDataLayer = DEFAULT_SKY_LIGHT_DATA_LAYER;
-        } else
+        } else {
             skyDataLayer = null;
+        }
 
-        dataLayers[LightLayer.SKY.ordinal()] = skyDataLayer;
+        dataLayers[SKY_LIGHT_ORDINAL] = skyDataLayer;
 
         return dataLayers;
     }
@@ -122,5 +151,7 @@ public class RenderRegionBuilder {
 
     public void clear() {
         this.levelChunkCache.clear();
+        this.cachedBiomeLevel = null;
+        this.cachedDefaultBiome = null;
     }
 }
