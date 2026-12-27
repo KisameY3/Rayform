@@ -98,7 +98,7 @@ public final class HybridConfig {
 	public enum CloudQuality {
 		PERFORMANCE(2, 2, 24, false),
 		BALANCED(1, 2, 32, true),
-		HIGH(1, 2, 48, true);
+		HIGH(1, 1, 32, true);
 
 		public final int scaleDiv;
 		public final int checkerDim;
@@ -122,6 +122,21 @@ public final class HybridConfig {
 				case "perf", "performance", "low" -> PERFORMANCE;
 				case "high", "ultra" -> HIGH;
 				default -> BALANCED;
+			};
+		}
+	}
+
+	public enum SkyPalette {
+		NATURAL,
+		CLASSIC;
+
+		public static SkyPalette parse(String value) {
+			if (value == null || value.isBlank()) {
+				return NATURAL;
+			}
+			return switch (value.trim().toLowerCase(Locale.ROOT)) {
+				case "classic", "legacy", "old" -> CLASSIC;
+				default -> NATURAL;
 			};
 		}
 	}
@@ -351,6 +366,13 @@ public final class HybridConfig {
 			"balanced"
 		)
 	);
+	public static volatile SkyPalette SKY_PALETTE = SkyPalette.parse(
+		resolveString(
+			"vulkanmod.hybrid.skyPalette",
+			STARTUP_CONFIG != null ? STARTUP_CONFIG.hybridSkyPalette : "natural",
+			"natural"
+		)
+	);
 	public static volatile boolean DYNAMIC_WEATHER_ENABLED = parseBooleanProperty(
 		"vulkanmod.hybrid.dynamicWeather",
 		STARTUP_CONFIG == null || STARTUP_CONFIG.hybridDynamicWeather
@@ -393,6 +415,13 @@ public final class HybridConfig {
 	);
 	public static final float TEST_CLOUD_TYPE = parseFloatProperty(
 		"vulkanmod.hybrid.testCloudType",
+		-1.0f,
+		-1.0f,
+		-1.0f,
+		1.0f
+	);
+	public static final float TEST_CLOUD_BANKS = parseFloatProperty(
+		"vulkanmod.hybrid.testCloudBanks",
 		-1.0f,
 		-1.0f,
 		-1.0f,
@@ -713,6 +742,14 @@ public final class HybridConfig {
 		}
 	}
 
+	public static void setSkyPalette(SkyPalette palette) {
+		SkyPalette resolved = palette != null ? palette : SkyPalette.NATURAL;
+		SKY_PALETTE = resolved;
+		if (Initializer.CONFIG != null) {
+			Initializer.CONFIG.hybridSkyPalette = resolved.name().toLowerCase(Locale.ROOT);
+		}
+	}
+
 	public static void setDynamicWeatherEnabled(boolean enabled) {
 		DYNAMIC_WEATHER_ENABLED = enabled;
 		if (Initializer.CONFIG != null) {
@@ -809,7 +846,7 @@ public final class HybridConfig {
 	public static void logStartupConfig() {
 		if (ENABLED) {
 			Initializer.LOGGER.info(
-				"[HybridConfig] Hybrid pipeline ENABLED (scale={}, upscaler={}, dlssPreset={}, sharpness={}, debugView={}, jitter={}, shadowRes={}, voxelVolume={}x{}x{}, lightGrid={}x{}x{}, blockFog={}, blockFogCalibration={}, rtMode={}, rtRadius={}, rtPosFetch={}, rtOmm={}, rtAsync={}, rtSpecular={}, rtSharc={}, rtRainPuddles={}, gpuRain={}, rainDensity={}, rainSplashes={}, cloudQuality={}, dynamicWeather={}, cloudCoverageBias={}, sunAngularScale={}, cloudShadows={}, atmoAsync={})",
+				"[HybridConfig] Hybrid pipeline ENABLED (scale={}, upscaler={}, dlssPreset={}, sharpness={}, debugView={}, jitter={}, shadowRes={}, voxelVolume={}x{}x{}, lightGrid={}x{}x{}, blockFog={}, blockFogCalibration={}, rtMode={}, rtRadius={}, rtPosFetch={}, rtOmm={}, rtAsync={}, rtSpecular={}, rtSharc={}, rtRainPuddles={}, gpuRain={}, rainDensity={}, rainSplashes={}, cloudQuality={}, skyPalette={}, dynamicWeather={}, cloudCoverageBias={}, sunAngularScale={}, cloudShadows={}, atmoAsync={})",
 				String.format(Locale.ROOT, "%.2f", RENDER_SCALE),
 				UPSCALER_MODE.name(),
 				DLSS_PRESET,
@@ -837,6 +874,7 @@ public final class HybridConfig {
 				String.format(Locale.ROOT, "%.2f", RAIN_DENSITY),
 				RAIN_SPLASHES_ENABLED,
 				CLOUD_QUALITY.name(),
+				SKY_PALETTE.name(),
 				DYNAMIC_WEATHER_ENABLED,
 				String.format(Locale.ROOT, "%.2f", CLOUD_COVERAGE_BIAS),
 				String.format(Locale.ROOT, "%.2f", SUN_ANGULAR_SCALE),

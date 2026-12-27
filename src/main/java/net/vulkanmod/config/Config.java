@@ -54,6 +54,7 @@ public class Config {
     public boolean hybridGpuRain = true;
     public float hybridRainDensity = 1.0f;
     public String hybridCloudQuality = "balanced";
+    public String hybridSkyPalette = "natural";
     public boolean hybridDynamicWeather = true;
     public float hybridCloudCoverageBias = 0.0f;
     public float hybridSunAngularScale = 1.8f;

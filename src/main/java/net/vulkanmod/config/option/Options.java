@@ -674,6 +674,18 @@ public abstract class Options {
                 .setTooltip(v -> Component.translatable("vulkanmod.options.hybrid.cloudQuality.tooltip"))
                 .setImpact(PerformanceImpact.MEDIUM);
 
+        var skyPaletteOption = new CyclingOption<>(
+                Component.translatable("vulkanmod.options.hybrid.skyPalette"),
+                HybridConfig.SkyPalette.values(),
+                HybridConfig::setSkyPalette,
+                () -> HybridConfig.SKY_PALETTE)
+                .setTranslator(v -> Component.translatable(switch (v) {
+                    case NATURAL -> "vulkanmod.options.hybrid.skyPalette.natural";
+                    case CLASSIC -> "vulkanmod.options.hybrid.skyPalette.classic";
+                }))
+                .setTooltip(v -> Component.translatable("vulkanmod.options.hybrid.skyPalette.tooltip"))
+                .setImpact(PerformanceImpact.LOW);
+
         var dynamicWeatherOption = new SwitchOption(
                 Component.translatable("vulkanmod.options.hybrid.dynamicWeather"),
                 HybridConfig::setDynamicWeatherEnabled,
@@ -838,6 +850,7 @@ public abstract class Options {
                 }),
                 new OptionBlock("", new Option<?>[]{
                         cloudQualityOption,
+                        skyPaletteOption,
                         dynamicWeatherOption,
                         cloudShadowsOption,
                         cloudCoverageBiasOption

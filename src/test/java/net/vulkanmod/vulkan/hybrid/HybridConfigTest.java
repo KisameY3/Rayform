@@ -511,9 +511,9 @@ class HybridConfigTest {
         assertTrue(HybridConfig.CloudQuality.BALANCED.enableCongestus);
 
         assertEquals(1, HybridConfig.CloudQuality.HIGH.scaleDiv);
-        assertEquals(2, HybridConfig.CloudQuality.HIGH.checkerDim);
-        assertTrue(HybridConfig.CloudQuality.HIGH.useCheckerboard);
-        assertEquals(48, HybridConfig.CloudQuality.HIGH.maxSteps);
+        assertEquals(1, HybridConfig.CloudQuality.HIGH.checkerDim);
+        assertFalse(HybridConfig.CloudQuality.HIGH.useCheckerboard);
+        assertEquals(32, HybridConfig.CloudQuality.HIGH.maxSteps);
         assertTrue(HybridConfig.CloudQuality.HIGH.enableCongestus);
     }
 
@@ -521,11 +521,39 @@ class HybridConfigTest {
     void atmosphereAndCloudConfigDefaultsMatchContract() {
         Config config = new Config();
         assertEquals("balanced", config.hybridCloudQuality);
+        assertEquals("natural", config.hybridSkyPalette);
         assertTrue(config.hybridDynamicWeather);
         assertEquals(0.0f, config.hybridCloudCoverageBias, 1e-6f);
         assertEquals(1.8f, config.hybridSunAngularScale, 1e-6f);
         assertTrue(config.hybridCloudShadows);
         assertFalse(config.hybridAtmoAsync);
+    }
+
+    @Test
+    void skyPaletteParseHandlesAliasesFallbacksAndSetter() {
+        assertEquals(HybridConfig.SkyPalette.NATURAL, HybridConfig.SkyPalette.parse(null));
+        assertEquals(HybridConfig.SkyPalette.NATURAL, HybridConfig.SkyPalette.parse(""));
+        assertEquals(HybridConfig.SkyPalette.NATURAL, HybridConfig.SkyPalette.parse("   "));
+        assertEquals(HybridConfig.SkyPalette.NATURAL, HybridConfig.SkyPalette.parse("unknown"));
+        assertEquals(HybridConfig.SkyPalette.NATURAL, HybridConfig.SkyPalette.parse("natural"));
+        assertEquals(HybridConfig.SkyPalette.NATURAL, HybridConfig.SkyPalette.parse("  NATURAL "));
+
+        assertEquals(HybridConfig.SkyPalette.CLASSIC, HybridConfig.SkyPalette.parse("classic"));
+        assertEquals(HybridConfig.SkyPalette.CLASSIC, HybridConfig.SkyPalette.parse("CLASSIC"));
+        assertEquals(HybridConfig.SkyPalette.CLASSIC, HybridConfig.SkyPalette.parse("legacy"));
+        assertEquals(HybridConfig.SkyPalette.CLASSIC, HybridConfig.SkyPalette.parse("  old "));
+
+        HybridConfig.SkyPalette prevPalette = HybridConfig.SKY_PALETTE;
+        try {
+            HybridConfig.setSkyPalette(HybridConfig.SkyPalette.CLASSIC);
+            assertEquals(HybridConfig.SkyPalette.CLASSIC, HybridConfig.SKY_PALETTE);
+            HybridConfig.setSkyPalette(HybridConfig.SkyPalette.NATURAL);
+            assertEquals(HybridConfig.SkyPalette.NATURAL, HybridConfig.SKY_PALETTE);
+            HybridConfig.setSkyPalette(null);
+            assertEquals(HybridConfig.SkyPalette.NATURAL, HybridConfig.SKY_PALETTE);
+        } finally {
+            HybridConfig.SKY_PALETTE = prevPalette;
+        }
     }
 
     @Test
