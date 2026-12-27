@@ -446,7 +446,7 @@ float evalSplashSunVis(vec3 posCamRel) {
     if ((rtFlags & (RT_FLAG_ACTIVE | RT_FLAG_FULL_SUN)) == (RT_FLAG_ACTIVE | RT_FLAG_FULL_SUN)) {
         vec3 sunDir = normalize(params.sunDirAndElev.xyz);
         return rtIsOccludedOpaque(
-            posCamRel + params.tlasCamOffset.xyz + vec3(0.0, 0.08, 0.0), sunDir, 0.02, 192.0,
+            posCamRel + params.tlasCamOffset.xyz + vec3(0.0, 0.08, 0.0), sunDir, 0.02, 384.0,
             RT_MASK_SOLID | RT_MASK_LEAVES | RT_MASK_ENTITY) ? 0.0 : 1.0;
     }
 #endif
@@ -468,7 +468,7 @@ float evalSplashSunVis(vec3 posCamRel) {
     if ((rtFlags & RT_FLAG_ACTIVE) != 0u) {
         vec3 sunDir = normalize(params.sunDirAndElev.xyz);
         return rtIsOccludedOpaque(
-            posCamRel + params.tlasCamOffset.xyz + vec3(0.0, 0.08, 0.0), sunDir, 0.02, 192.0,
+            posCamRel + params.tlasCamOffset.xyz + vec3(0.0, 0.08, 0.0), sunDir, 0.02, 384.0,
             RT_MASK_SOLID | RT_MASK_LEAVES | RT_MASK_ENTITY) ? 0.0 : 1.0;
     }
 #endif

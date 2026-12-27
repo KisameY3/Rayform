@@ -45,6 +45,7 @@ public abstract class DeviceManager {
     public static boolean fullScreenExclusiveControl = false;
     public static boolean memoryBudgetSupported = false;
     public static boolean dualSrcBlendSupported = false;
+    public static boolean depthClampSupported = false;
     public static boolean bufferDeviceAddressEnabled = false;
     public static boolean hybridSupported = false;
     public static RtCapabilities rtCapabilities = RtCapabilities.UNSUPPORTED;
@@ -261,6 +262,11 @@ public abstract class DeviceManager {
             if (device.availableFeatures.features().dualSrcBlend()) {
                 deviceFeatures.features().dualSrcBlend(true);
                 dualSrcBlendSupported = true;
+            }
+            depthClampSupported = false;
+            if (device.availableFeatures.features().depthClamp()) {
+                deviceFeatures.features().depthClamp(true);
+                depthClampSupported = true;
             }
             // TODO: Disable indirect draw option if unsupported.
             deviceFeatures.features().multiDrawIndirect(device.isDrawIndirectSupported());

@@ -302,6 +302,10 @@ public final class HybridConfig {
 		6,
 		20
 	);
+	public static volatile boolean FAR_SHADOWS_IN_RT = parseBooleanProperty(
+		"vulkanmod.hybrid.farShadowsInRt",
+		STARTUP_CONFIG != null && STARTUP_CONFIG.hybridFarShadowsInRt
+	);
 	public static volatile boolean RT_POSITION_FETCH = parseBooleanProperty(
 		"vulkanmod.hybrid.rtPositionFetch",
 		STARTUP_CONFIG == null || STARTUP_CONFIG.hybridRtPositionFetch
@@ -601,8 +605,16 @@ public final class HybridConfig {
 		return isRtActive() && RT_MODE == RtMode.FULL;
 	}
 
-	public static boolean skipFarAndColoredShadows() {
+	public static boolean skipFarShadowMap() {
+		return isRtActive() && !FAR_SHADOWS_IN_RT;
+	}
+
+	public static boolean skipColoredShadowMap() {
 		return isRtActive();
+	}
+
+	public static boolean skipFarAndColoredShadows() {
+		return skipFarShadowMap() && skipColoredShadowMap();
 	}
 
 	public static boolean skipNearShadowMap() {
@@ -650,6 +662,20 @@ public final class HybridConfig {
 		RT_RADIUS_CHUNKS = clamped;
 		if (Initializer.CONFIG != null) {
 			Initializer.CONFIG.hybridRtRadius = clamped;
+		}
+	}
+
+	public static void setFarShadowsInRt(boolean enabled) {
+		boolean prev = FAR_SHADOWS_IN_RT;
+		FAR_SHADOWS_IN_RT = enabled;
+		if (Initializer.CONFIG != null) {
+			Initializer.CONFIG.hybridFarShadowsInRt = enabled;
+		}
+		if (prev != enabled) {
+			HybridWorldRenderer hwr = HybridWorldRenderer.getInstance();
+			if (hwr != null) {
+				hwr.scheduleRtPipelineReinit();
+			}
 		}
 	}
 

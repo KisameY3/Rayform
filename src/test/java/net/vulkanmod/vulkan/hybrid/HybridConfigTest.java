@@ -421,25 +421,45 @@ class HybridConfigTest {
         boolean prevEnabled = HybridConfig.ENABLED;
         boolean prevRayQuery = DeviceManager.rayQuerySupported;
         HybridConfig.RtMode prevMode = HybridConfig.RT_MODE;
+        boolean prevFarInRt = HybridConfig.FAR_SHADOWS_IN_RT;
         try {
             HybridConfig.ENABLED = true;
             DeviceManager.rayQuerySupported = true;
+            HybridConfig.FAR_SHADOWS_IN_RT = false;
 
             HybridConfig.RT_MODE = HybridConfig.RtMode.OFF;
             assertFalse(HybridConfig.isRtActive());
             assertFalse(HybridConfig.isRtFullSun());
+            assertFalse(HybridConfig.skipFarShadowMap());
+            assertFalse(HybridConfig.skipColoredShadowMap());
             assertFalse(HybridConfig.skipFarAndColoredShadows());
             assertFalse(HybridConfig.skipNearShadowMap());
 
             HybridConfig.RT_MODE = HybridConfig.RtMode.HYBRID;
             assertTrue(HybridConfig.isRtActive());
             assertFalse(HybridConfig.isRtFullSun());
+            assertTrue(HybridConfig.skipFarShadowMap());
+            assertTrue(HybridConfig.skipColoredShadowMap());
             assertTrue(HybridConfig.skipFarAndColoredShadows());
+            assertFalse(HybridConfig.skipNearShadowMap());
+
+            HybridConfig.FAR_SHADOWS_IN_RT = true;
+            assertFalse(HybridConfig.skipFarShadowMap());
+            assertTrue(HybridConfig.skipColoredShadowMap());
+            assertFalse(HybridConfig.skipFarAndColoredShadows());
             assertFalse(HybridConfig.skipNearShadowMap());
 
             HybridConfig.RT_MODE = HybridConfig.RtMode.FULL;
             assertTrue(HybridConfig.isRtActive());
             assertTrue(HybridConfig.isRtFullSun());
+            assertFalse(HybridConfig.skipFarShadowMap());
+            assertTrue(HybridConfig.skipColoredShadowMap());
+            assertFalse(HybridConfig.skipFarAndColoredShadows());
+            assertTrue(HybridConfig.skipNearShadowMap());
+
+            HybridConfig.FAR_SHADOWS_IN_RT = false;
+            assertTrue(HybridConfig.skipFarShadowMap());
+            assertTrue(HybridConfig.skipColoredShadowMap());
             assertTrue(HybridConfig.skipFarAndColoredShadows());
             assertTrue(HybridConfig.skipNearShadowMap());
 
@@ -459,6 +479,7 @@ class HybridConfigTest {
             HybridConfig.ENABLED = prevEnabled;
             DeviceManager.rayQuerySupported = prevRayQuery;
             HybridConfig.RT_MODE = prevMode;
+            HybridConfig.FAR_SHADOWS_IN_RT = prevFarInRt;
         }
     }
 

@@ -760,8 +760,18 @@ public abstract class Options {
                         && DeviceManager.rtCapabilities.hasDedicatedComputeQueue()
                         && DeviceManager.timelineSemaphoreEnabled);
 
+        var rtFarShadowsOption = new SwitchOption(
+                Component.translatable("vulkanmod.options.hybrid.rtFarShadows"),
+                HybridConfig::setFarShadowsInRt,
+                () -> HybridConfig.FAR_SHADOWS_IN_RT)
+                .setTooltip(v -> Component.translatable("vulkanmod.options.hybrid.rtFarShadows.tooltip"))
+                .setImpact(PerformanceImpact.HIGH)
+                .setActivationFn(() -> rtCapable
+                        && rtModeOption.getNewValue() != HybridConfig.RtMode.OFF);
+
         rtModeOption.setOnChange(() -> {
             rtRadiusOption.updateActiveState();
+            rtFarShadowsOption.updateActiveState();
             rtSpecularOption.updateActiveState();
             rtRainPuddlesOption.updateActiveState();
             rtSharcOption.updateActiveState();
@@ -835,6 +845,7 @@ public abstract class Options {
                 new OptionBlock("", new Option<?>[]{
                         rtModeOption,
                         rtRadiusOption,
+                        rtFarShadowsOption,
                         rtSpecularOption,
                         rtRainPuddlesOption,
                         rtSharcOption,

@@ -34,6 +34,7 @@ import net.vulkanmod.vulkan.shader.descriptor.StorageBufferDescriptor;
 import net.vulkanmod.vulkan.texture.VTextureSelector;
 import net.vulkanmod.vulkan.texture.VulkanImage;
 import net.vulkanmod.vulkan.util.MappedBuffer;
+import org.joml.Matrix4d;
 import org.joml.Matrix4f;
 import org.joml.Vector3f;
 import org.lwjgl.opengl.GL11;
@@ -117,6 +118,8 @@ public class HybridWorldRenderer {
     private final Matrix4f prevUnjitteredVP = new Matrix4f();
     private final Matrix4f invCurrUnjitteredVP = new Matrix4f();
     private final Matrix4f invCurrMVP = new Matrix4f();
+    private final Matrix4d tmpJitteredVPD = new Matrix4d();
+    private final Matrix4d tmpModelViewD = new Matrix4d();
     private final Vector3f cameraDelta = new Vector3f();
 
     private MrtGbuffer mrtGbuffer;
@@ -650,7 +653,10 @@ public class HybridWorldRenderer {
         this.currModelView.set(modelView);
         this.currUnjitteredVP.set(this.currUnjitteredProj).mul(modelView);
         this.currJitteredVP.set(this.currJitteredProj).mul(modelView);
-        this.currJitteredVP.invert(this.invCurrMVP);
+        this.tmpJitteredVPD.set(this.currJitteredProj);
+        this.tmpModelViewD.set(modelView);
+        this.tmpJitteredVPD.mul(this.tmpModelViewD).invert();
+        this.invCurrMVP.set(this.tmpJitteredVPD);
 
         if (!this.hasPrevFrame) {
             this.frameWasFirst = true;
@@ -852,7 +858,7 @@ public class HybridWorldRenderer {
             MemoryUtil.memPutFloat(voxelOriginModBuffer.ptr, (float) (vx & 127));
             MemoryUtil.memPutFloat(voxelOriginModBuffer.ptr + 4L, (float) (vy & 127));
             MemoryUtil.memPutFloat(voxelOriginModBuffer.ptr + 8L, (float) (vz & 127));
-            MemoryUtil.memPutFloat(voxelOriginModBuffer.ptr + 12L, 0.0f);
+            MemoryUtil.memPutFloat(voxelOriginModBuffer.ptr + 12L, (float) ((HybridConfig.RT_RADIUS_CHUNKS + 1) * 16));
         }
 
         if (this.lightGridManager != null) {
@@ -1743,7 +1749,7 @@ public class HybridWorldRenderer {
             this.frameContext.farShadowCamOffY = farOff.y;
             this.frameContext.farShadowCamOffZ = farOff.z;
             this.frameContext.farCascadeActive = this.shadowMap.getFarDepthImage() != null
-                    && !HybridConfig.skipFarAndColoredShadows();
+                    && !HybridConfig.skipFarShadowMap();
             var sDir = this.shadowMap.getSunDirection();
             var sCol = this.shadowMap.getSunColor();
             this.frameContext.sunDirX = sDir.x;

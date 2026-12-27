@@ -160,7 +160,20 @@ public class SpirvCompiler {
             throw new NullPointerException("Source for %s.%s is null".formatted(filename, shaderKind));
         }
 
-        long result = shaderc_compile_into_spv(compiler, source, shaderKind.kind, filename, "main", opts);
+        ByteBuffer sourceBuf = memUTF8(source, false);
+        long result;
+        try (MemoryStack stack = MemoryStack.stackPush()) {
+            result = shaderc_compile_into_spv(
+                    compiler,
+                    sourceBuf,
+                    shaderKind.kind,
+                    stack.UTF8(filename),
+                    stack.UTF8("main"),
+                    opts
+            );
+        } finally {
+            memFree(sourceBuf);
+        }
 
         if (result == NULL) {
             throw new RuntimeException("Failed to compile shader %s into SPIR-V".formatted(filename));

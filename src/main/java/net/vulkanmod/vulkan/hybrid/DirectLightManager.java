@@ -471,8 +471,8 @@ public class DirectLightManager {
                         this.height,
                         shadowMap.getResolution(),
                         shadowMap.hasColoredShadow() ? 1 : 0)
-                // offset 256: prevLightGridOriginDelta
-                .putIVec4(dGridX, dGridY, dGridZ, 0)
+                // offset 256: prevLightGridOriginDelta (.w = rtMaxDist in blocks)
+                .putIVec4(dGridX, dGridY, dGridZ, (HybridConfig.RT_RADIUS_CHUNKS + 1) * 16)
                 // offset 272: shadowVP_far
                 .putMat4(shadowMap.getFarShadowVPMatrix())
                 // offset 336: farShadowCamOffset (xyz = currCam - farCam, w = hasFarCascade)

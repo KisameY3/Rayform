@@ -145,7 +145,7 @@ float evalFarFallback(vec3 camRelPos, vec3 sunDir, float eyeSkyLight) {
             return 0.0;
         }
         return rtIsOccludedOpaque(
-            camRelPos + params.tlasCamOffset.xyz, sunDir, 0.05, 192.0,
+            camRelPos + params.tlasCamOffset.xyz, sunDir, 0.05, 384.0,
             RT_MASK_SOLID | RT_MASK_LEAVES | RT_MASK_ENTITY) ? 0.0 : fallback;
     }
 #endif
@@ -177,7 +177,8 @@ float evalFarShadowSingleTap(vec3 camRelPos, vec3 sunDir, float eyeSkyLight) {
         return evalFarFallback(camRelPos, sunDir, eyeSkyLight);
     }
     float vis = ((ndc.z - 0.00055) <= mapZ) ? 1.0 : 0.0;
-    float borderBlend = smoothstep(0.88, 1.0, max(edgeDist, ndc.z));
+    float zFade = max(smoothstep(0.88, 1.0, ndc.z), 1.0 - smoothstep(0.0, 0.12, ndc.z));
+    float borderBlend = max(smoothstep(0.88, 1.0, edgeDist), zFade);
     float fallback = (borderBlend > 0.001) ? evalFarFallback(camRelPos, sunDir, eyeSkyLight) : 0.0;
     return mix(vis, fallback, borderBlend);
 }
@@ -197,7 +198,7 @@ float evalShadowSingleTap(vec3 camRelPos, vec3 sunDir, float eyeSkyLight) {
             return 0.0;
         }
         return rtIsOccludedOpaque(
-            camRelPos + params.tlasCamOffset.xyz, sunDir, 0.05, 192.0,
+            camRelPos + params.tlasCamOffset.xyz, sunDir, 0.05, 384.0,
             RT_MASK_SOLID | RT_MASK_LEAVES | RT_MASK_ENTITY) ? 0.0 : fallback;
     }
 #endif
@@ -214,7 +215,7 @@ float evalShadowSingleTap(vec3 camRelPos, vec3 sunDir, float eyeSkyLight) {
     }
     float vis = ((ndc.z - 0.00075) <= mapZ) ? 1.0 : 0.0;
     float xyFade = smoothstep(0.86, 1.0, edgeDist);
-    float zFade = smoothstep(0.86, 1.0, ndc.z);
+    float zFade = max(smoothstep(0.86, 1.0, ndc.z), 1.0 - smoothstep(0.0, 0.14, ndc.z));
     float borderBlend = max(xyFade, zFade);
     float fallback = (borderBlend > 0.001) ? evalFarShadowSingleTap(camRelPos, sunDir, eyeSkyLight) : 0.0;
     return mix(vis, fallback, borderBlend);

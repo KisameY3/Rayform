@@ -149,7 +149,7 @@ vec3 traceWaterVoxelRefl(vec3 originCamRel, vec3 R, float dayFactor, float skyLi
                             }
                         } else if (!rtIsOccludedOpaque(
                                 originTlas + R * hit.hitT + hit.normal * 0.06,
-                                sunDir, 0.02, 192.0, RT_MASK_SOLID | RT_MASK_LEAVES | RT_MASK_ENTITY)) {
+                                sunDir, 0.02, 384.0, RT_MASK_SOLID | RT_MASK_LEAVES | RT_MASK_ENTITY)) {
                             float bsm = (CloudShadowBounds.w > 0.5)
                                     ? sampleBeerShadowMap(BeerShadowMap, CloudShadowVP, hitCamRel, CloudShadowBounds)
                                     : 1.0;
@@ -189,7 +189,7 @@ vec3 traceWaterVoxelRefl(vec3 originCamRel, vec3 R, float dayFactor, float skyLi
                             distSun = SunColorAndElev.rgb * (ndotl * 0.45 * approxVis * bsm);
                         }
                     } else if (!rtIsOccludedOpaque(originTlas + R * hit.hitT + hit.normal * 0.10,
-                            sunDir, 0.01, 192.0, RT_MASK_SOLID | RT_MASK_LEAVES | RT_MASK_ENTITY)) {
+                            sunDir, 0.01, 384.0, RT_MASK_SOLID | RT_MASK_LEAVES | RT_MASK_ENTITY)) {
                         distSun = SunColorAndElev.rgb * (ndotl * 0.45);
                     }
                 }
@@ -363,28 +363,57 @@ vec3 evalTranslucentDynamicLightsSpecularMax(vec3 camRelPos, vec3 N, vec3 V, flo
     return accum;
 }
 
+#if defined(HYBRID_USE_RT) && HYBRID_USE_RT
+float evalTranslucentRtSunWithFade(
+    vec3 posCamRel, vec3 rtOrigTlas, vec3 sunDir,
+    float rtMaxDist, float rtSunTMax, uint rtFlags, float fallback, out vec3 outColorTint
+) {
+    outColorTint = vec3(1.0);
+    float rXZ = length(posCamRel.xz);
+    if (rXZ >= rtMaxDist) {
+        return fallback;
+    }
+    float rtVis = rtEvalSunShadowTuring(
+        VoxelOccupancy, VoxelAlbedoEmit, rtOrigTlas, sunDir, 0.002, rtSunTMax, rtFlags,
+        VoxelCamOffset.xyz, TranslucentTlasOffset4.xyz, ivec3(VoxelOriginMod.xyz), outColorTint);
+    float edgeFade = smoothstep(max(rtMaxDist - 40.0, 0.0), rtMaxDist, rXZ);
+    if (edgeFade > 0.001) {
+        outColorTint = mix(outColorTint, vec3(1.0), edgeFade);
+    }
+    return mix(rtVis, fallback, edgeFade);
+}
+#endif
+
 float evalSunShadow(vec3 posCamRel, vec3 N, float skyLight, out vec3 colorTint) {
     colorTint = vec3(1.0);
     if (TranslucentEnvMeta4.z < 0.5) return 0.0;
     if (skyLight <= 0.01) return 0.0;
     if (dot(SunColorAndElev.rgb, vec3(1.0)) <= 0.001) return 0.0;
+    float fallback = (skyLight <= 0.01) ? 0.0 : smoothstep(0.08, 0.65, skyLight);
 #if defined(HYBRID_USE_RT) && HYBRID_USE_RT
     uint rtFlags = uint(TranslucentTlasOffset4.w + 0.5);
+    float rtMaxDist = (VoxelOriginMod.w > 1.0) ? VoxelOriginMod.w : 256.0;
+    float rtSunTMax = max(256.0, rtMaxDist * 1.5);
+    vec3 sunDir = normalize(TranslucentSunDir4.xyz);
+    vec3 rtBiasDir = (dot(N, sunDir) >= 0.0) ? N : sunDir;
+    vec3 rtOrigTlas = posCamRel + rtBiasDir * 0.04 + TranslucentTlasOffset4.xyz;
     if ((rtFlags & RT_FLAG_FULL_SUN) != 0u) {
-        return rtEvalSunShadowTuring(
-            VoxelOccupancy,
-            VoxelAlbedoEmit,
-            posCamRel + N * 0.04 + TranslucentTlasOffset4.xyz,
-            normalize(TranslucentSunDir4.xyz),
-            0.002, 256.0, rtFlags,
-            VoxelCamOffset.xyz, TranslucentTlasOffset4.xyz, ivec3(VoxelOriginMod.xyz), colorTint);
+        return evalTranslucentRtSunWithFade(
+            posCamRel, rtOrigTlas, sunDir, rtMaxDist, rtSunTMax, rtFlags, fallback, colorTint);
     }
 #endif
-    float fallback = (skyLight <= 0.01) ? 0.0 : smoothstep(0.08, 0.65, skyLight);
     vec4 sc = ShadowVP * vec4(posCamRel + N * 0.05, 1.0);
     vec3 ndc = sc.xyz / sc.w;
     float edgeDist = max(abs(ndc.x), abs(ndc.y));
-    if (edgeDist >= 1.0 || ndc.z <= 0.0 || ndc.z >= 1.0) return fallback;
+    if (edgeDist >= 1.0 || ndc.z <= 0.0 || ndc.z >= 1.0) {
+#if defined(HYBRID_USE_RT) && HYBRID_USE_RT
+        if ((rtFlags & RT_FLAG_ACTIVE) != 0u) {
+            return evalTranslucentRtSunWithFade(
+                posCamRel, rtOrigTlas, sunDir, rtMaxDist, rtSunTMax, rtFlags, fallback, colorTint);
+        }
+#endif
+        return fallback;
+    }
 
     vec2 texSize = vec2(max(textureSize(ShadowMap, 0), ivec2(1)));
     vec2 suv = vec2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
@@ -403,25 +432,41 @@ float evalSunShadow(vec3 posCamRel, vec3 N, float skyLight, out vec3 colorTint) 
         mix((refZ <= m01) ? 1.0 : 0.0, (refZ <= m11) ? 1.0 : 0.0, frac.x),
         frac.y
     );
-    vis = mix(vis, fallback, smoothstep(0.90, 1.0, max(edgeDist, ndc.z)));
+    float zEdge = max(smoothstep(0.92, 1.0, ndc.z), 1.0 - smoothstep(0.0, 0.08, ndc.z));
+    float borderBlend = max(smoothstep(0.88, 1.0, edgeDist), zEdge);
 #if defined(HYBRID_USE_RT) && HYBRID_USE_RT
     if ((rtFlags & RT_FLAG_ACTIVE) != 0u) {
-        if (vis > 0.01 && rtIsEntityOccluded(
-                posCamRel + N * 0.04 + TranslucentTlasOffset4.xyz,
-                normalize(TranslucentSunDir4.xyz), 0.02, 96.0)) {
+        bool hasGlassTint = false;
+        float borderTarget = vis;
+        if (borderBlend > 0.001) {
+            vec3 borderTint;
+            borderTarget = evalTranslucentRtSunWithFade(
+                posCamRel, rtOrigTlas, sunDir, rtMaxDist, rtSunTMax, rtFlags, fallback, borderTint);
+            if (borderTarget > 0.001) {
+                colorTint = borderTint;
+                hasGlassTint = true;
+            }
+        }
+        if (borderBlend < 0.999 && vis > 0.01 && (rtFlags & RT_FLAG_HAS_ENTITIES) != 0u && length(posCamRel) < 72.0
+                && rtIsEntityOccluded(rtOrigTlas, sunDir, 0.02, 96.0)) {
             vis = 0.0;
         }
-        if (vis > 0.01 && (rtFlags & RT_FLAG_HAS_COLORED_GLASS) != 0u) {
+        if (!hasGlassTint && vis > 0.01 && (rtFlags & RT_FLAG_HAS_COLORED_GLASS) != 0u) {
             colorTint = rtEvalGlassSunTint(
-                VoxelAlbedoEmit,
-                posCamRel + N * 0.04 + TranslucentTlasOffset4.xyz,
-                normalize(TranslucentSunDir4.xyz),
-                0.002, 256.0,
+                VoxelAlbedoEmit, rtOrigTlas, sunDir, 0.002, 256.0,
                 VoxelCamOffset.xyz, TranslucentTlasOffset4.xyz, ivec3(VoxelOriginMod.xyz));
+        }
+        if (borderBlend > 0.001) {
+            vis = mix(vis, borderTarget, borderBlend);
         }
     } else
 #endif
-    if (TranslucentRenderSize4.z > 0.5 && vis > 0.01) colorTint = texture(ColoredShadowMap, suv).rgb;
+    {
+        vis = mix(vis, fallback, borderBlend);
+        if (TranslucentRenderSize4.z > 0.5 && vis > 0.01) {
+            colorTint = mix(texture(ColoredShadowMap, suv).rgb, vec3(1.0), borderBlend);
+        }
+    }
     return vis;
 }
 

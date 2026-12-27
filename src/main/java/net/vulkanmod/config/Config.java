@@ -44,6 +44,7 @@ public class Config {
     public String hybridDebugView = "LIT";
     public String hybridRtMode = "hybrid";
     public int hybridRtRadius = 12;
+    public boolean hybridFarShadowsInRt = false;
     public boolean hybridRtPositionFetch = true;
     public String hybridRtOmm = "auto";
     public boolean hybridRtAsyncBuild = false;

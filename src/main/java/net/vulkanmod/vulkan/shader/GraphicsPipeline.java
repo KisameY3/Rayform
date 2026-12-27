@@ -197,6 +197,10 @@ public class GraphicsPipeline extends Pipeline {
                 depthFormat = framebuffer.getDepthFormat();
             }
 
+            rasterizer.depthClampEnable(DeviceManager.depthClampSupported
+                    && state.targetSignature == RenderTargetKind.SHADOW_MAP
+                    && colorFormats.length == 0);
+
             VkPipelineColorBlendStateCreateInfo colorBlending = VkPipelineColorBlendStateCreateInfo.calloc(stack);
             colorBlending.sType(VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO);
             colorBlending.logicOpEnable(PipelineState.LogicOpState.enable(state.logicOp_i));

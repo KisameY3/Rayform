@@ -41,6 +41,8 @@
   "vulkanmod.options.hybrid.rtMode.unsupported.tooltip": "Hardware RT ray queries are unavailable on this GPU (requires VK_KHR_ray_query and VK_KHR_acceleration_structure).",
   "vulkanmod.options.hybrid.rtRadius": "RT Radius",
   "vulkanmod.options.hybrid.rtRadius.tooltip": "Maximum chunk radius around the camera included in the ray-tracing acceleration structure. Applies immediately.",
+  "vulkanmod.options.hybrid.rtFarShadows": "Far Shadow Cascade (RT)",
+  "vulkanmod.options.hybrid.rtFarShadows.tooltip": "Keeps the amortized 2048x2048 Far CSM shadow map active beyond the RT radius (up to 32 chunks / 512 blocks). High GPU/CPU cost at large render distances. Applies immediately.",
   "vulkanmod.options.hybrid.rtSpecular": "RT Specular",
   "vulkanmod.options.hybrid.rtSpecular.tooltip": "Enables hardware ray-traced specular reflections on water, metals, polished blocks, and stained glass. Applies immediately.",
   "vulkanmod.options.hybrid.rtRainPuddles": "RT Rain Puddles",

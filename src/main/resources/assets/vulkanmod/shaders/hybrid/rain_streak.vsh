@@ -198,7 +198,7 @@ float evalRainFarShadow(vec3 posCamRel, vec3 sunDir) {
 #if defined(HYBRID_USE_RT) && HYBRID_USE_RT
     if ((uint(params.tlasCamOffset.w + 0.5) & RT_FLAG_ACTIVE) != 0u) {
         return rtIsOccludedOpaque(
-            posCamRel + params.tlasCamOffset.xyz, sunDir, 0.05, 192.0,
+            posCamRel + params.tlasCamOffset.xyz, sunDir, 0.05, 384.0,
             RT_MASK_SOLID | RT_MASK_LEAVES | RT_MASK_ENTITY) ? 0.0 : 1.0;
     }
 #endif
@@ -213,7 +213,7 @@ float evalRainSunVis(vec3 posCamRel, vec3 sunDir) {
 #if defined(HYBRID_USE_RT) && HYBRID_USE_RT
     if ((uint(params.tlasCamOffset.w + 0.5) & RT_FLAG_FULL_SUN) != 0u) {
         return rtIsOccludedOpaque(
-            posCamRel + params.tlasCamOffset.xyz, sunDir, 0.05, 192.0,
+            posCamRel + params.tlasCamOffset.xyz, sunDir, 0.05, 384.0,
             RT_MASK_SOLID | RT_MASK_LEAVES | RT_MASK_ENTITY) ? 0.0 : 1.0;
     }
 #endif

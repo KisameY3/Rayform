@@ -45,8 +45,10 @@ vec3 sanitizeRgb(vec3 v, float maxVal) {
 }
 
 vec3 reconstructCamRelPos(mat4 invCurrMVP, vec2 uv, float depth) {
-    vec4 clip = vec4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, depth, 1.0);
-    vec4 worldH = invCurrMVP * clip;
+    vec2 ndcXY = vec2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+    float oneMinusD = 1.0 - depth;
+    vec4 farH = invCurrMVP[0] * ndcXY.x + invCurrMVP[1] * ndcXY.y + (invCurrMVP[2] + invCurrMVP[3]);
+    vec4 worldH = farH - invCurrMVP[2] * oneMinusD;
     return (abs(worldH.w) > 1e-6) ? (worldH.xyz / worldH.w) : vec3(0.0);
 }
 

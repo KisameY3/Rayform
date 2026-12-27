@@ -816,7 +816,7 @@ public final class RainParticleManager {
         int rainWetnessByte = Math.clamp(Math.round(ctx.rainWetness * 255.0f), 0, 255);
         int packedEnvFlags = eyeSkyByte | (rainWetnessByte << 8) | (ctx.isUnderwater ? (1 << 16) : 0);
         VulkanImage farShadowImg = shadowMap.getFarDepthImage();
-        float hasFarCascade = (farShadowImg != null && !HybridConfig.skipFarAndColoredShadows()) ? 1.0f : 0.0f;
+        float hasFarCascade = (farShadowImg != null && !HybridConfig.skipFarShadowMap()) ? 1.0f : 0.0f;
         float tlasOffX = 0.0f, tlasOffY = 0.0f, tlasOffZ = 0.0f;
         int rtFlags = 0;
         long tlasHandle = rtManager != null ? rtManager.getCurrentTlasHandle(frameIndex) : VK_NULL_HANDLE;

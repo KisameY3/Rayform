@@ -254,7 +254,11 @@ vec3 rtEvalCutoutTransmittance(
                 }
             }
         } else {
-            return vec3(0.0);
+            transmittance *= 0.45;
+            if (max(transmittance.r, max(transmittance.g, transmittance.b)) < 0.04) {
+                return vec3(0.0);
+            }
+            tCur = hitT + 0.55;
         }
         if (tCur >= tMax) {
             cleared = true;
@@ -638,8 +642,12 @@ bool rtTraceVisibilityCombined(
                 }
             }
         } else {
-            outCutoutTrans = vec3(0.0);
-            return false;
+            outCutoutTrans *= 0.45;
+            if (max(outCutoutTrans.r, max(outCutoutTrans.g, outCutoutTrans.b)) < 0.04) {
+                outCutoutTrans = vec3(0.0);
+                return false;
+            }
+            tCur = hitT + 0.55;
         }
         if (tCur >= tMax) {
             cleared = true;
