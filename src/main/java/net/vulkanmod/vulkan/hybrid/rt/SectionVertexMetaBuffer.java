@@ -1,14 +1,24 @@
 package net.vulkanmod.vulkan.hybrid.rt;
 
 import net.vulkanmod.vulkan.memory.MemoryTypes;
+import net.vulkanmod.vulkan.memory.buffer.Buffer;
 import net.vulkanmod.vulkan.memory.buffer.StorageBuffer;
+import org.lwjgl.system.MemoryStack;
 import org.lwjgl.system.MemoryUtil;
+import org.lwjgl.vulkan.VkBufferCopy;
+import org.lwjgl.vulkan.VkBufferMemoryBarrier2;
+import org.lwjgl.vulkan.VkCommandBuffer;
+import org.lwjgl.vulkan.VkDependencyInfo;
 
 import java.util.Arrays;
 
+import static org.lwjgl.vulkan.KHRSynchronization2.*;
+import static org.lwjgl.vulkan.VK10.*;
+
 /**
- * Per-frame host-coherent metadata table indexing terrain BLAS vertex slices
- * for future RT hit-attribute fetch (Phases 2 &amp; 4).
+ * Per-frame device-local ({@link MemoryTypes#GPU_MEM}) metadata table indexing terrain BLAS vertex
+ * slices for RT hit-attribute fetch, backed by per-frame {@link MemoryTypes#HOST_MEM} staging buffers
+ * with dirty-range GPU upload (0 bytes copied in steady state).
  *
  * <p>Layout: {@code 32 bytes/slot}: {@code uint64 solidVertAddr}, {@code uint32 solidFirstVert},
  * {@code uint32 flags}, {@code int32 secX}, {@code int32 secY}, {@code int32 secZ}, {@code uint32 pad}.
@@ -19,6 +29,8 @@ public final class SectionVertexMetaBuffer {
     public static final int SLOT_BYTES = 32;
     public static final int BUFFER_BYTES = MAX_SLOTS * SLOT_BYTES;
     private static final int DIRTY_WORD_COUNT = MAX_SLOTS / 64;
+    private static final int MAX_COPY_REGIONS = 16;
+    private static final int COPY_MERGE_GAP_SLOTS = 64;
 
     private final long[] vertAddr = new long[MAX_SLOTS];
     private final int[] firstVert = new int[MAX_SLOTS];
@@ -28,10 +40,14 @@ public final class SectionVertexMetaBuffer {
     private final int[] secZ = new int[MAX_SLOTS];
     private final int[] slotAreaIndex = new int[MAX_SLOTS];
     private final int[] slotLayer = new int[MAX_SLOTS];
+    private final int[] runStartSlots = new int[MAX_COPY_REGIONS];
+    private final int[] runEndSlots = new int[MAX_COPY_REGIONS];
 
-    private StorageBuffer[] buffers;
+    private StorageBuffer[] gpuBuffers;
+    private Buffer[] stagingBuffers;
     private long[][] dirtyWords;
     private boolean[] needsFullSync;
+    private boolean[] hasDirtySlots;
 
     public SectionVertexMetaBuffer() {
         Arrays.fill(this.slotAreaIndex, -1);
@@ -43,20 +59,31 @@ public final class SectionVertexMetaBuffer {
         if (framesNum <= 0) {
             return;
         }
-        this.buffers = new StorageBuffer[framesNum];
+        this.gpuBuffers = new StorageBuffer[framesNum];
+        this.stagingBuffers = new Buffer[framesNum];
         this.dirtyWords = new long[framesNum][DIRTY_WORD_COUNT];
         this.needsFullSync = new boolean[framesNum];
+        this.hasDirtySlots = new boolean[framesNum];
         for (int i = 0; i < framesNum; i++) {
-            this.buffers[i] = new StorageBuffer(
-                    "Hybrid RtSectionMeta_" + i,
+            this.gpuBuffers[i] = new StorageBuffer(
+                    "Hybrid RtSectionMetaGpu_" + i,
                     BUFFER_BYTES,
+                    VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                    MemoryTypes.GPU_MEM
+            );
+            Buffer stage = new Buffer(
+                    "Hybrid RtSectionMetaStage_" + i,
+                    VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
                     MemoryTypes.HOST_MEM
             );
-            long ptr = this.buffers[i].getDataPtr();
+            stage.createBuffer(BUFFER_BYTES);
+            long ptr = stage.getDataPtr();
             if (ptr != 0L) {
                 MemoryUtil.memSet(ptr, 0, BUFFER_BYTES);
             }
+            this.stagingBuffers[i] = stage;
             this.needsFullSync[i] = true;
+            this.hasDirtySlots[i] = true;
         }
     }
 
@@ -141,6 +168,9 @@ public final class SectionVertexMetaBuffer {
         if (this.needsFullSync != null) {
             Arrays.fill(this.needsFullSync, true);
         }
+        if (this.hasDirtySlots != null) {
+            Arrays.fill(this.hasDirtySlots, true);
+        }
         if (this.dirtyWords != null) {
             for (long[] words : this.dirtyWords) {
                 Arrays.fill(words, 0L);
@@ -148,62 +178,161 @@ public final class SectionVertexMetaBuffer {
         }
     }
 
-    public void syncToFrame(int frameIndex) {
-        if (this.buffers == null || frameIndex < 0 || frameIndex >= this.buffers.length) {
+    /**
+     * Uploads dirty metadata slots from the per-frame {@code HOST_MEM} staging buffer into the
+     * per-frame {@code GPU_MEM} storage buffer via {@code vkCmdCopyBuffer} + Sync2 buffer barrier.
+     * Performs zero copies and zero barriers when no slots changed since this frame slot's last upload.
+     */
+    public void uploadIfDirty(VkCommandBuffer cmd, int frameIndex) {
+        if (cmd == null || this.gpuBuffers == null || this.stagingBuffers == null
+                || frameIndex < 0 || frameIndex >= this.gpuBuffers.length) {
             return;
         }
-        StorageBuffer buf = this.buffers[frameIndex];
-        if (buf == null) {
+        if (!this.needsFullSync[frameIndex] && !this.hasDirtySlots[frameIndex]) {
             return;
         }
-        long basePtr = buf.getDataPtr();
+        StorageBuffer gpuBuf = this.gpuBuffers[frameIndex];
+        Buffer stageBuf = this.stagingBuffers[frameIndex];
+        if (gpuBuf == null || stageBuf == null) {
+            return;
+        }
+        long basePtr = stageBuf.getDataPtr();
         if (basePtr == 0L) {
             return;
         }
 
+        int minSlot;
+        int maxSlot;
+        int runCount;
         if (this.needsFullSync[frameIndex]) {
             for (int slot = 0; slot < MAX_SLOTS; slot++) {
                 writeSlot(basePtr, slot);
             }
             this.needsFullSync[frameIndex] = false;
+            this.hasDirtySlots[frameIndex] = false;
             Arrays.fill(this.dirtyWords[frameIndex], 0L);
-            return;
+            minSlot = 0;
+            maxSlot = MAX_SLOTS - 1;
+            this.runStartSlots[0] = 0;
+            this.runEndSlots[0] = MAX_SLOTS - 1;
+            runCount = 1;
+        } else {
+            long[] words = this.dirtyWords[frameIndex];
+            minSlot = MAX_SLOTS;
+            maxSlot = -1;
+            runCount = 0;
+            boolean overflowedRuns = false;
+            for (int w = 0; w < DIRTY_WORD_COUNT; w++) {
+                long bits = words[w];
+                if (bits == 0L) {
+                    continue;
+                }
+                int baseSlot = w << 6;
+                while (bits != 0L) {
+                    int tz = Long.numberOfTrailingZeros(bits);
+                    int slot = baseSlot + tz;
+                    writeSlot(basePtr, slot);
+                    if (slot < minSlot) {
+                        minSlot = slot;
+                    }
+                    if (slot > maxSlot) {
+                        maxSlot = slot;
+                    }
+                    if (!overflowedRuns) {
+                        if (runCount == 0) {
+                            this.runStartSlots[0] = slot;
+                            this.runEndSlots[0] = slot;
+                            runCount = 1;
+                        } else if (slot - this.runEndSlots[runCount - 1] - 1 <= COPY_MERGE_GAP_SLOTS) {
+                            this.runEndSlots[runCount - 1] = slot;
+                        } else if (runCount < MAX_COPY_REGIONS) {
+                            this.runStartSlots[runCount] = slot;
+                            this.runEndSlots[runCount] = slot;
+                            runCount++;
+                        } else {
+                            overflowedRuns = true;
+                        }
+                    }
+                    bits &= bits - 1L;
+                }
+                words[w] = 0L;
+            }
+            this.hasDirtySlots[frameIndex] = false;
+            if (minSlot > maxSlot) {
+                return;
+            }
+            if (overflowedRuns) {
+                this.runStartSlots[0] = minSlot;
+                this.runEndSlots[0] = maxSlot;
+                runCount = 1;
+            }
         }
 
-        long[] words = this.dirtyWords[frameIndex];
-        for (int w = 0; w < DIRTY_WORD_COUNT; w++) {
-            long bits = words[w];
-            if (bits == 0L) {
-                continue;
+        long barrierOffset = (long) minSlot * SLOT_BYTES;
+        long barrierSize = (long) (maxSlot - minSlot + 1) * SLOT_BYTES;
+
+        try (MemoryStack stack = MemoryStack.stackPush()) {
+            VkBufferCopy.Buffer copyRegions = VkBufferCopy.calloc(runCount, stack);
+            for (int r = 0; r < runCount; r++) {
+                long offset = (long) this.runStartSlots[r] * SLOT_BYTES;
+                long size = (long) (this.runEndSlots[r] - this.runStartSlots[r] + 1) * SLOT_BYTES;
+                copyRegions.get(r)
+                        .srcOffset(offset)
+                        .dstOffset(offset)
+                        .size(size);
             }
-            int baseSlot = w << 6;
-            while (bits != 0L) {
-                int tz = Long.numberOfTrailingZeros(bits);
-                writeSlot(basePtr, baseSlot + tz);
-                bits &= bits - 1L;
-            }
-            words[w] = 0L;
+            vkCmdCopyBuffer(cmd, stageBuf.getId(), gpuBuf.getId(), copyRegions);
+
+            VkBufferMemoryBarrier2.Buffer barrier = VkBufferMemoryBarrier2.calloc(1, stack);
+            barrier.get(0)
+                    .sType(VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2_KHR)
+                    .srcStageMask(VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR)
+                    .srcAccessMask(VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR)
+                    .dstStageMask(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR
+                            | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR
+                            | VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR)
+                    .dstAccessMask(VK_ACCESS_2_SHADER_READ_BIT_KHR
+                            | VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR)
+                    .srcQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED)
+                    .dstQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED)
+                    .buffer(gpuBuf.getId())
+                    .offset(barrierOffset)
+                    .size(barrierSize);
+
+            VkDependencyInfo depInfo = VkDependencyInfo.calloc(stack)
+                    .sType(VK_STRUCTURE_TYPE_DEPENDENCY_INFO_KHR)
+                    .pBufferMemoryBarriers(barrier);
+            vkCmdPipelineBarrier2KHR(cmd, depInfo);
         }
     }
 
     public StorageBuffer getBuffer(int frameIndex) {
-        if (this.buffers == null || frameIndex < 0 || frameIndex >= this.buffers.length) {
+        if (this.gpuBuffers == null || frameIndex < 0 || frameIndex >= this.gpuBuffers.length) {
             return null;
         }
-        return this.buffers[frameIndex];
+        return this.gpuBuffers[frameIndex];
     }
 
     public void cleanUp() {
-        if (this.buffers != null) {
-            for (StorageBuffer buf : this.buffers) {
+        if (this.gpuBuffers != null) {
+            for (StorageBuffer buf : this.gpuBuffers) {
                 if (buf != null) {
                     buf.scheduleFree();
                 }
             }
-            this.buffers = null;
+            this.gpuBuffers = null;
+        }
+        if (this.stagingBuffers != null) {
+            for (Buffer buf : this.stagingBuffers) {
+                if (buf != null) {
+                    buf.scheduleFree();
+                }
+            }
+            this.stagingBuffers = null;
         }
         this.dirtyWords = null;
         this.needsFullSync = null;
+        this.hasDirtySlots = null;
     }
 
     private void markDirtyAllFrames(int slot) {
@@ -213,6 +342,7 @@ public final class SectionVertexMetaBuffer {
         int wordIdx = slot >>> 6;
         long bit = 1L << (slot & 63);
         for (int i = 0; i < this.dirtyWords.length; i++) {
+            this.hasDirtySlots[i] = true;
             if (!this.needsFullSync[i]) {
                 this.dirtyWords[i][wordIdx] |= bit;
             }

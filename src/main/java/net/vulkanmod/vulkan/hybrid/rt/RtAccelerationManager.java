@@ -20,6 +20,8 @@ import java.util.Arrays;
  */
 public final class RtAccelerationManager {
 
+    public static final int RT_FLAG_HAS_ENTITIES = 1 << 6;
+
     private final SectionBlasPool blasPool = new SectionBlasPool();
     private final TlasBuilder tlasBuilder = new TlasBuilder();
     private final ColoredGlassBlasBuffer coloredGlassBuffer = new ColoredGlassBlasBuffer();
@@ -262,7 +264,7 @@ public final class RtAccelerationManager {
         GpuPassProfiler.beginCurrentPass(GpuPassProfiler.Pass.RT_AS_BUILD);
         try {
             boolean blasBuiltOnGraphics = this.blasPool.processQueue(cmd, frameIndex, camX, camY, camZ);
-            this.sectionVertexMetaBuffer.syncToFrame(frameIndex);
+            this.sectionVertexMetaBuffer.uploadIfDirty(cmd, frameIndex);
             if (blasBuiltOnGraphics) {
                 this.pendingAsReadBarrier = true;
             }
@@ -290,14 +292,28 @@ public final class RtAccelerationManager {
         }
         // SectionBlasPool.recordBatch already emits barrierAsBuildToCompaction (AS_BUILD_WRITE -> AS_BUILD_READ)
         // whenever any BLAS was built or compacted on the graphics queue.
+        this.sectionVertexMetaBuffer.uploadIfDirty(cmd, frameIndex);
         boolean tlasBuilt = this.tlasBuilder.build(cmd, frameIndex, this.blasPool, camX, camY, camZ, proxyCollector);
         if (tlasBuilt) {
             this.pendingAsReadBarrier = true;
         }
-        this.tlasAnchorX = Math.rint((camX - this.tlasBuilder.getCamOffsetX()) / TlasBuilder.ANCHOR_SNAP_BLOCKS) * TlasBuilder.ANCHOR_SNAP_BLOCKS;
-        this.tlasAnchorY = Math.rint((camY - this.tlasBuilder.getCamOffsetY()) / TlasBuilder.ANCHOR_SNAP_BLOCKS) * TlasBuilder.ANCHOR_SNAP_BLOCKS;
-        this.tlasAnchorZ = Math.rint((camZ - this.tlasBuilder.getCamOffsetZ()) / TlasBuilder.ANCHOR_SNAP_BLOCKS) * TlasBuilder.ANCHOR_SNAP_BLOCKS;
+        this.tlasAnchorX = this.tlasBuilder.getAnchorX();
+        this.tlasAnchorY = this.tlasBuilder.getAnchorY();
+        this.tlasAnchorZ = this.tlasBuilder.getAnchorZ();
         this.tlasAnchorInitialized = true;
+    }
+
+    /**
+     * Atomically checks and consumes the deferred {@code AS_BUILD -> COMPUTE | FRAGMENT}
+     * read barrier flag so callers can fold the {@code VkMemoryBarrier2} directly into an
+     * existing batched {@code vkCmdPipelineBarrier2KHR} (eliminating a mid-window compute drain).
+     */
+    public boolean consumePendingAsReadBarrier() {
+        if (!this.pendingAsReadBarrier) {
+            return false;
+        }
+        this.pendingAsReadBarrier = false;
+        return true;
     }
 
     /**
@@ -376,11 +392,26 @@ public final class RtAccelerationManager {
         if (this.active && this.sharcRuntimeActive) {
             flags |= RtBufferUtil.RT_FLAG_SHARC_ACTIVE;
         }
+        if (this.tlasBuilder.hasOpaqueEntities()) {
+            flags |= RT_FLAG_HAS_ENTITIES;
+        }
         return flags;
     }
 
     public StorageBuffer getSectionVertexMetaBuffer(int frameIndex) {
         return this.active ? this.sectionVertexMetaBuffer.getBuffer(frameIndex) : null;
+    }
+
+    public int getActiveBlasCount() {
+        return this.active ? this.blasPool.getActiveEntryCount() : 0;
+    }
+
+    public int getLastTlasInstanceCount() {
+        return this.active ? this.tlasBuilder.getLastInstanceCount() : 0;
+    }
+
+    public int getUsedMetaSlots() {
+        return this.active ? (SectionVertexMetaBuffer.MAX_SLOTS - this.freeMetaSlotTop) : 0;
     }
 
     private int acquireOrReuseSlot(int areaIndex, int inAreaIndex, int layer) {

@@ -8,15 +8,18 @@ import net.vulkanmod.render.chunk.WorldRenderer;
 import net.vulkanmod.vulkan.GpuPassProfiler;
 import net.vulkanmod.vulkan.Renderer;
 import net.vulkanmod.vulkan.memory.MemoryTypes;
+import net.vulkanmod.vulkan.memory.buffer.Buffer;
 import net.vulkanmod.vulkan.memory.buffer.StorageBuffer;
 import net.vulkanmod.vulkan.shader.ComputePipeline;
 import net.vulkanmod.vulkan.shader.descriptor.StorageBufferDescriptor;
 import org.lwjgl.system.MemoryStack;
 import org.lwjgl.system.MemoryUtil;
+import org.lwjgl.vulkan.VkBufferCopy;
 import org.lwjgl.vulkan.VkBufferMemoryBarrier2;
 import org.lwjgl.vulkan.VkCommandBuffer;
 import org.lwjgl.vulkan.VkDependencyInfo;
 
+import java.nio.FloatBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
 
@@ -39,8 +42,14 @@ public class LightGridManager {
     private static final int GRID_XZ = HybridConfig.LIGHT_GRID_XZ;
     private static final int GRID_Y = HybridConfig.LIGHT_GRID_Y;
     private static final int CELL_SIZE = HybridConfig.LIGHT_GRID_CELL_SIZE;
-    private static final int ORIGIN_SNAP_CELLS = 4; // 8-block snap -> 4x fewer rebuilds while walking
+    private static final int ORIGIN_SNAP_CELLS = 8; // 16-block snap -> 8x fewer rebuilds while walking
     private static final int ORIGIN_SNAP_BLOCKS = CELL_SIZE * ORIGIN_SNAP_CELLS;
+    private static final int ORIGIN_SNAP_CELLS_Y = 4; // 8-block vertical snap matching +/-8 block Y hysteresis
+    private static final int ORIGIN_SNAP_BLOCKS_Y = CELL_SIZE * ORIGIN_SNAP_CELLS_Y;
+    private static final int ORIGIN_HYSTERESIS_XZ_BLOCKS = 16;
+    private static final int ORIGIN_HYSTERESIS_Y_BLOCKS = 8;
+    private static final float MAX_EMISSIVE_RADIUS = 32.0f;
+    private static final int LIGHT_GATHER_BORDER_BLOCKS = 32;
     private static final int CELL_INTS = HybridConfig.LIGHT_GRID_CELL_INTS;
     private static final int MAX_LIGHTS = HybridConfig.MAX_EMISSIVE_LIGHTS;
 
@@ -53,6 +62,8 @@ public class LightGridManager {
 
     // 32 bytes per EmissiveLight: vec4 posAndRadius, vec4 colorAndPower
     private static final int LIGHT_STRUCT_BYTES = 8 * Float.BYTES;
+    // 16 bytes per EmissiveFog entry: vec4(fogStrength, fogRadius, 0, 0)
+    private static final int FOG_STRUCT_BYTES = 4 * Float.BYTES;
     public static final float DEFAULT_BLOCK_LIGHT_TINT_R = 1.0f;
     public static final float DEFAULT_BLOCK_LIGHT_TINT_G = 0.78f;
     public static final float DEFAULT_BLOCK_LIGHT_TINT_B = 0.52f;
@@ -62,6 +73,10 @@ public class LightGridManager {
     private StorageBuffer[] paramsBuffers;
     private StorageBuffer[] emissiveLightBuffers;
     private StorageBuffer[] emissiveFogBuffers;
+    private Buffer[] emissiveLightStagingBuffers;
+    private Buffer[] emissiveFogStagingBuffers;
+    private FloatBuffer[] emissiveLightStagingViews;
+    private FloatBuffer[] emissiveFogStagingViews;
 
     private ComputePipeline buildPipeline;
     private StorageBufferDescriptor paramsDesc;
@@ -76,14 +91,16 @@ public class LightGridManager {
     // 16 bytes per light: vec4(fogStrength, fogRadius, 0, 0) parallel to emissiveLightBuffers.
     private final float[] cachedFogData = new float[MAX_LIGHTS * 4];
     private long[] frameLightSig = new long[0];
+    private boolean[] dirty = new boolean[0];
 
     private final ArrayList<RenderSection> activeEmissiveSections = new ArrayList<>(128);
     private double[] activeEmissiveDistSq = new double[256];
     private int lastOriginCellX = Integer.MIN_VALUE;
     private int lastOriginCellY = Integer.MIN_VALUE;
     private int lastOriginCellZ = Integer.MIN_VALUE;
-    private long lastVoxelChangeGen = -1L;
+    private long lastEmissiveChangeGen = -1L;
     private long lastSignature = Long.MIN_VALUE;
+    private int lastUploadedLightCount = -1;
     private boolean builtOnce = false;
     private boolean clearedOnce = false;
 
@@ -109,14 +126,36 @@ public class LightGridManager {
         this.paramsBuffers = new StorageBuffer[framesNum];
         this.emissiveLightBuffers = new StorageBuffer[framesNum];
         this.emissiveFogBuffers = new StorageBuffer[framesNum];
+        this.emissiveLightStagingBuffers = new Buffer[framesNum];
+        this.emissiveFogStagingBuffers = new Buffer[framesNum];
+        this.emissiveLightStagingViews = new FloatBuffer[framesNum];
+        this.emissiveFogStagingViews = new FloatBuffer[framesNum];
         this.frameLightSig = new long[framesNum];
+        this.dirty = new boolean[framesNum];
         Arrays.fill(this.frameLightSig, Long.MIN_VALUE);
+        Arrays.fill(this.dirty, true);
         long lightsBytes = (long) MAX_LIGHTS * LIGHT_STRUCT_BYTES;
-        long fogBytes = (long) MAX_LIGHTS * 4L * Float.BYTES;
+        long fogBytes = (long) MAX_LIGHTS * FOG_STRUCT_BYTES;
         for (int i = 0; i < framesNum; i++) {
             this.paramsBuffers[i] = new StorageBuffer("Hybrid LightGridParams_" + i, 4L * Integer.BYTES, MemoryTypes.HOST_MEM);
-            this.emissiveLightBuffers[i] = new StorageBuffer("Hybrid EmissiveLights_" + i, lightsBytes, MemoryTypes.HOST_MEM);
-            this.emissiveFogBuffers[i] = new StorageBuffer("Hybrid EmissiveFog_" + i, fogBytes, MemoryTypes.HOST_MEM);
+            this.emissiveLightBuffers[i] = new StorageBuffer(
+                    "Hybrid EmissiveLights_" + i, lightsBytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, MemoryTypes.GPU_MEM);
+            this.emissiveFogBuffers[i] = new StorageBuffer(
+                    "Hybrid EmissiveFog_" + i, fogBytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, MemoryTypes.GPU_MEM);
+            Buffer lightStaging = new Buffer(
+                    "Hybrid EmissiveLightsStaging_" + i, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, MemoryTypes.HOST_MEM);
+            lightStaging.createBuffer(lightsBytes);
+            this.emissiveLightStagingBuffers[i] = lightStaging;
+            this.emissiveLightStagingViews[i] = lightStaging.getDataPtr() != 0L
+                    ? MemoryUtil.memFloatBuffer(lightStaging.getDataPtr(), MAX_LIGHTS * 8)
+                    : null;
+            Buffer fogStaging = new Buffer(
+                    "Hybrid EmissiveFogStaging_" + i, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, MemoryTypes.HOST_MEM);
+            fogStaging.createBuffer(fogBytes);
+            this.emissiveFogStagingBuffers[i] = fogStaging;
+            this.emissiveFogStagingViews[i] = fogStaging.getDataPtr() != 0L
+                    ? MemoryUtil.memFloatBuffer(fogStaging.getDataPtr(), MAX_LIGHTS * 4)
+                    : null;
         }
     }
 
@@ -124,6 +163,7 @@ public class LightGridManager {
         freePerFrameBuffers();
         allocatePerFrameBuffers(newFramesNum);
         this.builtOnce = false;
+        this.lastUploadedLightCount = -1;
     }
 
     public void resetTracking() {
@@ -132,10 +172,12 @@ public class LightGridManager {
         this.lastOriginCellX = Integer.MIN_VALUE;
         this.lastOriginCellY = Integer.MIN_VALUE;
         this.lastOriginCellZ = Integer.MIN_VALUE;
-        this.lastVoxelChangeGen = -1L;
+        this.lastEmissiveChangeGen = -1L;
         this.lastSignature = Long.MIN_VALUE;
+        this.lastUploadedLightCount = -1;
         this.activeLightCount = 0;
         Arrays.fill(this.frameLightSig, Long.MIN_VALUE);
+        Arrays.fill(this.dirty, true);
         this.activeEmissiveSections.clear();
     }
 
@@ -174,16 +216,34 @@ public class LightGridManager {
         int camBlockY = Mth.floor(camY);
         int camBlockZ = Mth.floor(camZ);
 
-        int originCellX = Math.floorDiv(camBlockX - 64, ORIGIN_SNAP_BLOCKS) * ORIGIN_SNAP_CELLS;
-        int originCellY = Math.floorDiv(camBlockY - 32, ORIGIN_SNAP_BLOCKS) * ORIGIN_SNAP_CELLS;
-        int originCellZ = Math.floorDiv(camBlockZ - 64, ORIGIN_SNAP_BLOCKS) * ORIGIN_SNAP_CELLS;
+        int originCellX;
+        int originCellY;
+        int originCellZ;
+        if (this.lastOriginCellX != Integer.MIN_VALUE) {
+            int centerX = this.gridOriginCellX * CELL_SIZE + 64;
+            int centerY = this.gridOriginCellY * CELL_SIZE + 32;
+            int centerZ = this.gridOriginCellZ * CELL_SIZE + 64;
+            originCellX = (Math.abs(camBlockX - centerX) <= ORIGIN_HYSTERESIS_XZ_BLOCKS)
+                    ? this.gridOriginCellX
+                    : Math.floorDiv(camBlockX - 64 + (ORIGIN_SNAP_BLOCKS >> 1), ORIGIN_SNAP_BLOCKS) * ORIGIN_SNAP_CELLS;
+            originCellY = (Math.abs(camBlockY - centerY) <= ORIGIN_HYSTERESIS_Y_BLOCKS)
+                    ? this.gridOriginCellY
+                    : Math.floorDiv(camBlockY - 32 + (ORIGIN_SNAP_BLOCKS_Y >> 1), ORIGIN_SNAP_BLOCKS_Y) * ORIGIN_SNAP_CELLS_Y;
+            originCellZ = (Math.abs(camBlockZ - centerZ) <= ORIGIN_HYSTERESIS_XZ_BLOCKS)
+                    ? this.gridOriginCellZ
+                    : Math.floorDiv(camBlockZ - 64 + (ORIGIN_SNAP_BLOCKS >> 1), ORIGIN_SNAP_BLOCKS) * ORIGIN_SNAP_CELLS;
+        } else {
+            originCellX = Math.floorDiv(camBlockX - 64 + (ORIGIN_SNAP_BLOCKS >> 1), ORIGIN_SNAP_BLOCKS) * ORIGIN_SNAP_CELLS;
+            originCellY = Math.floorDiv(camBlockY - 32 + (ORIGIN_SNAP_BLOCKS_Y >> 1), ORIGIN_SNAP_BLOCKS_Y) * ORIGIN_SNAP_CELLS_Y;
+            originCellZ = Math.floorDiv(camBlockZ - 64 + (ORIGIN_SNAP_BLOCKS >> 1), ORIGIN_SNAP_BLOCKS) * ORIGIN_SNAP_CELLS;
+        }
 
-        long curVoxelChangeGen = VoxelSectionData.getVoxelChangeGeneration();
+        long curEmissiveChangeGen = VoxelSectionData.getEmissiveChangeGeneration();
         boolean originMoved = this.lastOriginCellX != originCellX
                 || this.lastOriginCellY != originCellY
                 || this.lastOriginCellZ != originCellZ;
-        if (this.clearedOnce && this.builtOnce && !originMoved && this.lastVoxelChangeGen == curVoxelChangeGen) {
-            syncPerFrameLightsBuffer(frameIndex);
+        if (this.clearedOnce && this.builtOnce && !originMoved && this.lastEmissiveChangeGen == curEmissiveChangeGen) {
+            syncPerFrameLightsBuffer(cmd, frameIndex);
             return;
         }
 
@@ -191,13 +251,13 @@ public class LightGridManager {
         int originBlockY = originCellY * CELL_SIZE;
         int originBlockZ = originCellZ * CELL_SIZE;
 
-        // Include +/-48 block border around the 128x64x128 LightGrid so distant bright emitters (radius up to 48m) reach edge cells.
-        int minSecX = Math.floorDiv(originBlockX - 48, 16);
-        int maxSecX = Math.floorDiv(originBlockX + 128 + 47, 16);
-        int minSecY = Math.floorDiv(originBlockY - 48, 16);
-        int maxSecY = Math.floorDiv(originBlockY + 64 + 47, 16);
-        int minSecZ = Math.floorDiv(originBlockZ - 48, 16);
-        int maxSecZ = Math.floorDiv(originBlockZ + 128 + 47, 16);
+        // Include +/-32 block border around the 128x64x128 LightGrid so distant bright emitters (radius up to 32m) reach edge cells.
+        int minSecX = Math.floorDiv(originBlockX - LIGHT_GATHER_BORDER_BLOCKS, 16);
+        int maxSecX = Math.floorDiv(originBlockX + 128 + LIGHT_GATHER_BORDER_BLOCKS - 1, 16);
+        int minSecY = Math.floorDiv(originBlockY - LIGHT_GATHER_BORDER_BLOCKS, 16);
+        int maxSecY = Math.floorDiv(originBlockY + 64 + LIGHT_GATHER_BORDER_BLOCKS - 1, 16);
+        int minSecZ = Math.floorDiv(originBlockZ - LIGHT_GATHER_BORDER_BLOCKS, 16);
+        int maxSecZ = Math.floorDiv(originBlockZ + 128 + LIGHT_GATHER_BORDER_BLOCKS - 1, 16);
 
         int camSecX = camBlockX >> 4;
         int camSecZ = camBlockZ >> 4;
@@ -240,11 +300,11 @@ public class LightGridManager {
         this.lastOriginCellX = originCellX;
         this.lastOriginCellY = originCellY;
         this.lastOriginCellZ = originCellZ;
-        this.lastVoxelChangeGen = curVoxelChangeGen;
+        this.lastEmissiveChangeGen = curEmissiveChangeGen;
 
         if (this.builtOnce && sig == this.lastSignature) {
             this.activeEmissiveSections.clear();
-            syncPerFrameLightsBuffer(frameIndex);
+            syncPerFrameLightsBuffer(cmd, frameIndex);
             return;
         }
 
@@ -260,7 +320,15 @@ public class LightGridManager {
         int count = gatherEmissiveLights(originBlockX, originBlockY, originBlockZ);
         this.activeEmissiveSections.clear();
         this.activeLightCount = count;
-        syncPerFrameLightsBuffer(frameIndex);
+
+        // Empty-world fast path: lightGridBuffer is already all zeros, so skip staging upload,
+        // barriers, and light_grid_build.comp dispatch while keeping CPU gridOriginCellX/Y/Z current.
+        if (count == 0 && this.lastUploadedLightCount == 0 && this.clearedOnce) {
+            return;
+        }
+
+        Arrays.fill(this.dirty, true);
+        syncPerFrameLightsBuffer(cmd, frameIndex);
         StorageBuffer lightsBuf = this.emissiveLightBuffers[frameIndex];
 
         StorageBuffer paramsBuf = this.paramsBuffers[frameIndex];
@@ -279,7 +347,9 @@ public class LightGridManager {
 
         recordLightGridBarrier(
                 cmd,
-                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR,
+                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR
+                        | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR
+                        | VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT_KHR,
                 VK_ACCESS_2_SHADER_READ_BIT_KHR,
                 VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR,
                 VK_ACCESS_2_SHADER_WRITE_BIT_KHR
@@ -297,6 +367,7 @@ public class LightGridManager {
 
         Renderer.popDebugSection();
         GpuPassProfiler.endCurrentPass(GpuPassProfiler.Pass.LIGHT_GRID);
+        this.lastUploadedLightCount = count;
     }
 
     private void recordLightGridBarrier(VkCommandBuffer cmd, long srcStage, long srcAccess, long dstStage, long dstAccess) {
@@ -320,26 +391,99 @@ public class LightGridManager {
         }
     }
 
-    private void syncPerFrameLightsBuffer(int frameIndex) {
+    private void syncPerFrameLightsBuffer(VkCommandBuffer cmd, int frameIndex) {
         if (this.emissiveLightBuffers == null || this.emissiveFogBuffers == null
+                || this.emissiveLightStagingBuffers == null || this.emissiveFogStagingBuffers == null
                 || frameIndex < 0
                 || frameIndex >= this.emissiveLightBuffers.length
                 || frameIndex >= this.emissiveFogBuffers.length) {
             return;
         }
-        if (this.frameLightSig[frameIndex] == this.lastSignature) {
+        if (!this.dirty[frameIndex] && this.frameLightSig[frameIndex] == this.lastSignature) {
             return;
         }
-        if (this.activeLightCount > 0) {
-            StorageBuffer lightsBuf = this.emissiveLightBuffers[frameIndex];
-            int floatCount = this.activeLightCount * 8;
-            MemoryUtil.memFloatBuffer(lightsBuf.getDataPtr(), floatCount)
-                    .put(this.cachedLightData, 0, floatCount);
-            StorageBuffer fogBuf = this.emissiveFogBuffers[frameIndex];
-            int fogFloatCount = this.activeLightCount * 4;
-            MemoryUtil.memFloatBuffer(fogBuf.getDataPtr(), fogFloatCount)
-                    .put(this.cachedFogData, 0, fogFloatCount);
+        Buffer lightStaging = this.emissiveLightStagingBuffers[frameIndex];
+        Buffer fogStaging = this.emissiveFogStagingBuffers[frameIndex];
+        StorageBuffer lightsBuf = this.emissiveLightBuffers[frameIndex];
+        StorageBuffer fogBuf = this.emissiveFogBuffers[frameIndex];
+
+        long lightStagingPtr = lightStaging.getDataPtr();
+        long fogStagingPtr = fogStaging.getDataPtr();
+        int count = this.activeLightCount;
+        if (count > 0) {
+            FloatBuffer lightView = this.emissiveLightStagingViews != null ? this.emissiveLightStagingViews[frameIndex] : null;
+            if (lightView != null) {
+                lightView.clear();
+                lightView.put(this.cachedLightData, 0, count * 8);
+            } else {
+                int lightFloats = count * 8;
+                float[] lightSrc = this.cachedLightData;
+                for (int i = 0; i < lightFloats; i++) {
+                    MemoryUtil.memPutFloat(lightStagingPtr + ((long) i << 2), lightSrc[i]);
+                }
+            }
+            FloatBuffer fogView = this.emissiveFogStagingViews != null ? this.emissiveFogStagingViews[frameIndex] : null;
+            if (fogView != null) {
+                fogView.clear();
+                fogView.put(this.cachedFogData, 0, count * 4);
+            } else {
+                int fogFloats = count * 4;
+                float[] fogSrc = this.cachedFogData;
+                for (int i = 0; i < fogFloats; i++) {
+                    MemoryUtil.memPutFloat(fogStagingPtr + ((long) i << 2), fogSrc[i]);
+                }
+            }
+        } else {
+            MemoryUtil.memSet(lightStagingPtr, 0, LIGHT_STRUCT_BYTES);
+            MemoryUtil.memSet(fogStagingPtr, 0, FOG_STRUCT_BYTES);
         }
+
+        long copyCount = Math.max(count, 1);
+        long lightCopyBytes = copyCount * LIGHT_STRUCT_BYTES;
+        long fogCopyBytes = copyCount * FOG_STRUCT_BYTES;
+
+        try (MemoryStack stack = stackPush()) {
+            VkBufferCopy.Buffer copyRegion = VkBufferCopy.calloc(1, stack);
+            copyRegion.srcOffset(0L).dstOffset(0L).size(lightCopyBytes);
+            vkCmdCopyBuffer(cmd, lightStaging.getId(), lightsBuf.getId(), copyRegion);
+
+            copyRegion.size(fogCopyBytes);
+            vkCmdCopyBuffer(cmd, fogStaging.getId(), fogBuf.getId(), copyRegion);
+
+            long dstStages = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR
+                    | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR
+                    | VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT_KHR;
+            VkBufferMemoryBarrier2.Buffer barriers = VkBufferMemoryBarrier2.calloc(2, stack);
+            barriers.get(0)
+                    .sType$Default()
+                    .srcStageMask(VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR)
+                    .srcAccessMask(VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR)
+                    .dstStageMask(dstStages)
+                    .dstAccessMask(VK_ACCESS_2_SHADER_READ_BIT_KHR)
+                    .srcQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED)
+                    .dstQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED)
+                    .buffer(lightsBuf.getId())
+                    .offset(0L)
+                    .size(lightCopyBytes);
+            barriers.get(1)
+                    .sType$Default()
+                    .srcStageMask(VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR)
+                    .srcAccessMask(VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR)
+                    .dstStageMask(dstStages)
+                    .dstAccessMask(VK_ACCESS_2_SHADER_READ_BIT_KHR)
+                    .srcQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED)
+                    .dstQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED)
+                    .buffer(fogBuf.getId())
+                    .offset(0L)
+                    .size(fogCopyBytes);
+
+            VkDependencyInfo depInfo = VkDependencyInfo.calloc(stack);
+            depInfo.sType$Default();
+            depInfo.pBufferMemoryBarriers(barriers);
+            vkCmdPipelineBarrier2KHR(cmd, depInfo);
+        }
+
+        this.dirty[frameIndex] = false;
         this.frameLightSig[frameIndex] = this.lastSignature;
     }
 
@@ -432,7 +576,7 @@ public class LightGridManager {
                 float relX = (section.xOffset + lx - originBlockX) + offX;
                 float relY = (section.yOffset + ly - originBlockY) + offY;
                 float relZ = (section.zOffset + lz - originBlockZ) + offZ;
-                float radius = Math.min(48.0f, 10.0f + emission * 2.5f);
+                float radius = Math.min(MAX_EMISSIVE_RADIUS, 8.0f + emission * 1.6f);
 
                 float r = SRGB_TO_LINEAR_LUT[(rgb24 >> 16) & 0xFF];
                 float g = SRGB_TO_LINEAR_LUT[(rgb24 >> 8) & 0xFF];
@@ -484,6 +628,24 @@ public class LightGridManager {
             }
             this.emissiveFogBuffers = null;
         }
+        if (this.emissiveLightStagingBuffers != null) {
+            for (Buffer buf : this.emissiveLightStagingBuffers) {
+                if (buf != null) {
+                    buf.scheduleFree();
+                }
+            }
+            this.emissiveLightStagingBuffers = null;
+        }
+        if (this.emissiveFogStagingBuffers != null) {
+            for (Buffer buf : this.emissiveFogStagingBuffers) {
+                if (buf != null) {
+                    buf.scheduleFree();
+                }
+            }
+            this.emissiveFogStagingBuffers = null;
+        }
+        this.emissiveLightStagingViews = null;
+        this.emissiveFogStagingViews = null;
     }
 
     public void cleanUp() {
@@ -497,6 +659,7 @@ public class LightGridManager {
             this.lightGridBuffer = null;
         }
         this.clearedOnce = false;
+        this.lastUploadedLightCount = -1;
         this.activeEmissiveSections.clear();
     }
 

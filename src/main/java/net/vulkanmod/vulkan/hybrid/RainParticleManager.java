@@ -42,6 +42,8 @@ import org.lwjgl.vulkan.KHRDynamicRendering;
 import org.lwjgl.vulkan.VkBufferMemoryBarrier2;
 import org.lwjgl.vulkan.VkCommandBuffer;
 import org.lwjgl.vulkan.VkDependencyInfo;
+import org.lwjgl.vulkan.VkImageMemoryBarrier2;
+import org.lwjgl.vulkan.VkMemoryBarrier2;
 import org.lwjgl.vulkan.VkRect2D;
 import org.lwjgl.vulkan.VkRenderingAttachmentInfo;
 import org.lwjgl.vulkan.VkRenderingInfo;
@@ -92,6 +94,35 @@ public final class RainParticleManager {
     private static final int HM_SIZE = 128;               // 8 x 8 chunks
     private static final int HM_CHUNKS = HM_SIZE / 16;    // 8
     private static final int HM_BYTES = HM_SIZE * HM_SIZE * 4;
+    private static final int MAX_HM_CHUNKS_PER_FRAME = 8;
+
+    // Precomputed center-out traversal order for the 8x8 heightmap window (closest chunks rebuild first).
+    private static final int[] HM_SPIRAL_ORDER = new int[HM_CHUNKS * HM_CHUNKS];
+    static {
+        int[] dists = new int[HM_CHUNKS * HM_CHUNKS];
+        int idx = 0;
+        for (int cz = 0; cz < HM_CHUNKS; cz++) {
+            int dz = cz * 2 - (HM_CHUNKS - 1);
+            for (int cx = 0; cx < HM_CHUNKS; cx++) {
+                int dx = cx * 2 - (HM_CHUNKS - 1);
+                HM_SPIRAL_ORDER[idx] = (cz << 3) | cx;
+                dists[idx] = dx * dx + dz * dz;
+                idx++;
+            }
+        }
+        for (int i = 1; i < HM_SPIRAL_ORDER.length; i++) {
+            int keyOrder = HM_SPIRAL_ORDER[i];
+            int keyDist = dists[i];
+            int j = i - 1;
+            while (j >= 0 && dists[j] > keyDist) {
+                HM_SPIRAL_ORDER[j + 1] = HM_SPIRAL_ORDER[j];
+                dists[j + 1] = dists[j];
+                j--;
+            }
+            HM_SPIRAL_ORDER[j + 1] = keyOrder;
+            dists[j + 1] = keyDist;
+        }
+    }
 
     private int renderWidth = 1;
     private int renderHeight = 1;
@@ -124,9 +155,11 @@ public final class RainParticleManager {
     private int hmOriginChunkZ = Integer.MIN_VALUE;
     private long lastVoxelChangeGen = -1L;
     private boolean hmForceRebuild = true;
+    private boolean hmHasPendingChunks = false;
 
     private ByteBuffer indirectResetBuf;
     private final VulkanImage[] savedTextures = new VulkanImage[9];
+    private final VulkanImage[] sampledImageBatch = new VulkanImage[10];
 
     // Compute pipeline & descriptors (bindings 0..19)
     private ComputePipeline simPipeline;
@@ -398,10 +431,10 @@ public final class RainParticleManager {
                 VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT);
         this.streakParticlesDesc = new StorageBufferDescriptor(1, "RainParticlesBuf", VK_SHADER_STAGE_VERTEX_BIT);
         this.streakIndicesDesc = new StorageBufferDescriptor(2, "VisibleRainIndicesBuf", VK_SHADER_STAGE_VERTEX_BIT);
-        this.streakLightsDesc = new StorageBufferDescriptor(7, "EmissiveLightsBuf", VK_SHADER_STAGE_FRAGMENT_BIT);
-        this.streakGridDesc = new StorageBufferDescriptor(8, "LightGridBuf", VK_SHADER_STAGE_FRAGMENT_BIT);
-        this.streakDynLightsDesc = new StorageBufferDescriptor(15, "DynamicLightsBuf", VK_SHADER_STAGE_FRAGMENT_BIT);
-        this.streakTlasDesc = useRt ? new AccelerationStructureDescriptor(11, "tlas", VK_SHADER_STAGE_FRAGMENT_BIT) : null;
+        this.streakLightsDesc = new StorageBufferDescriptor(7, "EmissiveLightsBuf", VK_SHADER_STAGE_VERTEX_BIT);
+        this.streakGridDesc = new StorageBufferDescriptor(8, "LightGridBuf", VK_SHADER_STAGE_VERTEX_BIT);
+        this.streakDynLightsDesc = new StorageBufferDescriptor(15, "DynamicLightsBuf", VK_SHADER_STAGE_VERTEX_BIT);
+        this.streakTlasDesc = useRt ? new AccelerationStructureDescriptor(11, "tlas", VK_SHADER_STAGE_VERTEX_BIT) : null;
         List<AccelerationStructureDescriptor> streakAs = useRt ? List.of(this.streakTlasDesc) : null;
         this.streakPipeline = PipelineManager.createHybridPipeline(
                 "rain_streak",
@@ -526,6 +559,7 @@ public final class RainParticleManager {
         this.hmOriginChunkZ = Integer.MIN_VALUE;
         this.lastVoxelChangeGen = -1L;
         this.hmForceRebuild = true;
+        this.hmHasPendingChunks = false;
         Arrays.fill(this.cachedChunkKeys, Long.MIN_VALUE);
         Arrays.fill(this.cachedChunkRevs, Long.MIN_VALUE);
         Arrays.fill(this.hmFrameDirty, true);
@@ -573,37 +607,6 @@ public final class RainParticleManager {
             vkCmdPipelineBarrier2KHR(cmd, postDep);
         }
         this.rippleNeedsClear = false;
-    }
-
-    private static void ensureShaderReadLayout(MemoryStack stack, VkCommandBuffer cmd, VulkanImage img) {
-        if (img == null) {
-            return;
-        }
-        int cur = img.getCurrentLayout();
-        if (cur == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
-            return;
-        }
-        long srcStage = (cur == VK_IMAGE_LAYOUT_UNDEFINED)
-                ? VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT_KHR
-                : (VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR
-                   | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR
-                   | VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT_KHR
-                   | VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT_KHR
-                   | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT_KHR
-                   | VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR);
-        long srcAccess = (cur == VK_IMAGE_LAYOUT_UNDEFINED)
-                ? 0L
-                : (VK_ACCESS_2_SHADER_WRITE_BIT_KHR
-                   | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT_KHR
-                   | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT_KHR
-                   | VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR);
-        img.transitionLayout2(
-                stack, cmd,
-                srcStage, srcAccess,
-                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR,
-                VK_ACCESS_2_SHADER_READ_BIT_KHR,
-                cur, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
-        );
     }
 
     public void renderRain(
@@ -730,8 +733,8 @@ public final class RainParticleManager {
         if (gDepth == null || ircImg == null || shadowImg == null || voxelOcc == null || voxelAlbedo == null) {
             return;
         }
-        VulkanImage bfVol = (blockFogVolume != null) ? blockFogVolume : ircImg;
-        VulkanImage skyEnv = (skyCloudEnvLUT != null) ? skyCloudEnvLUT : hdrSceneBg;
+        VulkanImage bfVol = (blockFogVolume != null) ? blockFogVolume : SharedDummyResources.getZero3D();
+        VulkanImage skyEnv = (skyCloudEnvLUT != null) ? skyCloudEnvLUT : SharedDummyResources.getBlack2D();
         float bfCalib = (blockFogVolumeActive && blockFogVolume != null && ctx.fogMode < 2)
                 ? HybridConfig.BLOCK_FOG_CALIBRATION
                 : 0.0f;
@@ -748,6 +751,7 @@ public final class RainParticleManager {
             this.rippleNeedsClear = true;
         }
         clearRippleGridIfNeeded(cmd);
+        SharedDummyResources.ensureCleared(cmd);
 
         float thunder = Mth.clamp(ctx.thunderLevel, 0.0f, 1.0f);
         float storm = RainPhysicsModel.computeStormStrength(rain, thunder);
@@ -890,18 +894,19 @@ public final class RainParticleManager {
         this.indirectResetBuf.position(0).limit(doReset ? INDIRECT_BUFFER_BYTES : 64);
         vkCmdUpdateBuffer(cmd, this.indirectArgsBuf.getId(), 0L, this.indirectResetBuf);
         try (MemoryStack stack = stackPush()) {
-            // Ensure all sampled images are in SHADER_READ_ONLY_OPTIMAL before RAIN_SIM (under FSR3 gDepth
-            // is left in DEPTH_STENCIL_READ_ONLY_OPTIMAL by TranslucentPassManager).
-            ensureShaderReadLayout(stack, cmd, gDepth);
-            ensureShaderReadLayout(stack, cmd, voxelOcc);
-            ensureShaderReadLayout(stack, cmd, voxelAlbedo);
-            ensureShaderReadLayout(stack, cmd, shadowImg);
-            ensureShaderReadLayout(stack, cmd, farShadowImg);
-            ensureShaderReadLayout(stack, cmd, ircImg);
-            ensureShaderReadLayout(stack, cmd, froxelAccum);
-            ensureShaderReadLayout(stack, cmd, bfVol);
-            ensureShaderReadLayout(stack, cmd, hdrSceneBg);
-            ensureShaderReadLayout(stack, cmd, skyEnv);
+            // Ensure all sampled images are in SHADER_READ_ONLY_OPTIMAL before RAIN_SIM in 1 batched barrier.
+            VulkanImage[] batch = this.sampledImageBatch;
+            batch[0] = gDepth;
+            batch[1] = voxelOcc;
+            batch[2] = voxelAlbedo;
+            batch[3] = shadowImg;
+            batch[4] = farShadowImg;
+            batch[5] = ircImg;
+            batch[6] = froxelAccum;
+            batch[7] = bfVol;
+            batch[8] = hdrSceneBg;
+            batch[9] = skyEnv;
+            VulkanImage.batchTransitionToShaderRead(stack, cmd, batch);
 
             long prevVertComputeStage = VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT_KHR
                     | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR;
@@ -1117,20 +1122,61 @@ public final class RainParticleManager {
                     .offset(0L)
                     .size(VK_WHOLE_SIZE);
 
+            // Memory barrier making prior compute/depth/transfer/(optional TLAS build) writes visible
+            // to rain_streak.vsh (VERTEX_SHADER_BIT_KHR) for hoisted per-drop lighting reads.
+            long vsSrcStage = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR
+                    | VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT_KHR
+                    | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT_KHR
+                    | VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR;
+            long vsSrcAccess = VK_ACCESS_2_SHADER_WRITE_BIT_KHR
+                    | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT_KHR
+                    | VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR;
+            long vsDstAccess = VK_ACCESS_2_SHADER_READ_BIT_KHR;
+            if (this.streakTlasDesc != null) {
+                vsSrcStage |= VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR;
+                vsSrcAccess |= VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
+                vsDstAccess |= VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR;
+            }
+            VkMemoryBarrier2.Buffer memBar = VkMemoryBarrier2.calloc(1, stack);
+            memBar.get(0)
+                    .sType(VK_STRUCTURE_TYPE_MEMORY_BARRIER_2_KHR)
+                    .srcStageMask(vsSrcStage)
+                    .srcAccessMask(vsSrcAccess)
+                    .dstStageMask(VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT_KHR)
+                    .dstAccessMask(vsDstAccess);
+
+            // Fold upscaledHdr -> COLOR_ATTACHMENT_OPTIMAL into the same batched VkDependencyInfo.
+            int hdrOldLayout = upscaledHdr.getCurrentLayout();
+            VkImageMemoryBarrier2.Buffer hdrBar = VkImageMemoryBarrier2.calloc(1, stack);
+            hdrBar.get(0)
+                    .sType(VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2_KHR)
+                    .srcStageMask(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR
+                            | VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT_KHR
+                            | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR)
+                    .srcAccessMask(VK_ACCESS_2_SHADER_WRITE_BIT_KHR
+                            | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT_KHR)
+                    .dstStageMask(VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT_KHR)
+                    .dstAccessMask(VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT_KHR
+                            | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT_KHR)
+                    .oldLayout(hdrOldLayout)
+                    .newLayout(VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL)
+                    .srcQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED)
+                    .dstQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED)
+                    .image(upscaledHdr.getId());
+            hdrBar.get(0).subresourceRange()
+                    .aspectMask(upscaledHdr.aspect)
+                    .baseMipLevel(0)
+                    .levelCount(VK_REMAINING_MIP_LEVELS)
+                    .baseArrayLayer(0)
+                    .layerCount(VK_REMAINING_ARRAY_LAYERS);
+
             VkDependencyInfo dep = VkDependencyInfo.calloc(stack);
             dep.sType(VK_STRUCTURE_TYPE_DEPENDENCY_INFO_KHR);
+            dep.pMemoryBarriers(memBar);
             dep.pBufferMemoryBarriers(bufBars);
+            dep.pImageMemoryBarriers(hdrBar);
             vkCmdPipelineBarrier2KHR(cmd, dep);
-
-            upscaledHdr.transitionLayout2(
-                    stack, cmd,
-                    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR | VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT_KHR
-                            | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR,
-                    VK_ACCESS_2_SHADER_READ_BIT_KHR | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT_KHR,
-                    VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT_KHR,
-                    VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT_KHR | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT_KHR,
-                    VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
-            );
+            upscaledHdr.setCurrentLayout(VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
         }
 
         // 6. Depthless Native-Res Graphics Render Pass (RAIN_RENDER)
@@ -1231,7 +1277,7 @@ public final class RainParticleManager {
             this.streakIndicesDesc.setBuffer(this.visibleRainIndicesBuf);
             this.streakLightsDesc.setBuffer(lightsBuf);
             this.streakGridDesc.setBuffer(gridBuf);
-            this.streakDynLightsDesc.setBuffer(dynLightsBuf != null ? dynLightsBuf : gridBuf);
+            this.streakDynLightsDesc.setBuffer(dynLightsBuf != null ? dynLightsBuf : SharedDummyResources.getZeroBuffer());
             if (this.streakTlasDesc != null) {
                 this.streakTlasDesc.setAccelerationStructure(tlasHandle, tlasGen);
             }
@@ -1332,96 +1378,119 @@ public final class RainParticleManager {
         boolean originChanged = (originChunkX != this.hmOriginChunkX || originChunkZ != this.hmOriginChunkZ);
         boolean worldChanged = (voxelGen != this.lastVoxelChangeGen);
 
-        if (this.hmForceRebuild || originChanged || worldChanged) {
+        if (this.hmForceRebuild || this.hmHasPendingChunks || originChanged || worldChanged) {
             boolean anyChunkUpdated = false;
+            boolean hasRemainingDirty = false;
+            boolean forceCopy = this.hmForceRebuild;
+            int rebuiltChunks = 0;
             int minY = level.getMinY();
             int seaLevel = level.getSeaLevel();
             WorldRenderer wr = WorldRenderer.getInstance();
             SectionGrid sectionGrid = (wr != null) ? wr.getSectionGrid() : null;
             int gridHeight = (sectionGrid != null) ? sectionGrid.getGridHeight() : 0;
             boolean canCheckColRev = (sectionGrid != null && gridHeight > 0);
-            boolean fullRefresh = this.hmForceRebuild || (worldChanged && !canCheckColRev);
 
-            for (int czOff = 0; czOff < HM_CHUNKS; czOff++) {
+            if (this.hmForceRebuild) {
+                if (this.hmOriginChunkX == Integer.MIN_VALUE) {
+                    int fallbackPacked = (1 << 16) | ((minY - 1) & 0xFFFF);
+                    Arrays.fill(this.hmChunkCache, fallbackPacked);
+                }
+                Arrays.fill(this.cachedChunkKeys, Long.MIN_VALUE);
+                Arrays.fill(this.cachedChunkRevs, Long.MIN_VALUE);
+                this.hmForceRebuild = false;
+            } else if (worldChanged && !canCheckColRev) {
+                Arrays.fill(this.cachedChunkKeys, Long.MIN_VALUE);
+                Arrays.fill(this.cachedChunkRevs, Long.MIN_VALUE);
+            }
+
+            for (int idx = 0; idx < HM_SPIRAL_ORDER.length; idx++) {
+                int packedOff = HM_SPIRAL_ORDER[idx];
+                int cxOff = packedOff & 7;
+                int czOff = (packedOff >> 3) & 7;
+                int cx = originChunkX + cxOff;
                 int cz = originChunkZ + czOff;
                 int slotZ = cz & (HM_CHUNKS - 1);
-                for (int cxOff = 0; cxOff < HM_CHUNKS; cxOff++) {
-                    int cx = originChunkX + cxOff;
-                    int slot = (slotZ << 3) | (cx & (HM_CHUNKS - 1));
-                    long key = (((long) cx) << 32) | (cz & 0xFFFFFFFFL);
+                int slot = (slotZ << 3) | (cx & (HM_CHUNKS - 1));
+                long key = (((long) cx) << 32) | (cz & 0xFFFFFFFFL);
 
-                    long colRev = 0L;
-                    if (canCheckColRev) {
-                        colRev = 1469598103934665603L;
-                        int chunkBlockX = cx << 4;
-                        int chunkBlockZ = cz << 4;
-                        for (int sy = 0; sy < gridHeight; sy++) {
-                            RenderSection sec = sectionGrid.getSectionAtSectionPos(cx, sy, cz);
-                            if (sec != null && sec.xOffset == chunkBlockX && sec.zOffset == chunkBlockZ) {
-                                VoxelSectionData vox = sec.getVoxelSectionData();
-                                if (vox != null) {
-                                    colRev = (colRev ^ vox.revision) * 1099511628211L;
-                                }
+                long colRev = 0L;
+                if (canCheckColRev) {
+                    colRev = 1469598103934665603L;
+                    int chunkBlockX = cx << 4;
+                    int chunkBlockZ = cz << 4;
+                    for (int sy = 0; sy < gridHeight; sy++) {
+                        RenderSection sec = sectionGrid.getSectionAtSectionPos(cx, sy, cz);
+                        if (sec != null && sec.xOffset == chunkBlockX && sec.zOffset == chunkBlockZ) {
+                            VoxelSectionData vox = sec.getVoxelSectionData();
+                            if (vox != null) {
+                                colRev = (colRev ^ vox.revision) * 1099511628211L;
                             }
                         }
                     }
+                }
 
-                    if (!fullRefresh
-                            && this.cachedChunkKeys[slot] == key
-                            && (!canCheckColRev || this.cachedChunkRevs[slot] == colRev)) {
-                        continue;
-                    }
+                if (this.cachedChunkKeys[slot] == key
+                        && (!canCheckColRev || this.cachedChunkRevs[slot] == colRev)) {
+                    continue;
+                }
 
-                    int cacheBase = slot << 8;
-                    if (!(level.getChunk(cx, cz, ChunkStatus.FULL, false) instanceof LevelChunk chunk)) {
+                if (rebuiltChunks >= MAX_HM_CHUNKS_PER_FRAME) {
+                    hasRemainingDirty = true;
+                    break;
+                }
+
+                int cacheBase = slot << 8;
+                if (!(level.getChunk(cx, cz, ChunkStatus.FULL, false) instanceof LevelChunk chunk)) {
+                    if (this.cachedChunkKeys[slot] != Long.MIN_VALUE) {
                         this.cachedChunkKeys[slot] = Long.MIN_VALUE;
                         this.cachedChunkRevs[slot] = Long.MIN_VALUE;
                         // Unknown chunk: default open sky so distant rain isn't abruptly boxed out.
                         int fallbackPacked = (1 << 16) | ((minY - 1) & 0xFFFF);
                         Arrays.fill(this.hmChunkCache, cacheBase, cacheBase + 256, fallbackPacked);
                         anyChunkUpdated = true;
-                        continue;
                     }
-
-                    // Sample biome precipitation at 4x4 quart grid (16 queries/chunk).
-                    int chunkWorldX = cx * 16;
-                    int chunkWorldZ = cz * 16;
-                    for (int qz = 0; qz < 4; qz++) {
-                        int wz = chunkWorldZ + qz * 4 + 2;
-                        for (int qx = 0; qx < 4; qx++) {
-                            int wx = chunkWorldX + qx * 4 + 2;
-                            int topY = chunk.getHeight(Heightmap.Types.MOTION_BLOCKING, qx * 4 + 2, qz * 4 + 2) + 1;
-                            this.scratchPos.set(wx, Math.max(minY, topY), wz);
-                            Biome.Precipitation prec = level.getBiome(this.scratchPos).value()
-                                    .getPrecipitationAt(this.scratchPos, seaLevel);
-                            this.chunkQuartRain[qz * 4 + qx] = (prec == Biome.Precipitation.RAIN);
-                        }
-                    }
-
-                    for (int lz = 0; lz < 16; lz++) {
-                        int row = cacheBase + (lz << 4);
-                        int qz = lz >> 2;
-                        for (int lx = 0; lx < 16; lx++) {
-                            int qx = lx >> 2;
-                            int topBlockY = chunk.getHeight(Heightmap.Types.MOTION_BLOCKING, lx, lz);
-                            int surfaceTopY = topBlockY + 1;
-                            int flags = this.chunkQuartRain[qz * 4 + qx] ? 1 : 0;
-                            if (flags != 0 && topBlockY >= minY) {
-                                this.scratchPos.set(chunkWorldX + lx, topBlockY, chunkWorldZ + lz);
-                                if (chunk.getFluidState(this.scratchPos).is(FluidTags.WATER)) {
-                                    flags |= 2;
-                                }
-                            }
-                            this.hmChunkCache[row + lx] = (flags << 16) | (surfaceTopY & 0xFFFF);
-                        }
-                    }
-                    this.cachedChunkKeys[slot] = key;
-                    this.cachedChunkRevs[slot] = colRev;
-                    anyChunkUpdated = true;
+                    continue;
                 }
+
+                // Sample biome precipitation at 4x4 quart grid (16 queries/chunk).
+                int chunkWorldX = cx * 16;
+                int chunkWorldZ = cz * 16;
+                for (int qz = 0; qz < 4; qz++) {
+                    int wz = chunkWorldZ + qz * 4 + 2;
+                    for (int qx = 0; qx < 4; qx++) {
+                        int wx = chunkWorldX + qx * 4 + 2;
+                        int topY = chunk.getHeight(Heightmap.Types.MOTION_BLOCKING, qx * 4 + 2, qz * 4 + 2) + 1;
+                        this.scratchPos.set(wx, Math.max(minY, topY), wz);
+                        Biome.Precipitation prec = level.getBiome(this.scratchPos).value()
+                                .getPrecipitationAt(this.scratchPos, seaLevel);
+                        this.chunkQuartRain[qz * 4 + qx] = (prec == Biome.Precipitation.RAIN);
+                    }
+                }
+
+                for (int lz = 0; lz < 16; lz++) {
+                    int row = cacheBase + (lz << 4);
+                    int qz = lz >> 2;
+                    for (int lx = 0; lx < 16; lx++) {
+                        int qx = lx >> 2;
+                        int topBlockY = chunk.getHeight(Heightmap.Types.MOTION_BLOCKING, lx, lz);
+                        int surfaceTopY = topBlockY + 1;
+                        int flags = this.chunkQuartRain[qz * 4 + qx] ? 1 : 0;
+                        if (flags != 0 && topBlockY >= minY) {
+                            this.scratchPos.set(chunkWorldX + lx, topBlockY, chunkWorldZ + lz);
+                            if (chunk.getFluidState(this.scratchPos).is(FluidTags.WATER)) {
+                                flags |= 2;
+                            }
+                        }
+                        this.hmChunkCache[row + lx] = (flags << 16) | (surfaceTopY & 0xFFFF);
+                    }
+                }
+                this.cachedChunkKeys[slot] = key;
+                this.cachedChunkRevs[slot] = colRev;
+                anyChunkUpdated = true;
+                rebuiltChunks++;
             }
 
-            if (anyChunkUpdated || originChanged || this.hmForceRebuild) {
+            if (anyChunkUpdated || originChanged || forceCopy) {
                 for (int czOff = 0; czOff < HM_CHUNKS; czOff++) {
                     int slotZ = (originChunkZ + czOff) & (HM_CHUNKS - 1);
                     int baseZ = czOff << 4;
@@ -1444,7 +1513,7 @@ public final class RainParticleManager {
             this.hmOriginChunkX = originChunkX;
             this.hmOriginChunkZ = originChunkZ;
             this.lastVoxelChangeGen = voxelGen;
-            this.hmForceRebuild = false;
+            this.hmHasPendingChunks = hasRemainingDirty;
         }
 
         if (this.hmFrameDirty[frameIndex]) {

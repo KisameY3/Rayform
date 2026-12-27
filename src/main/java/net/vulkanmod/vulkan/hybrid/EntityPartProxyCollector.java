@@ -4,6 +4,7 @@ import net.minecraft.client.DeltaTracker;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.Direction;
 import net.minecraft.util.Mth;
 import net.minecraft.world.TickRateManager;
 import net.minecraft.world.entity.AreaEffectCloud;
@@ -42,6 +43,7 @@ import net.minecraft.world.level.block.ShulkerBoxBlock;
 import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.phys.AABB;
+import net.minecraft.world.phys.shapes.Shapes;
 import net.minecraft.world.phys.shapes.VoxelShape;
 import net.vulkanmod.render.chunk.RenderSection;
 import net.vulkanmod.render.chunk.SectionGrid;
@@ -94,9 +96,18 @@ public final class EntityPartProxyCollector {
     private static final float MIN_PART_VOLUME = 1e-5f;
     private static final float DUPLICATE_CENTER_EPS = 0.03f;
     private static final float DUPLICATE_SCALE_EPS = 0.06f;
+    // Scale-invariant squared equivalent of |scaleSum1 - scaleSum2| < DUPLICATE_SCALE_EPS:
+    // for Q = L0^2+L1^2+L2^2 and S = L0+L1+L2, (Q1-Q2)^2 / (Q1+Q2) ≈ (2/3) * (S1-S2)^2.
+    private static final float DUPLICATE_SCALE_SQ_FACTOR = (2.0f / 3.0f) * DUPLICATE_SCALE_EPS * DUPLICATE_SCALE_EPS;
+    private static final float MIN_SCALE_SQ_SUM = (0.08f * 0.08f) / 3.0f;
+    private static final float SLIME_CORE_SCALE_SQ_RATIO = 0.65f * 0.65f;
     private static final int DUPLICATE_LOOKBACK = 12;
+    private static final int BE_HASH_SIZE = 1024;
+    private static final int BE_HASH_MASK = BE_HASH_SIZE - 1;
+    private static final int MAX_BE_CACHED_SECTIONS = 729; // 9x9x9 sections within +-64m
     private static final double CAM_TELEPORT_SQ = 64.0 * 64.0;
     private static final AABB EMPTY_AABB_SENTINEL = new AABB(0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+    private static final AABB UNIT_CUBE_AABB = new AABB(0.0, 0.0, 0.0, 1.0, 1.0, 1.0);
 
     private static final class EntitySnapshot {
         int entityId;
@@ -159,7 +170,7 @@ public final class EntityPartProxyCollector {
     private final int[] currCustomIndices = new int[MAX_OBBS];
     private final boolean[] currTranslucent = new boolean[MAX_OBBS];
     private final float[] currCenters = new float[MAX_OBBS * 3];
-    private final float[] currScaleSums = new float[MAX_OBBS];
+    private final float[] currScaleSqSums = new float[MAX_OBBS];
     private int currCount = 0;
 
     // Previous-frame finalized OBB snapshot for RT=OFF Near CSM (runs before GBUFFER)
@@ -172,10 +183,23 @@ public final class EntityPartProxyCollector {
     private double prevCamZ = 0.0;
     private boolean hasPrevSnapshot = false;
 
-    // Track captured BlockEntity voxel positions to avoid duplicate fallback AABBs
-    private final long[] capturedBeKeys = new long[MAX_CAPTURED_PARTS];
+    // Track captured BlockEntity voxel positions in an O(1) zero-alloc open-addressed hash table
+    private final long[] capturedBeKeysTable = new long[BE_HASH_SIZE];
+    private final int[] capturedBeGenTable = new int[BE_HASH_SIZE];
+    private int capturedBeGen = 1;
     private int capturedBeKeyCount = 0;
     private AABB[] beBoundsCache = new AABB[0];
+    private final double[] beBoundsScratch = new double[6];
+
+    // Cached list of nearby sections containing BlockEntities (eliminates 9x9x9 = 729 section scan every frame)
+    private final RenderSection[] cachedBeSections = new RenderSection[MAX_BE_CACHED_SECTIONS];
+    private int cachedBeSectionCount = 0;
+    private int cachedBeCamSecX = Integer.MIN_VALUE;
+    private int cachedBeCamSecY = Integer.MIN_VALUE;
+    private int cachedBeCamSecZ = Integer.MIN_VALUE;
+    private int cachedBeLevelMinY = Integer.MIN_VALUE;
+    private long cachedBeVoxelGen = Long.MIN_VALUE;
+    private SectionGrid cachedBeGrid = null;
 
     // Frame state
     private boolean frameActive = false;
@@ -206,10 +230,20 @@ public final class EntityPartProxyCollector {
         this.currCount = 0;
         this.prevCount = 0;
         this.hasPrevSnapshot = false;
-        this.capturedBeKeyCount = 0;
+        clearCapturedBeKeys();
         this.frameActive = false;
         this.hasFpPlayer = false;
         Arrays.fill(this.beBoundsCache, null);
+        if (this.cachedBeSectionCount > 0) {
+            Arrays.fill(this.cachedBeSections, 0, this.cachedBeSectionCount, null);
+            this.cachedBeSectionCount = 0;
+        }
+        this.cachedBeCamSecX = Integer.MIN_VALUE;
+        this.cachedBeCamSecY = Integer.MIN_VALUE;
+        this.cachedBeCamSecZ = Integer.MIN_VALUE;
+        this.cachedBeLevelMinY = Integer.MIN_VALUE;
+        this.cachedBeVoxelGen = Long.MIN_VALUE;
+        this.cachedBeGrid = null;
     }
 
     /**
@@ -350,7 +384,7 @@ public final class EntityPartProxyCollector {
     ) {
         this.currCount = 0;
         this.nearbyEntityCount = 0;
-        this.capturedBeKeyCount = 0;
+        clearCapturedBeKeys();
         this.currCamX = camX;
         this.currCamY = camY;
         this.currCamZ = camZ;
@@ -615,10 +649,10 @@ public final class EntityPartProxyCollector {
             return;
         }
 
-        float scaleSum = (float) (Math.sqrt(r00 * r00 + r10 * r10 + r20 * r20)
-                + Math.sqrt(r01 * r01 + r11 * r11 + r21 * r21)
-                + Math.sqrt(r02 * r02 + r12 * r12 + r22 * r22));
-        if (scaleSum < 0.08f) {
+        float scaleSqSum = (r00 * r00 + r10 * r10 + r20 * r20)
+                + (r01 * r01 + r11 * r11 + r21 * r21)
+                + (r02 * r02 + r12 * r12 + r22 * r22);
+        if (scaleSqSum < MIN_SCALE_SQ_SUM) {
             return;
         }
 
@@ -641,7 +675,7 @@ public final class EntityPartProxyCollector {
             }
         }
 
-        // Always record the cube's voxel position in capturedBeKeys (deduplicated) even if
+        // Always record the cube's voxel position in capturedBeKeysTable (deduplicated) even if
         // matched != null: if a nearby mob overlaps a Sign/Chest/Bed/Banner's block, we must
         // never emit a duplicate axis-aligned fallback BlockEntity box on top of its ModelPart OBBs.
         int bx = Mth.floor(this.currCamX + cx);
@@ -666,10 +700,11 @@ public final class EntityPartProxyCollector {
             if (translucent) {
                 // For Slimes, distinguish the smaller inner core cube from the outer gel cube
                 // via bit 22 (glossy = true => slightly denser green core, false => soft outer gel).
-                float bbExtentSum = (matched.bbMaxX - matched.bbMinX)
-                        + (matched.bbMaxY - matched.bbMinY)
-                        + (matched.bbMaxZ - matched.bbMinZ);
-                glossy = scaleSum < bbExtentSum * 0.65f;
+                float bbDx = matched.bbMaxX - matched.bbMinX;
+                float bbDy = matched.bbMaxY - matched.bbMinY;
+                float bbDz = matched.bbMaxZ - matched.bbMinZ;
+                float bbExtentSqSum = bbDx * bbDx + bbDy * bbDy + bbDz * bbDz;
+                glossy = scaleSqSum < bbExtentSqSum * SLIME_CORE_SCALE_SQ_RATIO;
             } else {
                 glossy = matched.glossy;
             }
@@ -691,12 +726,16 @@ public final class EntityPartProxyCollector {
             float diffC = Math.abs(cx - this.currCenters[cOff])
                     + Math.abs(cy - this.currCenters[cOff + 1])
                     + Math.abs(cz - this.currCenters[cOff + 2]);
-            if (diffC < DUPLICATE_CENTER_EPS && Math.abs(scaleSum - this.currScaleSums[k]) < DUPLICATE_SCALE_EPS) {
-                if (tintRgb != 0x00FFFFFF) {
-                    this.currCustomIndices[k] = customIdx;
-                    this.currTranslucent[k] = translucent;
+            if (diffC < DUPLICATE_CENTER_EPS) {
+                float prevScaleSq = this.currScaleSqSums[k];
+                float diffScaleSq = scaleSqSum - prevScaleSq;
+                if (diffScaleSq * diffScaleSq < DUPLICATE_SCALE_SQ_FACTOR * (scaleSqSum + prevScaleSq)) {
+                    if (tintRgb != 0x00FFFFFF) {
+                        this.currCustomIndices[k] = customIdx;
+                        this.currTranslucent[k] = translucent;
+                    }
+                    return;
                 }
-                return;
             }
         }
 
@@ -704,7 +743,7 @@ public final class EntityPartProxyCollector {
         this.currCenters[cOff] = cx;
         this.currCenters[cOff + 1] = cy;
         this.currCenters[cOff + 2] = cz;
-        this.currScaleSums[dstIdx] = scaleSum;
+        this.currScaleSqSums[dstIdx] = scaleSqSum;
         this.currCustomIndices[dstIdx] = customIdx;
         this.currTranslucent[dstIdx] = translucent;
         this.currCount = dstIdx + 1;
@@ -1112,102 +1151,156 @@ public final class EntityPartProxyCollector {
         if (sectionGrid == null) {
             return;
         }
-        int gridHalf = (sectionGrid.getGridWidth() - 1) >> 1;
-        int gridHeight = sectionGrid.getGridHeight();
         int levelMinY = level.getMinY();
         int camSecX = Mth.floor(this.currCamX) >> 4;
+        int camSecY = (Mth.floor(this.currCamY) - levelMinY) >> 4;
         int camSecZ = Mth.floor(this.currCamZ) >> 4;
-        int minSecX = Math.max(camSecX - gridHalf, Mth.floor(this.currCamX - MAX_ENTITY_DIST) >> 4);
-        int maxSecX = Math.min(camSecX + gridHalf, Mth.floor(this.currCamX + MAX_ENTITY_DIST) >> 4);
-        int minSecZ = Math.max(camSecZ - gridHalf, Mth.floor(this.currCamZ - MAX_ENTITY_DIST) >> 4);
-        int maxSecZ = Math.min(camSecZ + gridHalf, Mth.floor(this.currCamZ + MAX_ENTITY_DIST) >> 4);
-        int minSecY = Math.max(0, (Mth.floor(this.currCamY - MAX_ENTITY_DIST) - levelMinY) >> 4);
-        int maxSecY = Math.min(gridHeight - 1, (Mth.floor(this.currCamY + MAX_ENTITY_DIST) - levelMinY) >> 4);
+        long voxelGen = VoxelSectionData.getVoxelChangeGeneration();
 
-        for (int sx = minSecX; sx <= maxSecX && this.currCount < MAX_OBBS; sx++) {
-            int expectedX = sx << 4;
-            for (int sz = minSecZ; sz <= maxSecZ && this.currCount < MAX_OBBS; sz++) {
-                int expectedZ = sz << 4;
-                for (int sy = minSecY; sy <= maxSecY && this.currCount < MAX_OBBS; sy++) {
-                    RenderSection section = sectionGrid.getSectionAtSectionPos(sx, sy, sz);
-                    if (section == null
-                            || !section.containsBlockEntities()
-                            || section.xOffset != expectedX
-                            || section.zOffset != expectedZ
-                            || section.yOffset != (levelMinY + (sy << 4))) {
-                        continue;
-                    }
-                    var compiled = section.getCompiledSection();
-                    if (compiled == null || compiled == net.vulkanmod.render.chunk.build.task.CompiledSection.UNCOMPILED) {
-                        continue;
-                    }
-                    List<BlockEntity> blockEntities = compiled.getBlockEntities();
-                    for (int bi = 0, n = blockEntities.size(); bi < n && this.currCount < MAX_OBBS; bi++) {
-                        BlockEntity be = blockEntities.get(bi);
-                        if (be == null || be.isRemoved()) {
+        if (sectionGrid != this.cachedBeGrid
+                || camSecX != this.cachedBeCamSecX
+                || camSecY != this.cachedBeCamSecY
+                || camSecZ != this.cachedBeCamSecZ
+                || levelMinY != this.cachedBeLevelMinY
+                || voxelGen != this.cachedBeVoxelGen) {
+            int gridHalf = (sectionGrid.getGridWidth() - 1) >> 1;
+            int gridHeight = sectionGrid.getGridHeight();
+            int minSecX = Math.max(camSecX - gridHalf, camSecX - 4);
+            int maxSecX = Math.min(camSecX + gridHalf, camSecX + 4);
+            int minSecZ = Math.max(camSecZ - gridHalf, camSecZ - 4);
+            int maxSecZ = Math.min(camSecZ + gridHalf, camSecZ + 4);
+            int minSecY = Math.max(0, camSecY - 4);
+            int maxSecY = Math.min(gridHeight - 1, camSecY + 4);
+
+            int prevCount = this.cachedBeSectionCount;
+            int count = 0;
+            for (int sx = minSecX; sx <= maxSecX; sx++) {
+                int expectedX = sx << 4;
+                for (int sz = minSecZ; sz <= maxSecZ; sz++) {
+                    int expectedZ = sz << 4;
+                    for (int sy = minSecY; sy <= maxSecY; sy++) {
+                        RenderSection section = sectionGrid.getSectionAtSectionPos(sx, sy, sz);
+                        if (section == null
+                                || !section.containsBlockEntities()
+                                || section.xOffset != expectedX
+                                || section.zOffset != expectedZ
+                                || section.yOffset != (levelMinY + (sy << 4))) {
                             continue;
                         }
-                        BlockPos pos = be.getBlockPos();
-                        double dx = (pos.getX() + 0.5) - this.currCamX;
-                        double dy = (pos.getY() + 0.5) - this.currCamY;
-                        double dz = (pos.getZ() + 0.5) - this.currCamZ;
-                        if (dx * dx + dy * dy + dz * dz > MAX_ENTITY_DIST_SQ) {
-                            continue;
+                        if (count < MAX_BE_CACHED_SECTIONS) {
+                            this.cachedBeSections[count++] = section;
                         }
-                        if (isBlockAlreadyCaptured(pos.getX(), pos.getY(), pos.getZ())) {
-                            continue;
-                        }
-                        BlockState state = be.getBlockState();
-                        if (state.isSolidRender()) {
-                            continue;
-                        }
-                        AABB bb = resolveBlockEntityBounds(level, pos, state);
-                        if (bb == EMPTY_AABB_SENTINEL) {
-                            continue;
-                        }
-                        float minX = (float) (pos.getX() + bb.minX - this.currCamX);
-                        float minY = (float) (pos.getY() + bb.minY - this.currCamY);
-                        float minZ = (float) (pos.getZ() + bb.minZ - this.currCamZ);
-                        float sxLen = (float) (bb.maxX - bb.minX);
-                        float syLen = (float) (bb.maxY - bb.minY);
-                        float szLen = (float) (bb.maxZ - bb.minZ);
-                        if (sxLen <= 0.04f || syLen <= 0.04f || szLen <= 0.04f) {
-                            continue;
-                        }
-                        int mapCol = state.getMapColor(level, pos).col;
-                        int rgb24 = (mapCol != 0) ? (mapCol & 0x00FFFFFF) : DEFAULT_BLOCK_ENTITY_RGB;
-                        int emit4 = Math.clamp(state.getLightEmission(), 0, 15);
-                        int customIdx = packEntityCustomIndexRgb24(rgb24, emit4, false);
-                        appendRawObb(
-                                sxLen, 0.0f, 0.0f, minX,
-                                0.0f, syLen, 0.0f, minY,
-                                0.0f, 0.0f, szLen, minZ,
-                                customIdx
-                        );
                     }
                 }
+            }
+            if (count < prevCount) {
+                Arrays.fill(this.cachedBeSections, count, prevCount, null);
+            }
+            this.cachedBeSectionCount = count;
+            this.cachedBeCamSecX = camSecX;
+            this.cachedBeCamSecY = camSecY;
+            this.cachedBeCamSecZ = camSecZ;
+            this.cachedBeLevelMinY = levelMinY;
+            this.cachedBeVoxelGen = voxelGen;
+            this.cachedBeGrid = sectionGrid;
+        }
+
+        double[] bounds = this.beBoundsScratch;
+        for (int si = 0; si < this.cachedBeSectionCount && this.currCount < MAX_OBBS; si++) {
+            RenderSection section = this.cachedBeSections[si];
+            if (section == null || !section.containsBlockEntities()) {
+                continue;
+            }
+            var compiled = section.getCompiledSection();
+            if (compiled == null || compiled == net.vulkanmod.render.chunk.build.task.CompiledSection.UNCOMPILED) {
+                continue;
+            }
+            List<BlockEntity> blockEntities = compiled.getBlockEntities();
+            for (int bi = 0, n = blockEntities.size(); bi < n && this.currCount < MAX_OBBS; bi++) {
+                BlockEntity be = blockEntities.get(bi);
+                if (be == null || be.isRemoved()) {
+                    continue;
+                }
+                BlockPos pos = be.getBlockPos();
+                double dx = (pos.getX() + 0.5) - this.currCamX;
+                double dy = (pos.getY() + 0.5) - this.currCamY;
+                double dz = (pos.getZ() + 0.5) - this.currCamZ;
+                if (dx * dx + dy * dy + dz * dz > MAX_ENTITY_DIST_SQ) {
+                    continue;
+                }
+                if (isBlockAlreadyCaptured(pos.getX(), pos.getY(), pos.getZ())) {
+                    continue;
+                }
+                BlockState state = be.getBlockState();
+                if (state.isSolidRender()) {
+                    continue;
+                }
+                if (!resolveBlockEntityBounds(level, pos, state, bounds)) {
+                    continue;
+                }
+                float minX = (float) (pos.getX() + bounds[0] - this.currCamX);
+                float minY = (float) (pos.getY() + bounds[1] - this.currCamY);
+                float minZ = (float) (pos.getZ() + bounds[2] - this.currCamZ);
+                float sxLen = (float) (bounds[3] - bounds[0]);
+                float syLen = (float) (bounds[4] - bounds[1]);
+                float szLen = (float) (bounds[5] - bounds[2]);
+                if (sxLen <= 0.04f || syLen <= 0.04f || szLen <= 0.04f) {
+                    continue;
+                }
+                int mapCol = state.getMapColor(level, pos).col;
+                int rgb24 = (mapCol != 0) ? (mapCol & 0x00FFFFFF) : DEFAULT_BLOCK_ENTITY_RGB;
+                int emit4 = Math.clamp(state.getLightEmission(), 0, 15);
+                int customIdx = packEntityCustomIndexRgb24(rgb24, emit4, false);
+                appendRawObb(
+                        sxLen, 0.0f, 0.0f, minX,
+                        0.0f, syLen, 0.0f, minY,
+                        0.0f, 0.0f, szLen, minZ,
+                        customIdx
+                );
             }
         }
     }
 
+    private void clearCapturedBeKeys() {
+        this.capturedBeKeyCount = 0;
+        int nextGen = this.capturedBeGen + 1;
+        if (nextGen == 0) {
+            Arrays.fill(this.capturedBeGenTable, 0);
+            nextGen = 1;
+        }
+        this.capturedBeGen = nextGen;
+    }
+
+    private static int hashBlockKey(long key) {
+        long h = key ^ (key >>> 33);
+        h *= 0xff51afd7ed558ccdL;
+        h ^= (h >>> 33);
+        return (int) h & BE_HASH_MASK;
+    }
+
     private void recordCapturedBlockKey(int bx, int by, int bz) {
-        if (this.capturedBeKeyCount >= this.capturedBeKeys.length) {
+        if (this.capturedBeKeyCount >= MAX_CAPTURED_PARTS) {
             return;
         }
         long key = packBlockKey(bx, by, bz);
-        for (int i = 0; i < this.capturedBeKeyCount; i++) {
-            if (this.capturedBeKeys[i] == key) {
+        int gen = this.capturedBeGen;
+        int idx = hashBlockKey(key);
+        while (this.capturedBeGenTable[idx] == gen) {
+            if (this.capturedBeKeysTable[idx] == key) {
                 return;
             }
+            idx = (idx + 1) & BE_HASH_MASK;
         }
-        this.capturedBeKeys[this.capturedBeKeyCount++] = key;
+        this.capturedBeGenTable[idx] = gen;
+        this.capturedBeKeysTable[idx] = key;
+        this.capturedBeKeyCount++;
     }
 
     /** Package-private test harness initializer (avoids needing a live ClientLevel). */
     void beginFrameForTest(double camX, double camY, double camZ) {
         this.currCount = 0;
         this.nearbyEntityCount = 0;
-        this.capturedBeKeyCount = 0;
+        clearCapturedBeKeys();
         this.currCamX = camX;
         this.currCamY = camY;
         this.currCamZ = camZ;
@@ -1238,11 +1331,17 @@ public final class EntityPartProxyCollector {
     }
 
     boolean isBlockAlreadyCaptured(int bx, int by, int bz) {
+        if (this.capturedBeKeyCount == 0) {
+            return false;
+        }
         long key = packBlockKey(bx, by, bz);
-        for (int i = 0; i < this.capturedBeKeyCount; i++) {
-            if (this.capturedBeKeys[i] == key) {
+        int gen = this.capturedBeGen;
+        int idx = hashBlockKey(key);
+        while (this.capturedBeGenTable[idx] == gen) {
+            if (this.capturedBeKeysTable[idx] == key) {
                 return true;
             }
+            idx = (idx + 1) & BE_HASH_MASK;
         }
         return false;
     }
@@ -1257,7 +1356,7 @@ public final class EntityPartProxyCollector {
                 | ((long) bz & 0x3FFFFFL);
     }
 
-    private AABB resolveBlockEntityBounds(ClientLevel level, BlockPos pos, BlockState state) {
+    private boolean resolveBlockEntityBounds(ClientLevel level, BlockPos pos, BlockState state, double[] out6) {
         int stateId = Block.BLOCK_STATE_REGISTRY.getId(state);
         boolean canCache = stateId >= 0
                 && !state.getBlock().hasDynamicShape()
@@ -1269,16 +1368,43 @@ public final class EntityPartProxyCollector {
                 this.beBoundsCache = Arrays.copyOf(this.beBoundsCache, newLen);
             }
             AABB cached = this.beBoundsCache[stateId];
-            if (cached != null) {
-                return cached;
+            if (cached == null) {
+                VoxelShape shape = state.getShape(level, pos);
+                cached = shape.isEmpty() ? EMPTY_AABB_SENTINEL
+                        : (shape == Shapes.block() ? UNIT_CUBE_AABB : shape.bounds());
+                this.beBoundsCache[stateId] = cached;
             }
-            VoxelShape shape = state.getShape(level, pos);
-            AABB resolved = shape.isEmpty() ? EMPTY_AABB_SENTINEL : shape.bounds();
-            this.beBoundsCache[stateId] = resolved;
-            return resolved;
+            if (cached == EMPTY_AABB_SENTINEL) {
+                return false;
+            }
+            out6[0] = cached.minX;
+            out6[1] = cached.minY;
+            out6[2] = cached.minZ;
+            out6[3] = cached.maxX;
+            out6[4] = cached.maxY;
+            out6[5] = cached.maxZ;
+            return true;
         }
         VoxelShape shape = state.getShape(level, pos);
-        return shape.isEmpty() ? EMPTY_AABB_SENTINEL : shape.bounds();
+        if (shape.isEmpty()) {
+            return false;
+        }
+        if (shape == Shapes.block()) {
+            out6[0] = 0.0;
+            out6[1] = 0.0;
+            out6[2] = 0.0;
+            out6[3] = 1.0;
+            out6[4] = 1.0;
+            out6[5] = 1.0;
+            return true;
+        }
+        out6[0] = shape.min(Direction.Axis.X);
+        out6[1] = shape.min(Direction.Axis.Y);
+        out6[2] = shape.min(Direction.Axis.Z);
+        out6[3] = shape.max(Direction.Axis.X);
+        out6[4] = shape.max(Direction.Axis.Y);
+        out6[5] = shape.max(Direction.Axis.Z);
+        return true;
     }
 
     private static boolean writeCsmObbIfVisible(

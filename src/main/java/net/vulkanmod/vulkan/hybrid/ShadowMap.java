@@ -6,18 +6,7 @@ import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.renderer.texture.AbstractTexture;
 import net.minecraft.client.renderer.texture.TextureAtlas;
 import net.minecraft.client.renderer.texture.TextureManager;
-import net.minecraft.core.BlockPos;
 import net.minecraft.util.Mth;
-import net.minecraft.world.entity.AreaEffectCloud;
-import net.minecraft.world.entity.Display;
-import net.minecraft.world.entity.Entity;
-import net.minecraft.world.entity.ExperienceOrb;
-import net.minecraft.world.level.block.Block;
-import net.minecraft.world.level.block.ShulkerBoxBlock;
-import net.minecraft.world.level.block.entity.BlockEntity;
-import net.minecraft.world.level.block.state.BlockState;
-import net.minecraft.world.phys.AABB;
-import net.minecraft.world.phys.shapes.VoxelShape;
 import net.vulkanmod.Initializer;
 import net.vulkanmod.gl.VkGlFramebuffer;
 import net.vulkanmod.render.chunk.ChunkArea;
@@ -25,7 +14,6 @@ import net.vulkanmod.render.chunk.RenderSection;
 import net.vulkanmod.render.chunk.SectionGrid;
 import net.vulkanmod.render.chunk.WorldRenderer;
 import net.vulkanmod.render.chunk.buffer.DrawBuffers;
-import net.vulkanmod.render.chunk.build.task.CompiledSection;
 import net.vulkanmod.render.chunk.util.StaticQueue;
 import net.vulkanmod.render.shader.PipelineConfigs;
 import net.vulkanmod.render.shader.PipelineManager;
@@ -33,6 +21,7 @@ import net.vulkanmod.render.engine.VkGpuTexture;
 import net.vulkanmod.render.vertex.CustomVertexFormat;
 import net.vulkanmod.render.vertex.TerrainRenderType;
 import net.vulkanmod.vulkan.GpuPassProfiler;
+import net.vulkanmod.vulkan.RenderTargetKind;
 import net.vulkanmod.vulkan.Renderer;
 import net.vulkanmod.vulkan.VRenderSystem;
 import net.vulkanmod.vulkan.Vulkan;
@@ -62,7 +51,6 @@ import org.lwjgl.vulkan.VkRenderingInfo;
 import org.lwjgl.vulkan.VkViewport;
 
 import java.util.Arrays;
-import java.util.List;
 import java.util.Set;
 
 import static org.lwjgl.system.MemoryStack.stackPush;
@@ -93,7 +81,6 @@ public class ShadowMap {
     private static final float SHADOW_SUN_STEP_COS = 0.9999968f; // cos(0.0025 rad) ~= 0.14 deg
     private static final int MAX_PROXIES = 512;
     private static final int PROXY_STRIDE_BYTES = 48; // 3 vec4 rows (row-major 3x4 OBB transform)
-    private static final float ENTITY_PROXY_XZ_INSET = 0.045f;
 
     private static final MappedBuffer shadowVPBuffer = new MappedBuffer(16 * Float.BYTES);
     private static final MappedBuffer sunDirectionBuffer = new MappedBuffer(3 * Float.BYTES);
@@ -137,13 +124,10 @@ public class ShadowMap {
     private IndirectBuffer[] indirectBuffers;
     private IndirectBuffer[] farIndirectBuffers;
 
-    private static final AABB EMPTY_AABB_SENTINEL = new AABB(0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
-
     private StaticQueue<RenderSection>[] areaQueues = new StaticQueue[0];
     private StaticQueue<RenderSection>[] coloredAreaQueues = new StaticQueue[0];
     private ChunkArea[] activeAreas = new ChunkArea[256];
     private int activeAreaCount = 0;
-    private AABB[] beBoundsCache = new AABB[0];
     public static final int DIM_OVERWORLD = EnvironmentState.DIM_OVERWORLD;
     public static final int DIM_NETHER = EnvironmentState.DIM_NETHER;
     public static final int DIM_END = EnvironmentState.DIM_END;
@@ -322,13 +306,16 @@ public class ShadowMap {
 
         int levelMinY = level.getMinY();
         updateShadowMatrix(level, camX, camY, camZ, partialTick);
-        if (this.bakedSkipNear) {
+        if (this.bakedSkipNear || this.sunIntensity <= 0.001f) {
             this.farActive = false;
             this.hasColoredGlassInRange = false;
             this.prevHasColoredGlass = false;
             this.farCamOffset.zero();
             this.lastProxyCount = 0;
             this.lastProxyDataPtr = 0L;
+            if (this.sunIntensity <= 0.001f) {
+                this.farInitialized = false;
+            }
             clearShadowImagesIfNeeded(false);
             return;
         }
@@ -352,16 +339,16 @@ public class ShadowMap {
         Renderer renderer = Renderer.getInstance();
         VkCommandBuffer cmd = Renderer.getCommandBuffer();
         int frameIndex = Renderer.getCurrentFrame();
+        Minecraft mc = Minecraft.getInstance();
 
         renderer.endRenderPass(cmd);
-        renderer.setActiveTargetSignature(2);
+        renderer.setActiveTargetSignature(RenderTargetKind.SHADOW_MAP);
 
         GpuPassProfiler.beginCurrentPass(GpuPassProfiler.Pass.SHADOW_MAP);
         Renderer.pushDebugSection("Hybrid_ShadowMap");
         try {
             // Cascade 1 (Far, amortized 2048^2, up to +-256m)
             if (refreshFar) {
-                Minecraft mc = Minecraft.getInstance();
                 float renderDistBlocks = (mc != null && mc.options != null)
                         ? mc.options.getEffectiveRenderDistance() * 16.0f
                         : FAR_DISTANCE;
@@ -376,7 +363,8 @@ public class ShadowMap {
                 this.farActive = true;
 
                 gatherVisibleSectionsForFrustum(sectionGrid, levelMinY, camX, camY, camZ,
-                        farDist, FAR_Z_NEAR, FAR_Z_FAR, this.farShadowView, this.farShadowVP, false);
+                        farDist, FAR_Z_NEAR, FAR_Z_FAR, this.farShadowView, this.farShadowVP, false,
+                        false, 0.0f, 0.0f, 0.0f);
                 this.farShadowVP.getToAddress(shadowVPBuffer.ptr);
                 try (MemoryStack stack = stackPush()) {
                     boolean prevDyn = renderer.isDynamicRenderingActive();
@@ -397,20 +385,19 @@ public class ShadowMap {
             }
 
             // Cascade 0 (Near, every frame, 4096^2, +-64m)
+            // Keep cullBehindCamera = false because irc_update.comp, diffuse_gi_dda.comp, and
+            // rt_specular_half.comp sample Near CSM behind the camera for secondary GI/reflection shadows.
             // When RT is active, skip entity proxy draws into Near CSM because direct_lighting.comp
             // traces hardware RT_MASK_ENTITY sun rays against 0-lag post-GBUFFER articulated OBBs.
             gatherVisibleSectionsForFrustum(sectionGrid, levelMinY, camX, camY, camZ,
-                    DISTANCE, SHADOW_Z_NEAR, SHADOW_Z_FAR, this.shadowView, this.shadowVP, !this.bakedSkipFarAndColored);
+                    DISTANCE, SHADOW_Z_NEAR, SHADOW_Z_FAR, this.shadowView, this.shadowVP, !this.bakedSkipFarAndColored,
+                    false, 0.0f, 0.0f, 0.0f);
             int proxyCount = 0;
-            if (!rtActive) {
-                if (proxyCollector != null) {
-                    StorageBuffer proxyBuf = getProxyBuffer(frameIndex);
-                    if (proxyBuf != null) {
-                        proxyCount = proxyCollector.writeCsmProxies(
-                                this.shadowVP, camX, camY, camZ, proxyBuf.getDataPtr(), MAX_PROXIES);
-                    }
-                } else {
-                    proxyCount = gatherShadowProxies(level, frameIndex, camX, camY, camZ, partialTick);
+            if (!rtActive && proxyCollector != null) {
+                StorageBuffer proxyBuf = getProxyBuffer(frameIndex);
+                if (proxyBuf != null) {
+                    proxyCount = proxyCollector.writeCsmProxies(
+                            this.shadowVP, camX, camY, camZ, proxyBuf.getDataPtr(), MAX_PROXIES);
                 }
             }
             StorageBuffer lastProxyBuf = (proxyCount > 0) ? getProxyBuffer(frameIndex) : null;
@@ -466,7 +453,7 @@ public class ShadowMap {
         } finally {
             Renderer.popDebugSection();
             GpuPassProfiler.endCurrentPass(GpuPassProfiler.Pass.SHADOW_MAP);
-            renderer.setActiveTargetSignature(0);
+            renderer.setActiveTargetSignature(RenderTargetKind.SWAPCHAIN);
             clearAreaQueues();
         }
     }
@@ -488,7 +475,6 @@ public class ShadowMap {
         this.clearedForNoSky = false;
         this.lastProxyCount = 0;
         this.lastProxyDataPtr = 0L;
-        Arrays.fill(this.beBoundsCache, null);
     }
 
     private void clearShadowImagesIfNeeded(boolean forceDepthClear) {
@@ -504,7 +490,7 @@ public class ShadowMap {
         Renderer renderer = Renderer.getInstance();
         VkCommandBuffer cmd = Renderer.getCommandBuffer();
         renderer.endRenderPass(cmd);
-        renderer.setActiveTargetSignature(2);
+        renderer.setActiveTargetSignature(RenderTargetKind.SHADOW_MAP);
         try (MemoryStack stack = stackPush()) {
             if (needDepthClear) {
                 boolean prevDyn = renderer.isDynamicRenderingActive();
@@ -551,7 +537,7 @@ public class ShadowMap {
                 this.prevHasColoredGlass = false;
             }
         }
-        renderer.setActiveTargetSignature(0);
+        renderer.setActiveTargetSignature(RenderTargetKind.SWAPCHAIN);
     }
 
     private void updateShadowMatrix(ClientLevel level, double camX, double camY, double camZ, float partialTick) {
@@ -671,7 +657,8 @@ public class ShadowMap {
             SectionGrid sectionGrid, int levelMinY,
             double camX, double camY, double camZ,
             float distance, float zNear, float zFar,
-            Matrix4f viewMat, Matrix4f vpMat, boolean collectColored
+            Matrix4f viewMat, Matrix4f vpMat, boolean collectColored,
+            boolean cullBehindCamera, float camFwdX, float camFwdY, float camFwdZ
     ) {
         int gridHalf = (sectionGrid.getGridWidth() - 1) >> 1;
         int camSecX = Mth.floor(camX) >> 4;
@@ -699,15 +686,20 @@ public class ShadowMap {
         final float ey = (Math.abs(m01) + Math.abs(m11) + Math.abs(m21)) * 8.0f + 0.001f;
         final float ez = (Math.abs(m02) + Math.abs(m12) + Math.abs(m22)) * 8.0f + 0.001f;
 
-        final double sinSunY = Math.abs(this.shadowSunDir.y);
+        final float sdx = this.shadowSunDir.x;
+        final float sdy = this.shadowSunDir.y;
+        final float sdz = this.shadowSunDir.z;
+        final float sunFwdDot = cullBehindCamera ? (sdx * camFwdX + sdy * camFwdY + sdz * camFwdZ) : 0.0f;
+
+        final double sinSunY = Math.abs(sdy);
         final double cosSunY = Math.sqrt(Math.max(0.0, 1.0 - sinSunY * sinSunY));
         final double minCasterTopY = camY - (distance * cosSunY + zFar * sinSunY) - 16.0;
         final int minSecY = Math.max(0, (Mth.floor(minCasterTopY) - levelMinY) >> 4);
 
-        final int stepX = this.shadowSunDir.x >= 0.0f ? -1 : 1;
+        final int stepX = sdx >= 0.0f ? -1 : 1;
         final int startX = stepX < 0 ? maxSecX : minSecX;
         final int endX = stepX < 0 ? minSecX - 1 : maxSecX + 1;
-        final int stepZ = this.shadowSunDir.z >= 0.0f ? -1 : 1;
+        final int stepZ = sdz >= 0.0f ? -1 : 1;
         final int startZ = stepZ < 0 ? maxSecZ : minSecZ;
         final int endZ = stepZ < 0 ? minSecZ - 1 : maxSecZ + 1;
 
@@ -729,6 +721,21 @@ public class ShadowMap {
                     float dx = (float) ((section.xOffset + 8.0) - camX);
                     float dy = (float) ((section.yOffset + 8.0) - camY);
                     float dz = (float) ((section.zOffset + 8.0) - camZ);
+                    // Conservative camera-hemisphere shadow caster culling (near cascade only):
+                    // skip a behind-camera section only if its entire shadow ray along -shadowSunDir
+                    // within the near frustum remains strictly behind the camera plane (13.86m radius + 8m margin).
+                    if (cullBehindCamera) {
+                        float forwardDot = dx * camFwdX + dy * camFwdY + dz * camFwdZ;
+                        if (forwardDot < -22.0f) {
+                            if (sunFwdDot >= 0.0f) {
+                                continue;
+                            }
+                            float rayDist = dx * sdx + dy * sdy + dz * sdz + zFar + 14.0f;
+                            if (rayDist <= 0.0f || (forwardDot - sunFwdDot * rayDist) < -22.0f) {
+                                continue;
+                            }
+                        }
+                    }
                     float cx = m00 * dx + m10 * dy + m20 * dz + m30;
                     if (cx + ex < -1.0f || cx - ex > 1.0f) {
                         continue;
@@ -764,9 +771,6 @@ public class ShadowMap {
             }
         }
 
-        final float sdx = this.shadowSunDir.x;
-        final float sdy = this.shadowSunDir.y;
-        final float sdz = this.shadowSunDir.z;
         for (int i = 1; i < this.activeAreaCount; i++) {
             ChunkArea key = this.activeAreas[i];
             var kp = key.getPosition();
@@ -837,7 +841,9 @@ public class ShadowMap {
         int currentLayout = target.getCurrentLayout();
         long srcStage = currentLayout == VK_IMAGE_LAYOUT_UNDEFINED
                 ? VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT_KHR
-                : VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR;
+                : VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT_KHR
+                        | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR
+                        | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR;
 
         // LOAD_OP_CLEAR discards prior contents, so transition from UNDEFINED with srcAccess=0
         // to allow hardware fast-clear / ZCull metadata discard.
@@ -939,11 +945,6 @@ public class ShadowMap {
 
             indirectBuffer.reset();
 
-            long currentTimeMs = System.currentTimeMillis();
-            float fadeTime = Minecraft.getInstance().options.chunkSectionFadeInTime().get().floatValue();
-            int fadeTimeMs = (int) (fadeTime * 1000);
-            float fadeTimeInv = fadeTime > 0 ? 1.0f / (fadeTime * 1000.0f) : 1.0f;
-
             Set<TerrainRenderType> allowedRenderTypes = TerrainRenderType.useCompactOpaqueLayer()
                     ? TerrainRenderType.COMPACT_RENDER_TYPES
                     : TerrainRenderType.SEMI_COMPACT_RENDER_TYPES;
@@ -958,13 +959,14 @@ public class ShadowMap {
                 // Keep cull disabled for SOLID so downward-facing cave ceilings cast watertight shadows,
                 // but enable hardware backface culling for CUTOUT (closed leaf cubes + double-sided grass/flowers)
                 // to cut alpha-tested shadow fragment work nearly in half.
-                if (renderType == TerrainRenderType.SOLID) {
+                boolean cullBackFacing = (renderType != TerrainRenderType.SOLID);
+                if (!cullBackFacing) {
                     VRenderSystem.disableCull();
                 } else {
                     VRenderSystem.enableCull();
                 }
 
-                GraphicsPipeline targetPipeline = (renderType == TerrainRenderType.SOLID && this.shadowSolidPipeline != null)
+                GraphicsPipeline targetPipeline = (!cullBackFacing && this.shadowSolidPipeline != null)
                         ? this.shadowSolidPipeline
                         : this.shadowPipeline;
                 if (targetPipeline != activePipeline) {
@@ -989,14 +991,16 @@ public class ShadowMap {
                         continue;
                     }
 
-                    drawBuffers.bindBuffers(
+                    drawBuffers.bindBuffersForShadow(
                             cmd, activePipeline, renderType,
                             sectionData,
-                            camX, camY, camZ,
-                            currentTimeMs, fadeTimeMs, fadeTimeInv
+                            camX, camY, camZ
                     );
                     renderer.uploadAndBindUBOs(activePipeline);
-                    drawBuffers.buildShadowBatchesIndirect(indirectBuffer, queue, renderType, maxAutoIndexCount);
+                    drawBuffers.buildShadowBatchesIndirect(
+                            indirectBuffer, queue, renderType, maxAutoIndexCount,
+                            cullBackFacing, this.shadowSunDir.x, this.shadowSunDir.y, this.shadowSunDir.z
+                    );
                 }
             }
             indirectBuffer.submitUploads();
@@ -1027,7 +1031,9 @@ public class ShadowMap {
         int currentLayout = this.coloredShadowImage.getCurrentLayout();
         long srcStage = currentLayout == VK_IMAGE_LAYOUT_UNDEFINED
                 ? VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT_KHR
-                : VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR;
+                : VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT_KHR
+                        | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR
+                        | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR;
         this.coloredShadowImage.transitionLayout2(
                 stack, cmd,
                 srcStage, 0L,
@@ -1129,11 +1135,6 @@ public class ShadowMap {
             UBO sectionData = this.coloredShadowPipeline.getUBO(2);
             sectionData.setUseGlobalBuffer(false);
 
-            long currentTimeMs = System.currentTimeMillis();
-            float fadeTime = Minecraft.getInstance().options.chunkSectionFadeInTime().get().floatValue();
-            int fadeTimeMs = (int) (fadeTime * 1000);
-            float fadeTimeInv = fadeTime > 0 ? 1.0f / (fadeTime * 1000.0f) : 1.0f;
-
             for (int i = 0; i < this.activeAreaCount; i++) {
                 ChunkArea area = this.activeAreas[i];
                 if (area.index >= this.coloredAreaQueues.length) {
@@ -1147,11 +1148,10 @@ public class ShadowMap {
                 if (!drawBuffers.hasRenderType(TerrainRenderType.TRANSLUCENT)) {
                     continue;
                 }
-                drawBuffers.bindBuffers(
+                drawBuffers.bindBuffersForShadow(
                         cmd, this.coloredShadowPipeline, TerrainRenderType.TRANSLUCENT,
                         sectionData,
-                        camX, camY, camZ,
-                        currentTimeMs, fadeTimeMs, fadeTimeInv
+                        camX, camY, camZ
                 );
                 renderer.uploadAndBindUBOs(this.coloredShadowPipeline);
                 drawBuffers.buildShadowBatchesDirect(queue, TerrainRenderType.TRANSLUCENT);
@@ -1181,261 +1181,6 @@ public class ShadowMap {
                 VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
                 VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
         );
-    }
-
-    private int gatherShadowProxies(ClientLevel level, int frameIndex, double camX, double camY, double camZ, float partialTick) {
-        if (level == null || !this.skyLightActive || this.shadowProxyPipeline == null) {
-            return 0;
-        }
-        StorageBuffer proxyBuf = getProxyBuffer(frameIndex);
-        if (proxyBuf == null) {
-            return 0;
-        }
-        long basePtr = proxyBuf.getDataPtr();
-        final double maxDistSq = (double) DISTANCE * (double) DISTANCE;
-
-        final float m00 = this.shadowVP.m00(), m10 = this.shadowVP.m10(), m20 = this.shadowVP.m20(), m30 = this.shadowVP.m30();
-        final float m01 = this.shadowVP.m01(), m11 = this.shadowVP.m11(), m21 = this.shadowVP.m21(), m31 = this.shadowVP.m31();
-        final float m02 = this.shadowVP.m02(), m12 = this.shadowVP.m12(), m22 = this.shadowVP.m22(), m32 = this.shadowVP.m32();
-        final float absM00 = Math.abs(m00), absM10 = Math.abs(m10), absM20 = Math.abs(m20);
-        final float absM01 = Math.abs(m01), absM11 = Math.abs(m11), absM21 = Math.abs(m21);
-        final float absM02 = Math.abs(m02), absM12 = Math.abs(m12), absM22 = Math.abs(m22);
-
-        int count = 0;
-
-        Minecraft mc = Minecraft.getInstance();
-        boolean firstPerson = mc != null && mc.options != null && mc.options.getCameraType().isFirstPerson();
-        Entity cameraEntity = mc != null ? mc.getCameraEntity() : null;
-
-        for (Entity entity : level.entitiesForRendering()) {
-            if (count >= MAX_PROXIES) {
-                break;
-            }
-            if (entity == null || entity.isRemoved() || entity.isInvisible()) {
-                continue;
-            }
-            if (entity instanceof ExperienceOrb || entity instanceof AreaEffectCloud || entity instanceof Display) {
-                continue;
-            }
-            if (firstPerson && entity == cameraEntity) {
-                continue;
-            }
-
-            double ix = Mth.lerp(partialTick, entity.xo, entity.getX());
-            double iy = Mth.lerp(partialTick, entity.yo, entity.getY());
-            double iz = Mth.lerp(partialTick, entity.zo, entity.getZ());
-            double dx = ix - camX;
-            double dy = iy - camY;
-            double dz = iz - camZ;
-            if ((dx * dx + dy * dy + dz * dz) > maxDistSq) {
-                continue;
-            }
-
-            AABB bb = entity.getBoundingBox();
-            double shiftX = (ix - entity.getX()) - camX;
-            double shiftY = (iy - entity.getY()) - camY;
-            double shiftZ = (iz - entity.getZ()) - camZ;
-            float minX = (float) (bb.minX + shiftX);
-            float minY = (float) (bb.minY + shiftY);
-            float minZ = (float) (bb.minZ + shiftZ);
-            float maxX = (float) (bb.maxX + shiftX);
-            float maxY = (float) (bb.maxY + shiftY);
-            float maxZ = (float) (bb.maxZ + shiftZ);
-
-            float wx = maxX - minX;
-            float wz = maxZ - minZ;
-            float insetX = Math.min(ENTITY_PROXY_XZ_INSET, wx * 0.35f);
-            float insetZ = Math.min(ENTITY_PROXY_XZ_INSET, wz * 0.35f);
-            minX += insetX;
-            maxX -= insetX;
-            minZ += insetZ;
-            maxZ -= insetZ;
-
-            if (writeProxyBoxIfVisible(basePtr, count, minX, minY, minZ, maxX, maxY, maxZ,
-                    m00, m10, m20, m30, m01, m11, m21, m31, m02, m12, m22, m32,
-                    absM00, absM10, absM20, absM01, absM11, absM21, absM02, absM12, absM22)) {
-                count++;
-            }
-        }
-
-        if (this.activeAreaCount > 0) {
-            for (int i = 0; i < this.activeAreaCount && count < MAX_PROXIES; i++) {
-                ChunkArea area = this.activeAreas[i];
-                if (area == null || area.index >= this.areaQueues.length) {
-                    continue;
-                }
-                StaticQueue<RenderSection> queue = this.areaQueues[area.index];
-                if (queue == null || queue.size() == 0) {
-                    continue;
-                }
-                for (RenderSection section : queue) {
-                    if (count >= MAX_PROXIES) {
-                        break;
-                    }
-                    count = gatherSectionBlockEntityProxies(
-                            level, section, basePtr, count,
-                            camX, camY, camZ, maxDistSq,
-                            m00, m10, m20, m30, m01, m11, m21, m31, m02, m12, m22, m32,
-                            absM00, absM10, absM20, absM01, absM11, absM21, absM02, absM12, absM22
-                    );
-                }
-            }
-        } else if (this.bakedSkipNear && count < MAX_PROXIES) {
-            // In FULL-RT mode, near CSM frustum gathering is skipped (activeAreaCount == 0),
-            // so scan nearby loaded sections directly around the camera for BlockEntity proxies
-            // (chests, beds, signs, banners, shulker boxes, conduits) with zero heap allocations.
-            WorldRenderer worldRenderer = WorldRenderer.getInstance();
-            SectionGrid sectionGrid = worldRenderer != null ? worldRenderer.getSectionGrid() : null;
-            if (sectionGrid != null) {
-                int gridHalf = (sectionGrid.getGridWidth() - 1) >> 1;
-                int gridHeight = sectionGrid.getGridHeight();
-                int levelMinY = level.getMinY();
-                int camSecX = Mth.floor(camX) >> 4;
-                int camSecZ = Mth.floor(camZ) >> 4;
-                int minSecX = Math.max(camSecX - gridHalf, Mth.floor(camX - DISTANCE) >> 4);
-                int maxSecX = Math.min(camSecX + gridHalf, Mth.floor(camX + DISTANCE) >> 4);
-                int minSecZ = Math.max(camSecZ - gridHalf, Mth.floor(camZ - DISTANCE) >> 4);
-                int maxSecZ = Math.min(camSecZ + gridHalf, Mth.floor(camZ + DISTANCE) >> 4);
-                int minSecY = Math.max(0, (Mth.floor(camY - DISTANCE) - levelMinY) >> 4);
-                int maxSecY = Math.min(gridHeight - 1, (Mth.floor(camY + DISTANCE) - levelMinY) >> 4);
-
-                for (int sx = minSecX; sx <= maxSecX && count < MAX_PROXIES; sx++) {
-                    int expectedX = sx << 4;
-                    for (int sz = minSecZ; sz <= maxSecZ && count < MAX_PROXIES; sz++) {
-                        int expectedZ = sz << 4;
-                        for (int sy = minSecY; sy <= maxSecY && count < MAX_PROXIES; sy++) {
-                            RenderSection section = sectionGrid.getSectionAtSectionPos(sx, sy, sz);
-                            if (section == null
-                                    || !section.containsBlockEntities()
-                                    || section.xOffset != expectedX
-                                    || section.zOffset != expectedZ
-                                    || section.yOffset != (levelMinY + (sy << 4))) {
-                                continue;
-                            }
-                            count = gatherSectionBlockEntityProxies(
-                                    level, section, basePtr, count,
-                                    camX, camY, camZ, maxDistSq,
-                                    m00, m10, m20, m30, m01, m11, m21, m31, m02, m12, m22, m32,
-                                    absM00, absM10, absM20, absM01, absM11, absM21, absM02, absM12, absM22
-                            );
-                        }
-                    }
-                }
-            }
-        }
-
-        return count;
-    }
-
-    private int gatherSectionBlockEntityProxies(
-            ClientLevel level, RenderSection section,
-            long basePtr, int count,
-            double camX, double camY, double camZ, double maxDistSq,
-            float m00, float m10, float m20, float m30,
-            float m01, float m11, float m21, float m31,
-            float m02, float m12, float m22, float m32,
-            float absM00, float absM10, float absM20,
-            float absM01, float absM11, float absM21,
-            float absM02, float absM12, float absM22
-    ) {
-        if (!section.containsBlockEntities()) {
-            return count;
-        }
-        CompiledSection compiled = section.getCompiledSection();
-        if (compiled == null || compiled == CompiledSection.UNCOMPILED) {
-            return count;
-        }
-        List<BlockEntity> blockEntities = compiled.getBlockEntities();
-        for (int bi = 0, n = blockEntities.size(); bi < n && count < MAX_PROXIES; bi++) {
-            BlockEntity be = blockEntities.get(bi);
-            if (be == null || be.isRemoved()) {
-                continue;
-            }
-            BlockPos pos = be.getBlockPos();
-            double dx = (pos.getX() + 0.5) - camX;
-            double dy = (pos.getY() + 0.5) - camY;
-            double dz = (pos.getZ() + 0.5) - camZ;
-            if ((dx * dx + dy * dy + dz * dz) > maxDistSq) {
-                continue;
-            }
-            BlockState state = be.getBlockState();
-            if (state.isSolidRender()) {
-                continue;
-            }
-            AABB bb = resolveBlockEntityBounds(level, pos, state);
-            if (bb == EMPTY_AABB_SENTINEL) {
-                continue;
-            }
-            double shiftX = pos.getX() - camX;
-            double shiftY = pos.getY() - camY;
-            double shiftZ = pos.getZ() - camZ;
-            float minX = (float) (bb.minX + shiftX);
-            float minY = (float) (bb.minY + shiftY);
-            float minZ = (float) (bb.minZ + shiftZ);
-            float maxX = (float) (bb.maxX + shiftX);
-            float maxY = (float) (bb.maxY + shiftY);
-            float maxZ = (float) (bb.maxZ + shiftZ);
-
-            if (writeProxyBoxIfVisible(basePtr, count, minX, minY, minZ, maxX, maxY, maxZ,
-                    m00, m10, m20, m30, m01, m11, m21, m31, m02, m12, m22, m32,
-                    absM00, absM10, absM20, absM01, absM11, absM21, absM02, absM12, absM22)) {
-                count++;
-            }
-        }
-        return count;
-    }
-
-    private static boolean writeProxyBoxIfVisible(
-            long basePtr, int index,
-            float minX, float minY, float minZ,
-            float maxX, float maxY, float maxZ,
-            float m00, float m10, float m20, float m30,
-            float m01, float m11, float m21, float m31,
-            float m02, float m12, float m22, float m32,
-            float absM00, float absM10, float absM20,
-            float absM01, float absM11, float absM21,
-            float absM02, float absM12, float absM22
-    ) {
-        if (maxX <= minX || maxY <= minY || maxZ <= minZ) {
-            return false;
-        }
-        float cx = 0.5f * (minX + maxX);
-        float cy = 0.5f * (minY + maxY);
-        float cz = 0.5f * (minZ + maxZ);
-        float hx = 0.5f * (maxX - minX);
-        float hy = 0.5f * (maxY - minY);
-        float hz = 0.5f * (maxZ - minZ);
-
-        float ndcX = m00 * cx + m10 * cy + m20 * cz + m30;
-        float ex = absM00 * hx + absM10 * hy + absM20 * hz + 0.001f;
-        if (ndcX + ex < -1.0f || ndcX - ex > 1.0f) {
-            return false;
-        }
-        float ndcY = m01 * cx + m11 * cy + m21 * cz + m31;
-        float ey = absM01 * hx + absM11 * hy + absM21 * hz + 0.001f;
-        if (ndcY + ey < -1.0f || ndcY - ey > 1.0f) {
-            return false;
-        }
-        float ndcZ = m02 * cx + m12 * cy + m22 * cz + m32;
-        float ez = absM02 * hx + absM12 * hy + absM22 * hz + 0.001f;
-        if (ndcZ + ez < 0.0f || ndcZ - ez > 1.0f) {
-            return false;
-        }
-
-        long ptr = basePtr + (long) index * PROXY_STRIDE_BYTES;
-        MemoryUtil.memPutFloat(ptr, maxX - minX);
-        MemoryUtil.memPutFloat(ptr + 4L, 0.0f);
-        MemoryUtil.memPutFloat(ptr + 8L, 0.0f);
-        MemoryUtil.memPutFloat(ptr + 12L, minX);
-        MemoryUtil.memPutFloat(ptr + 16L, 0.0f);
-        MemoryUtil.memPutFloat(ptr + 20L, maxY - minY);
-        MemoryUtil.memPutFloat(ptr + 24L, 0.0f);
-        MemoryUtil.memPutFloat(ptr + 28L, minY);
-        MemoryUtil.memPutFloat(ptr + 32L, 0.0f);
-        MemoryUtil.memPutFloat(ptr + 36L, 0.0f);
-        MemoryUtil.memPutFloat(ptr + 40L, maxZ - minZ);
-        MemoryUtil.memPutFloat(ptr + 44L, minZ);
-        return true;
     }
 
     private void drawShadowProxies(Renderer renderer, VkCommandBuffer cmd, int frameIndex, int proxyCount) {
@@ -1489,30 +1234,6 @@ public class ShadowMap {
             }
         }
         return this.proxyBuffers[frameIndex];
-    }
-
-    private AABB resolveBlockEntityBounds(ClientLevel level, BlockPos pos, BlockState state) {
-        int stateId = Block.BLOCK_STATE_REGISTRY.getId(state);
-        boolean canCache = stateId >= 0
-                && !state.getBlock().hasDynamicShape()
-                && !state.hasOffsetFunction()
-                && !(state.getBlock() instanceof ShulkerBoxBlock);
-        if (canCache) {
-            if (stateId >= this.beBoundsCache.length) {
-                int newLen = Math.max(Block.BLOCK_STATE_REGISTRY.size(), stateId + 1);
-                this.beBoundsCache = Arrays.copyOf(this.beBoundsCache, newLen);
-            }
-            AABB cached = this.beBoundsCache[stateId];
-            if (cached != null) {
-                return cached;
-            }
-            VoxelShape shape = state.getShape(level, pos);
-            AABB resolved = shape.isEmpty() ? EMPTY_AABB_SENTINEL : shape.bounds();
-            this.beBoundsCache[stateId] = resolved;
-            return resolved;
-        }
-        VoxelShape shape = state.getShape(level, pos);
-        return shape.isEmpty() ? EMPTY_AABB_SENTINEL : shape.bounds();
     }
 
     private IndirectBuffer getIndirectBuffer(int frameIndex) {
@@ -1629,7 +1350,6 @@ public class ShadowMap {
             this.coloredShadowImage = null;
         }
         clearAreaQueues();
-        Arrays.fill(this.beBoundsCache, null);
     }
 
     public void syncResourcesForRtMode() {

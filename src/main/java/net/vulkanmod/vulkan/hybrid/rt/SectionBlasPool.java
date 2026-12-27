@@ -29,7 +29,7 @@ import static org.lwjgl.vulkan.VK10.*;
 import static org.lwjgl.vulkan.VK12.*;
 
 /**
- * Manages zero-copy terrain triangle BLASes backed by sub-allocated 64 MiB storage pages,
+ * Manages zero-copy terrain triangle BLASes backed by sub-allocated 32 MiB storage pages,
  * distance-sorted build budgeting, 2-frame non-blocking compaction, and optional Phase 0b
  * async builds on {@link ComputeQueue} synchronized via a Vulkan 1.2 timeline semaphore.
  */
@@ -40,7 +40,7 @@ public final class SectionBlasPool {
     public static final int LAYER_COLORED_GLASS = 2;
 
     public static final int AS_ALIGNMENT = 256;
-    public static final long PAGE_SIZE = 64L * 1024L * 1024L;
+    public static final long PAGE_SIZE = 32L * 1024L * 1024L;
     public static final long INITIAL_SCRATCH_SIZE = 16L * 1024L * 1024L;
     public static final int MAX_PENDING_COMPACT = 64;
     public static final int MAX_BLAS_BUILDS_PER_FRAME = 8;
@@ -49,7 +49,7 @@ public final class SectionBlasPool {
     public static final int INVALID_ENTRY = -1;
     private static final double COMPACT_RATIO_THRESHOLD = 0.90;
     private static final int MAX_PAGES = 64;
-    private static final int MAX_ASYNC_DEFERRED_DESTROYS = 512;
+    private static final int MAX_ASYNC_DEFERRED_DESTROYS = 4096;
 
     private static final int AS_STORAGE_USAGE =
             VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR
@@ -149,6 +149,7 @@ public final class SectionBlasPool {
     private Buffer scratchBuffer;
     private long scratchSize = 0L;
     private long compactQueryPool = VK_NULL_HANDLE;
+    private boolean compactQueryPoolInitialized = false;
     private boolean asyncEnabled = false;
     private boolean concurrentSharing = false;
     private boolean initialized = false;
@@ -158,6 +159,12 @@ public final class SectionBlasPool {
     private boolean loggedSnormUnsupported = false;
     private int epoch = 0;
     private long frameCounter = 0L;
+    private long blasChangeGen = 1L;
+    private int lastCamSecX = 0;
+    private int lastCamSecZ = 0;
+    private boolean lastCamSecValid = false;
+    private long earliestInRadiusFirstBuildTimeline = Long.MAX_VALUE;
+    private long latestInRadiusFirstBuildTimeline = 0L;
 
     // Async compute resources (Phase 0b)
     private long asyncCommandPool = VK_NULL_HANDLE;
@@ -251,10 +258,6 @@ public final class SectionBlasPool {
     private final boolean[] pcActive = new boolean[MAX_PENDING_COMPACT];
     private int pcAllocCursor = 0;
 
-    private final LongBuffer singleQueryResult = MemoryUtil.memAllocLong(1);
-    private final LongBuffer singleCounterResult = MemoryUtil.memAllocLong(1);
-    private final LongBuffer singleHandleBuf = MemoryUtil.memAllocLong(1);
-
     public SectionBlasPool() {
         this.keyToEntry.defaultReturnValue(INVALID_ENTRY);
         resetEntryArrays();
@@ -288,6 +291,10 @@ public final class SectionBlasPool {
         }
         this.initialized = true;
         this.epoch++;
+        this.lastCamSecValid = false;
+        this.earliestInRadiusFirstBuildTimeline = Long.MAX_VALUE;
+        this.latestInRadiusFirstBuildTimeline = 0L;
+        this.blasChangeGen++;
     }
 
     public void recreateForFrames(int framesNum) {
@@ -307,6 +314,13 @@ public final class SectionBlasPool {
             pollAsyncTimeline();
             drainAsyncDeferredDestroys();
         }
+        for (int i = 0; i < MAX_ASYNC_DEFERRED_DESTROYS; i++) {
+            if (this.ddActive[i]) {
+                scheduleGraphicsDeferredDestroy(this.ddHandle[i], this.ddPage[i], this.ddOffset[i], this.ddSize[i]);
+                this.ddHandle[i] = VK_NULL_HANDLE;
+                this.ddActive[i] = false;
+            }
+        }
         for (int i = 0; i < this.activeEntryCount; i++) {
             int e = this.activeEntries[i];
             scheduleDestroyEntryAs(e, 0L);
@@ -318,8 +332,26 @@ public final class SectionBlasPool {
         for (int q = 0; q < MAX_PENDING_COMPACT; q++) {
             this.pcActive[q] = false;
         }
+        // Increment epoch before reclaiming pages so earlier deferred AS-destroy frame ops
+        // do not mutate the reset page table, and schedule buffer frees via addFrameOp AFTER
+        // all vkDestroyAccelerationStructureKHR ops above so Vulkan destruction order holds.
+        this.epoch++;
+        for (int i = 0; i < this.pageCount; i++) {
+            AsPage page = this.pages[i];
+            if (page != null && page.buffer != null) {
+                long bufId = page.buffer.getId();
+                long alloc = page.buffer.getAllocation();
+                MemoryManager.getInstance().addFrameOp(() -> MemoryManager.freeBuffer(bufId, alloc));
+            }
+            this.pages[i] = null;
+        }
+        this.pageCount = 0;
         this.keyToEntry.clear();
         resetEntryArrays();
+        this.lastCamSecValid = false;
+        this.earliestInRadiusFirstBuildTimeline = Long.MAX_VALUE;
+        this.latestInRadiusFirstBuildTimeline = 0L;
+        this.blasChangeGen++;
     }
 
     /**
@@ -454,11 +486,14 @@ public final class SectionBlasPool {
         }
     }
 
-    public void processQueue(VkCommandBuffer graphicsCmd, int frameIndex, double camX, double camY, double camZ) {
+    public boolean processQueue(VkCommandBuffer graphicsCmd, int frameIndex, double camX, double camY, double camZ) {
         if (!this.initialized || DeviceManager.vkDevice == null) {
-            return;
+            return false;
         }
         this.frameCounter++;
+        this.lastCamSecX = Math.floorDiv((int) Math.floor(camX), 16);
+        this.lastCamSecZ = Math.floorDiv((int) Math.floor(camZ), 16);
+        this.lastCamSecValid = true;
 
         if (this.asyncEnabled) {
             pollAsyncTimeline();
@@ -471,7 +506,7 @@ public final class SectionBlasPool {
                 Initializer.LOGGER.warn("[SectionBlasPool] VK_FORMAT_R16G16B16A16_SNORM AS vertex format unsupported; skipping terrain BLAS builds");
                 this.loggedSnormUnsupported = true;
             }
-            return;
+            return false;
         }
 
         // Gather ready compactions (non-blocking query readback after >= 2 frames)
@@ -481,13 +516,14 @@ public final class SectionBlasPool {
         int buildCount = selectClosestDirtyBuilds(camX, camY, camZ);
 
         if (compactCount == 0 && buildCount == 0) {
-            return;
+            return false;
         }
 
         if (this.asyncEnabled) {
             recordAndSubmitAsyncBatch(frameIndex, compactCount, buildCount);
+            return false;
         } else {
-            recordBatch(graphicsCmd, compactCount, buildCount, 0L);
+            return recordBatch(graphicsCmd, compactCount, buildCount, 0L);
         }
     }
 
@@ -542,6 +578,10 @@ public final class SectionBlasPool {
         return this.completedTimelineValue;
     }
 
+    public long getChangeGeneration() {
+        return this.blasChangeGen;
+    }
+
     public void cleanUp() {
         if (this.asyncEnabled) {
             waitAsyncQueueIdle();
@@ -572,6 +612,7 @@ public final class SectionBlasPool {
                 vkDestroyQueryPool(DeviceManager.vkDevice, this.compactQueryPool, null);
                 this.compactQueryPool = VK_NULL_HANDLE;
             }
+            this.compactQueryPoolInitialized = false;
             destroyAsyncResources();
         }
 
@@ -596,6 +637,10 @@ public final class SectionBlasPool {
         }
         this.lastSubmittedTimelineValue = 0L;
         this.asyncEnabled = false;
+        this.lastCamSecValid = false;
+        this.earliestInRadiusFirstBuildTimeline = Long.MAX_VALUE;
+        this.latestInRadiusFirstBuildTimeline = 0L;
+        this.blasChangeGen++;
     }
 
     private void recordAndSubmitAsyncBatch(int frameIndex, int compactCount, int buildCount) {
@@ -655,7 +700,7 @@ public final class SectionBlasPool {
         }
     }
 
-    private void recordBatch(VkCommandBuffer cmd, int compactCount, int buildCount, long timelineValue) {
+    private boolean recordBatch(VkCommandBuffer cmd, int compactCount, int buildCount, long timelineValue) {
         IndexBuffer quadIdxBuf = Renderer.getDrawer() != null
                 ? Renderer.getDrawer().getQuadsIndexBuffer().getIndexBuffer()
                 : null;
@@ -671,6 +716,7 @@ public final class SectionBlasPool {
         try (MemoryStack stack = MemoryStack.stackPush()) {
             // 1. Execute ready compactions first
             int executedCompactions = 0;
+            boolean anyInRadiusChanged = false;
             for (int i = 0; i < compactCount; i++) {
                 int q = this.selectedCompactSlots[i];
                 long compactedSize = this.selectedCompactSizes[i];
@@ -723,6 +769,9 @@ public final class SectionBlasPool {
                     this.entryReadyTimeline[e] = 0L;
                     scheduleDestroyAs(srcHandle, srcPage, srcOffset, srcSize, 0L);
                 }
+                if (isEntryInLastCamRadius(e)) {
+                    anyInRadiusChanged = true;
+                }
                 executedCompactions++;
             }
 
@@ -739,12 +788,18 @@ public final class SectionBlasPool {
                 long indexBufSize = quadIdxBuf.getBufferSize();
                 IndexBuffer.IndexType indexType = quadIdxBuf.indexType;
 
-                VkAccelerationStructureGeometryKHR.Buffer geomBuf = VkAccelerationStructureGeometryKHR.calloc(1, stack);
-                VkAccelerationStructureBuildGeometryInfoKHR.Buffer buildInfoBuf =
-                        VkAccelerationStructureBuildGeometryInfoKHR.calloc(1, stack);
-                VkAccelerationStructureBuildRangeInfoKHR rangeInfo = VkAccelerationStructureBuildRangeInfoKHR.calloc(stack);
-                PointerBuffer ppRangeInfo = stack.mallocPointer(1);
-                ppRangeInfo.put(0, rangeInfo.address());
+                VkAccelerationStructureGeometryKHR.Buffer tmpGeomBuf = VkAccelerationStructureGeometryKHR.calloc(1, stack);
+                VkAccelerationStructureBuildGeometryInfoKHR tmpBuildInfo =
+                        VkAccelerationStructureBuildGeometryInfoKHR.calloc(stack);
+                VkAccelerationStructureGeometryKHR.Buffer batchGeoms =
+                        VkAccelerationStructureGeometryKHR.calloc(buildCount, stack);
+                VkAccelerationStructureBuildGeometryInfoKHR.Buffer batchBuildInfos =
+                        VkAccelerationStructureBuildGeometryInfoKHR.calloc(buildCount, stack);
+                VkAccelerationStructureBuildRangeInfoKHR.Buffer batchRangeInfos =
+                        VkAccelerationStructureBuildRangeInfoKHR.calloc(buildCount, stack);
+                PointerBuffer batchPpRangeInfos = stack.mallocPointer(buildCount);
+                int batchLen = 0;
+
                 VkAccelerationStructureBuildSizesInfoKHR sizesInfo = VkAccelerationStructureBuildSizesInfoKHR.calloc(stack)
                         .sType(VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR);
                 IntBuffer maxPrimCountBuf = stack.mallocInt(1);
@@ -791,7 +846,7 @@ public final class SectionBlasPool {
                     // all opaque RT queries pass gl_RayFlagsOpaqueEXT to bypass any-hit in hardware.
                     int geomFlags = (layer == LAYER_CUTOUT) ? 0 : VK_GEOMETRY_OPAQUE_BIT_KHR;
 
-                    VkAccelerationStructureGeometryKHR geom = geomBuf.get(0);
+                    VkAccelerationStructureGeometryKHR geom = tmpGeomBuf.get(0);
                     MemoryUtil.memSet(geom.address(), 0, VkAccelerationStructureGeometryKHR.SIZEOF);
                     geom.sType(VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR)
                             .geometryType(VK_GEOMETRY_TYPE_TRIANGLES_KHR)
@@ -807,20 +862,19 @@ public final class SectionBlasPool {
                     geom.geometry().triangles().indexData().deviceAddress(indexDevAddr);
                     geom.geometry().triangles().transformData().deviceAddress(0L);
 
-                    VkAccelerationStructureBuildGeometryInfoKHR buildInfo = buildInfoBuf.get(0);
-                    MemoryUtil.memSet(buildInfo.address(), 0, VkAccelerationStructureBuildGeometryInfoKHR.SIZEOF);
-                    buildInfo.sType(VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR)
+                    MemoryUtil.memSet(tmpBuildInfo.address(), 0, VkAccelerationStructureBuildGeometryInfoKHR.SIZEOF);
+                    tmpBuildInfo.sType(VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR)
                             .type(VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR)
                             .flags(buildFlags)
                             .mode(VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR)
                             .geometryCount(1)
-                            .pGeometries(geomBuf);
+                            .pGeometries(tmpGeomBuf);
 
                     maxPrimCountBuf.put(0, primCount);
                     vkGetAccelerationStructureBuildSizesKHR(
                             DeviceManager.vkDevice,
                             VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR,
-                            buildInfo,
+                            tmpBuildInfo,
                             maxPrimCountBuf,
                             sizesInfo
                     );
@@ -828,6 +882,11 @@ public final class SectionBlasPool {
                     long asReqSize = sizesInfo.accelerationStructureSize();
                     long scratchReqSize = sizesInfo.buildScratchSize();
                     if (scratchReqSize + scratchAlign > this.scratchSize) {
+                        if (batchLen > 0) {
+                            flushBlasBuildBatch(cmd, batchBuildInfos, batchPpRangeInfos, batchLen);
+                            RtBufferUtil.barrierAsBuildToCompaction(stack, cmd);
+                            batchLen = 0;
+                        }
                         growScratchBuffer(Math.max(this.scratchSize * 2L, scratchReqSize + scratchAlign));
                         scratchBaseAddr = this.scratchBuffer.getDeviceAddress();
                         scratchEndAddr = scratchBaseAddr + this.scratchSize;
@@ -835,7 +894,11 @@ public final class SectionBlasPool {
                     }
                     long scratchAddr = RtBufferUtil.alignUp(scratchBaseAddr + scratchCursor, scratchAlign);
                     if (scratchAddr + scratchReqSize > scratchEndAddr) {
-                        // Emit build barrier and wrap scratch cursor safely
+                        // Flush pending batch using current scratch slices, barrier, and wrap safely.
+                        if (batchLen > 0) {
+                            flushBlasBuildBatch(cmd, batchBuildInfos, batchPpRangeInfos, batchLen);
+                            batchLen = 0;
+                        }
                         RtBufferUtil.barrierAsBuildToCompaction(stack, cmd);
                         scratchCursor = 0L;
                         scratchAddr = RtBufferUtil.alignUp(scratchBaseAddr, scratchAlign);
@@ -854,21 +917,32 @@ public final class SectionBlasPool {
                     }
                     long asAddr = RtBufferUtil.getAsDeviceAddress(asHandle);
 
-                    buildInfo.dstAccelerationStructure(asHandle);
-                    buildInfo.scratchData().deviceAddress(scratchAddr);
+                    MemoryUtil.memCopy(tmpGeomBuf.address(0), batchGeoms.address(batchLen), VkAccelerationStructureGeometryKHR.SIZEOF);
+                    MemoryUtil.memCopy(tmpBuildInfo.address(), batchBuildInfos.address(batchLen), VkAccelerationStructureBuildGeometryInfoKHR.SIZEOF);
+                    batchGeoms.limit(batchLen + 1).position(batchLen);
+                    VkAccelerationStructureBuildGeometryInfoKHR dstBuildInfo = batchBuildInfos.get(batchLen);
+                    dstBuildInfo.pGeometries(batchGeoms);
+                    dstBuildInfo.dstAccelerationStructure(asHandle);
+                    dstBuildInfo.scratchData().deviceAddress(scratchAddr);
+                    batchGeoms.clear();
 
-                    rangeInfo.primitiveCount(primCount)
+                    batchRangeInfos.get(batchLen)
+                            .primitiveCount(primCount)
                             .primitiveOffset(0)
                             .firstVertex(0)
                             .transformOffset(0);
-
-                    vkCmdBuildAccelerationStructuresKHR(cmd, buildInfoBuf, ppRangeInfo);
+                    batchPpRangeInfos.put(batchLen, batchRangeInfos.address(batchLen));
+                    batchLen++;
                     scratchCursor = (scratchAddr - scratchBaseAddr) + scratchReqSize;
                     if (builtCount == 0) {
                         logFirstVert = firstVert;
                         logVertCount = vertCount;
                     }
 
+                    boolean inRadius = isEntryInLastCamRadius(e);
+                    if (inRadius) {
+                        anyInRadiusChanged = true;
+                    }
                     if (this.asyncEnabled && timelineValue > 0L) {
                         if (this.entryAsHandle[e] == VK_NULL_HANDLE) {
                             this.entryAsHandle[e] = asHandle;
@@ -877,6 +951,14 @@ public final class SectionBlasPool {
                             this.entryPageOffset[e] = asOffset;
                             this.entryAsSize[e] = asReqSize;
                             this.entryReadyTimeline[e] = timelineValue;
+                            if (inRadius) {
+                                if (timelineValue < this.earliestInRadiusFirstBuildTimeline) {
+                                    this.earliestInRadiusFirstBuildTimeline = timelineValue;
+                                }
+                                if (timelineValue > this.latestInRadiusFirstBuildTimeline) {
+                                    this.latestInRadiusFirstBuildTimeline = timelineValue;
+                                }
+                            }
                         } else {
                             replacePendingNewAs(e, asHandle, asAddr, asPage, asOffset, asReqSize, timelineValue, this.entryGen[e]);
                         }
@@ -915,6 +997,10 @@ public final class SectionBlasPool {
                     builtCount++;
                 }
 
+                if (batchLen > 0) {
+                    flushBlasBuildBatch(cmd, batchBuildInfos, batchPpRangeInfos, batchLen);
+                }
+
                 if (builtCount > 0 && !this.loggedFirstBuild) {
                     Initializer.LOGGER.info(
                             "[SectionBlasPool] First BLAS batch built: count={}, firstVert={}, vertCount={}, indexType={}",
@@ -923,54 +1009,85 @@ public final class SectionBlasPool {
                 }
             }
 
-            // 3. Emit barrier and write compacted size queries
+            // 3. Emit barrier and write compacted size queries in contiguous runs
             if (builtCount > 0 || executedCompactions > 0) {
                 RtBufferUtil.barrierAsBuildToCompaction(stack, cmd);
             }
             if (builtCount > 0 && this.compactQueryPool != VK_NULL_HANDLE) {
-                for (int i = 0; i < builtCount; i++) {
-                    int qSlot = this.batchCompactQueries[i];
-                    if (qSlot < 0) {
+                boolean didFullReset = false;
+                if (!this.compactQueryPoolInitialized) {
+                    vkCmdResetQueryPool(cmd, this.compactQueryPool, 0, MAX_PENDING_COMPACT);
+                    this.compactQueryPoolInitialized = true;
+                    didFullReset = true;
+                }
+                LongBuffer batchHandles = stack.mallocLong(builtCount);
+                int i = 0;
+                while (i < builtCount) {
+                    int firstQ = this.batchCompactQueries[i];
+                    if (firstQ < 0) {
+                        i++;
                         continue;
                     }
-                    vkCmdResetQueryPool(cmd, this.compactQueryPool, qSlot, 1);
-                    this.singleHandleBuf.put(0, this.batchBuiltHandles[i]);
+                    int runLen = 0;
+                    batchHandles.put(runLen++, this.batchBuiltHandles[i]);
+                    int expectedQ = firstQ + 1;
+                    i++;
+                    while (i < builtCount && this.batchCompactQueries[i] == expectedQ) {
+                        batchHandles.put(runLen++, this.batchBuiltHandles[i]);
+                        expectedQ++;
+                        i++;
+                    }
+                    if (!didFullReset) {
+                        vkCmdResetQueryPool(cmd, this.compactQueryPool, firstQ, runLen);
+                    }
+                    batchHandles.position(0).limit(runLen);
                     vkCmdWriteAccelerationStructuresPropertiesKHR(
                             cmd,
-                            this.singleHandleBuf,
+                            batchHandles,
                             VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR,
                             this.compactQueryPool,
-                            qSlot
+                            firstQ
                     );
+                    batchHandles.clear();
                 }
             }
 
-            // 4. Sync path: make newly built / compacted BLASes visible to TLAS build and shaders
-            if (!this.asyncEnabled && (builtCount > 0 || executedCompactions > 0)) {
-                RtBufferUtil.memoryBarrier2(
-                        stack,
-                        cmd,
-                        VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
-                        VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR | VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR,
-                        VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR
-                                | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR
-                                | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR,
-                        VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR
-                );
+            // 4. Sync path: step 3's barrierAsBuildToCompaction already synchronizes AS_BUILD -> AS_BUILD
+            //    for TlasBuilder.build(); shader-read visibility (COMPUTE | FRAGMENT) is deferred to
+            //    RtAccelerationManager.recordPendingAsReadBarrier() right before Window A so GBUFFER
+            //    fragment shaders do not stall on RT_AS_BUILD.
+            boolean changed = (builtCount > 0 || executedCompactions > 0);
+            if (!this.asyncEnabled && anyInRadiusChanged) {
+                this.blasChangeGen++;
             }
+            return !this.asyncEnabled && changed;
         }
     }
 
+    private static void flushBlasBuildBatch(
+            VkCommandBuffer cmd,
+            VkAccelerationStructureBuildGeometryInfoKHR.Buffer batchBuildInfos,
+            PointerBuffer batchPpRangeInfos,
+            int batchLen
+    ) {
+        batchBuildInfos.position(0).limit(batchLen);
+        batchPpRangeInfos.position(0).limit(batchLen);
+        vkCmdBuildAccelerationStructuresKHR(cmd, batchBuildInfos, batchPpRangeInfos);
+        batchBuildInfos.clear();
+        batchPpRangeInfos.clear();
+    }
+
     private int gatherReadyCompactions() {
-        if (this.compactQueryPool == VK_NULL_HANDLE) {
+        if (this.compactQueryPool == VK_NULL_HANDLE || !this.compactQueryPoolInitialized) {
             return 0;
         }
-        int count = 0;
-        for (int q = 0; q < MAX_PENDING_COMPACT && count < MAX_COMPACTIONS_PER_FRAME; q++) {
+        long minFrameAge = this.asyncEnabled ? 2L : Math.max(2L, (long) this.framesNum);
+        boolean anyCandidate = false;
+        for (int q = 0; q < MAX_PENDING_COMPACT; q++) {
             if (!this.pcActive[q]) {
                 continue;
             }
-            if (this.frameCounter - this.pcBuildFrame[q] < 2L) {
+            if (this.frameCounter - this.pcBuildFrame[q] < minFrameAge) {
                 continue;
             }
             if (this.asyncEnabled && this.pcReadyTimeline[q] > this.completedTimelineValue) {
@@ -981,31 +1098,50 @@ public final class SectionBlasPool {
                 this.pcActive[q] = false;
                 continue;
             }
-            this.singleQueryResult.put(0, 0L);
+            anyCandidate = true;
+        }
+        if (!anyCandidate) {
+            return 0;
+        }
+
+        int count = 0;
+        try (MemoryStack stack = MemoryStack.stackPush()) {
+            LongBuffer queryResults = stack.callocLong(MAX_PENDING_COMPACT * 2);
             int res = vkGetQueryPoolResults(
                     DeviceManager.vkDevice,
                     this.compactQueryPool,
-                    q,
-                    1,
-                    this.singleQueryResult,
-                    Long.BYTES,
-                    VK_QUERY_RESULT_64_BIT
+                    0,
+                    MAX_PENDING_COMPACT,
+                    queryResults,
+                    2L * Long.BYTES,
+                    VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT
             );
-            if (res == VK_NOT_READY) {
-                continue;
+            if (res != VK_SUCCESS && res != VK_NOT_READY) {
+                return 0;
             }
-            if (res != VK_SUCCESS) {
-                this.pcActive[q] = false;
-                continue;
-            }
-            long compactedSize = this.singleQueryResult.get(0);
-            long uncompactedSize = this.pcUncompactedSize[q];
-            if (compactedSize > 0L && compactedSize < (long) (uncompactedSize * COMPACT_RATIO_THRESHOLD)) {
-                this.selectedCompactSlots[count] = q;
-                this.selectedCompactSizes[count] = compactedSize;
-                count++;
-            } else {
-                this.pcActive[q] = false;
+            for (int q = 0; q < MAX_PENDING_COMPACT && count < MAX_COMPACTIONS_PER_FRAME; q++) {
+                if (!this.pcActive[q]) {
+                    continue;
+                }
+                if (this.frameCounter - this.pcBuildFrame[q] < minFrameAge) {
+                    continue;
+                }
+                if (this.asyncEnabled && this.pcReadyTimeline[q] > this.completedTimelineValue) {
+                    continue;
+                }
+                long avail = queryResults.get((q << 1) + 1);
+                if (avail == 0L) {
+                    continue;
+                }
+                long compactedSize = queryResults.get(q << 1);
+                long uncompactedSize = this.pcUncompactedSize[q];
+                if (compactedSize > 0L && compactedSize < (long) (uncompactedSize * COMPACT_RATIO_THRESHOLD)) {
+                    this.selectedCompactSlots[count] = q;
+                    this.selectedCompactSizes[count] = compactedSize;
+                    count++;
+                } else {
+                    this.pcActive[q] = false;
+                }
             }
         }
         return count;
@@ -1015,6 +1151,9 @@ public final class SectionBlasPool {
         if (this.dirtyCount == 0) {
             return 0;
         }
+        int camSecX = Math.floorDiv((int) Math.floor(camX), 16);
+        int camSecZ = Math.floorDiv((int) Math.floor(camZ), 16);
+        int maxRadSq = getMaxRadiusSq();
         int selected = 0;
         int i = 0;
         while (i < this.dirtyCount) {
@@ -1022,6 +1161,12 @@ public final class SectionBlasPool {
             if (!this.entryActive[e]) {
                 this.entryQueuedDirty[e] = false;
                 this.dirtyEntries[i] = this.dirtyEntries[--this.dirtyCount];
+                continue;
+            }
+            int dSecX = this.entrySecX[e] - camSecX;
+            int dSecZ = this.entrySecZ[e] - camSecZ;
+            if (dSecX * dSecX + dSecZ * dSecZ > maxRadSq) {
+                i++;
                 continue;
             }
             double dx = (this.entrySecX[e] * 16.0 + 8.0) - camX;
@@ -1098,6 +1243,7 @@ public final class SectionBlasPool {
 
     private void promoteCompletedAsyncBuilds() {
         int write = 0;
+        boolean promotedInRadius = false;
         for (int i = 0; i < this.pendingPromoteCount; i++) {
             int e = this.pendingPromoteList[i];
             if (this.pendingNewHandle[e] == VK_NULL_HANDLE) {
@@ -1131,26 +1277,39 @@ public final class SectionBlasPool {
                 this.entryAsSize[e] = this.pendingNewSize[e];
                 this.entryReadyTimeline[e] = this.pendingNewTimeline[e];
                 this.pendingNewHandle[e] = VK_NULL_HANDLE;
+                if (isEntryInLastCamRadius(e)) {
+                    promotedInRadius = true;
+                }
             } else {
                 this.pendingPromoteList[write++] = e;
             }
         }
         this.pendingPromoteCount = write;
+        if (promotedInRadius) {
+            this.blasChangeGen++;
+        }
     }
 
     private void deactivateEntry(int e) {
         if (!this.entryActive[e]) {
             return;
         }
-        long safeTimeline = this.asyncEnabled ? Math.max(this.entryReadyTimeline[e], this.nextTimelineValue - 1L) : 0L;
+        boolean hasPendingNew = this.pendingNewHandle[e] != VK_NULL_HANDLE;
+        boolean hadAs = (this.entryAsHandle[e] != VK_NULL_HANDLE) || hasPendingNew;
+        long safeTimeline = 0L;
+        if (this.asyncEnabled) {
+            safeTimeline = hasPendingNew
+                    ? Math.max(this.entryReadyTimeline[e], this.pendingNewTimeline[e])
+                    : this.entryReadyTimeline[e];
+        }
         scheduleDestroyEntryAs(e, safeTimeline);
-        if (this.pendingNewHandle[e] != VK_NULL_HANDLE) {
+        if (hasPendingNew) {
             scheduleDestroyAs(
                     this.pendingNewHandle[e],
                     this.pendingNewPageIdx[e],
                     this.pendingNewOffset[e],
                     this.pendingNewSize[e],
-                    Math.max(this.pendingNewTimeline[e], this.nextTimelineValue - 1L)
+                    this.pendingNewTimeline[e]
             );
             this.pendingNewHandle[e] = VK_NULL_HANDLE;
         }
@@ -1168,6 +1327,9 @@ public final class SectionBlasPool {
             this.entryActiveListPos[last] = pos;
         }
         this.freeEntries[this.freeEntryTop++] = e;
+        if (hadAs && isEntryInLastCamRadius(e)) {
+            this.blasChangeGen++;
+        }
     }
 
     private void scheduleDestroyEntryAs(int e, long timelineGate) {
@@ -1189,7 +1351,7 @@ public final class SectionBlasPool {
         if (handle == VK_NULL_HANDLE) {
             return;
         }
-        if (this.asyncEnabled && timelineGate > 0L) {
+        if (this.asyncEnabled && timelineGate > 0L && timelineGate > this.completedTimelineValue) {
             for (int i = 0; i < MAX_ASYNC_DEFERRED_DESTROYS; i++) {
                 if (!this.ddActive[i]) {
                     this.ddActive[i] = true;
@@ -1335,9 +1497,11 @@ public final class SectionBlasPool {
             int res = vkCreateQueryPool(DeviceManager.vkDevice, poolInfo, null, pPool);
             if (res == VK_SUCCESS) {
                 this.compactQueryPool = pPool.get(0);
+                this.compactQueryPoolInitialized = false;
             } else {
                 Initializer.LOGGER.warn("[SectionBlasPool] Failed to create compaction query pool: {}", res);
                 this.compactQueryPool = VK_NULL_HANDLE;
+                this.compactQueryPoolInitialized = false;
             }
         }
     }
@@ -1395,13 +1559,44 @@ public final class SectionBlasPool {
         }
     }
 
+    private static int getMaxRadiusSq() {
+        int r = HybridConfig.RT_RADIUS_CHUNKS + 1;
+        return r * r;
+    }
+
+    private boolean isEntryInLastCamRadius(int e) {
+        if (!this.lastCamSecValid) {
+            return true;
+        }
+        int dx = this.entrySecX[e] - this.lastCamSecX;
+        int dz = this.entrySecZ[e] - this.lastCamSecZ;
+        return dx * dx + dz * dz <= getMaxRadiusSq();
+    }
+
     private void pollAsyncTimeline() {
         if (this.timelineSemaphore == VK_NULL_HANDLE || DeviceManager.vkDevice == null) {
             return;
         }
-        int res = vkGetSemaphoreCounterValue(DeviceManager.vkDevice, this.timelineSemaphore, this.singleCounterResult);
-        if (res == VK_SUCCESS) {
-            this.completedTimelineValue = this.singleCounterResult.get(0);
+        try (MemoryStack stack = MemoryStack.stackPush()) {
+            LongBuffer counterResult = stack.mallocLong(1);
+            int res = vkGetSemaphoreCounterValue(DeviceManager.vkDevice, this.timelineSemaphore, counterResult);
+            if (res == VK_SUCCESS) {
+                long nowCompleted = counterResult.get(0);
+                if (nowCompleted != this.completedTimelineValue) {
+                    this.completedTimelineValue = nowCompleted;
+                    if (!this.lastCamSecValid) {
+                        this.blasChangeGen++;
+                    } else if (nowCompleted >= this.earliestInRadiusFirstBuildTimeline) {
+                        this.blasChangeGen++;
+                        if (nowCompleted >= this.latestInRadiusFirstBuildTimeline) {
+                            this.earliestInRadiusFirstBuildTimeline = Long.MAX_VALUE;
+                            this.latestInRadiusFirstBuildTimeline = 0L;
+                        } else {
+                            this.earliestInRadiusFirstBuildTimeline = nowCompleted + 1L;
+                        }
+                    }
+                }
+            }
         }
     }
 
