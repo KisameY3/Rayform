@@ -139,7 +139,7 @@ float evalCloudPhaseSingle(float cosTheta) {
     float mu = clamp(cosTheta, -1.0, 1.0);
     float fwdA = phaseKleinNishina(mu, 2600.0);
     float fwdB = phaseHG(mu, 0.8);
-    return 0.8 * max(fwdA, fwdB) + 0.2 * phaseHG(mu, -0.2);
+    return 0.78 * max(fwdA, fwdB) + 0.22 * phaseHG(mu, -0.35);
 }
 
 float evalCloudPhaseMulti(float cosTheta, vec3 g) {
@@ -149,13 +149,14 @@ float evalCloudPhaseMulti(float cosTheta, vec3 g) {
          + 0.25 * phaseHG(mu, -g.z);
 }
 
-// Strictly convergent powder factor: clamps ATMO_PI * d / (d + 0.15) to [0.0, 1.48]
+// Strictly convergent Nubis-style powder factor: clamps to [0.0, 1.48]
 // so 0.55 * powder <= 0.814 < 1.0 across the 8-octave geometric series.
 float evalCloudPowder(float dEff, float cosTheta) {
     float d = max(dEff, 0.0);
-    float powder = clamp(ATMO_PI * d / (d + 0.15), 0.0, 1.48);
+    float dPow = (d > 0.0) ? pow(d, 0.85) : 0.0;
+    float powder = clamp(ATMO_PI * dPow / (d + 0.12), 0.0, 1.48);
     float f = clamp(cosTheta * 0.5 + 0.5, 0.0, 1.0);
-    return mix(powder, 1.0, 0.8 * f * f);
+    return mix(powder, 1.0, 0.72 * f * f);
 }
 
 vec2 evalCloudScattering8OctPrecomp(
@@ -178,15 +179,20 @@ vec2 evalCloudScattering8OctPrecomp(
     vec2 scattering = vec2(0.0);
 
     float scatterAmount = max(scatCoeff, 0.0);
+    float ambScatterAmount = scatterAmount;
     float negExtLog2 = -1.44269504 * max(extCoeff, 0.0);
     float scatIntegral = (1.0 - clamp(stepT, 0.0, 1.0)) / max(extCoeff, 1e-5);
 
     float dEff = density + density * max(stratusBlend, 0.0);
     float powder = evalCloudPowder(dEff, cosTheta);
+    float ambPowder = evalCloudPowder(dEff, 0.0);
     float mu = clamp(cosTheta, -1.0, 1.0);
 
-    float scatNorm = cloudLift(clamp(scatCoeff / 0.1, 0.0, 1.0), 0.33);
-    float scatFalloff = clamp(octScale, 0.0, 0.55) * mix(scatNorm, 1.0, mu * 0.5 + 0.5);
+    float omega0 = clamp(scatCoeff / max(extCoeff, 1e-4), 0.0, 1.0);
+    float scatNorm = cloudLift(omega0, 0.33);
+    float baseOctScale = clamp(octScale, 0.0, 0.55);
+    float scatFalloff = baseOctScale * mix(scatNorm, 1.0, mu * 0.5 + 0.5);
+    float ambFalloff = baseOctScale * mix(scatNorm, 1.0, 0.5);
 
     const float isoPhase = 1.0 / (4.0 * ATMO_PI);
     float phase = basePhase;
@@ -203,11 +209,15 @@ vec2 evalCloudScattering8OctPrecomp(
         scattering.x += scatterAmount * (eLKG.x * phase * directWeight
                                        + eLKG.z * groundWeight
                                        + eLKG.y * skyShadowWeight);
-        scattering.y += scatterAmount * eLKG.y;
+        // Isotropic sky-dome ambient uses direction-independent ambScatterAmount so switching
+        // sunDir -> moonDir at twilight produces 0% ambient brightness jump.
+        scattering.y += ambScatterAmount * eLKG.y;
 
         scatterAmount *= scatFalloff * powder;
+        ambScatterAmount *= ambFalloff * ambPowder;
         negExtLog2 *= extDecay;
         powder = mix(powder, sqrt(max(powder, 0.0)), 0.5);
+        ambPowder = mix(ambPowder, sqrt(max(ambPowder, 0.0)), 0.5);
         if (i < 4) {
             phaseG *= anisoDecay;
             phase = evalCloudPhaseMulti(mu, phaseG);
@@ -226,7 +236,13 @@ vec2 evalCloudScattering8OctPrecomp(
     scattering.x += tailAmount * (eTail.x * tailPhase * directWeight
                                 + eTail.z * groundWeight
                                 + eTail.y * skyShadowWeight);
-    scattering.y += tailAmount * eTail.y;
+
+    float ambR5 = ambFalloff * ambPowder;
+    float ambTailGeom = 1.0 + ambR5 + ambR5 * ambR5;
+    float ambRExt = ambR5 * extDecay;
+    float ambTailExtScale = (1.0 + ambRExt + ambRExt * ambRExt) / max(ambTailGeom, 1e-6);
+    float eTailAmb = exp2((negExtLog2 * ambTailExtScale) * tLKG.y);
+    scattering.y += (ambScatterAmount * ambTailGeom) * eTailAmb;
 
     scattering.y *= isoPhase;
     return scattering * scatIntegral;
@@ -325,6 +341,96 @@ bool intersectCloudShellM(
     }
 }
 
+// Dual-segment spherical shell intersection returning 0, 1, or 2 disjoint forward segments.
+// Handles downward-grazing rays starting inside or above the shell that exit rBotM without
+// hitting rPlanetM and re-enter the far side of the shell [tBot1, tTop1].
+int intersectCloudShellDualM(
+    vec3 roM,
+    vec3 rd,
+    float rBotM,
+    float rTopM,
+    float rPlanetM,
+    out float tNear0,
+    out float tFar0,
+    out float tNear1,
+    out float tFar1
+) {
+    tNear0 = 0.0;
+    tFar0 = 0.0;
+    tNear1 = 0.0;
+    tFar1 = 0.0;
+
+    float tTop0, tTop1;
+    if (!intersectCloudSphereM(roM, rd, rTopM, tTop0, tTop1)) {
+        return 0;
+    }
+
+    float tBot0, tBot1;
+    bool hitBot = intersectCloudSphereM(roM, rd, rBotM, tBot0, tBot1);
+    float tP0, tP1;
+    bool hitPlanet = intersectCloudSphereM(roM, rd, rPlanetM, tP0, tP1);
+    bool blocksBelow = hitPlanet && tP0 > 0.0;
+    float r = length(roM);
+    float b = dot(roM, rd);
+
+    if (r < rBotM) {
+        if (blocksBelow) {
+            return 0;
+        }
+        tNear0 = max(tBot1, 0.0);
+        tFar0 = tTop1;
+        return (tFar0 > tNear0) ? 1 : 0;
+    } else if (r <= rTopM) {
+        if (hitBot && tBot0 >= 0.0 && b < 0.0) {
+            if (tBot0 <= 1e-3) {
+                if (!blocksBelow && tTop1 > tBot1) {
+                    tNear0 = max(tBot1, 0.0);
+                    tFar0 = tTop1;
+                    return (tFar0 > tNear0) ? 1 : 0;
+                }
+                return 0;
+            }
+            tNear0 = 0.0;
+            if (!blocksBelow && tTop1 > tBot1) {
+                if (tBot1 > tBot0 + 1e-3) {
+                    tFar0 = tBot0;
+                    tNear1 = tBot1;
+                    tFar1 = tTop1;
+                    return 2;
+                }
+                tFar0 = tTop1;
+                return (tFar0 > 0.0) ? 1 : 0;
+            }
+            tFar0 = tBot0;
+            return (tFar0 > 0.0) ? 1 : 0;
+        }
+        tNear0 = 0.0;
+        tFar0 = tTop1;
+        return (tFar0 > 0.0) ? 1 : 0;
+    } else {
+        if (tTop0 <= 0.0) {
+            return 0;
+        }
+        tNear0 = tTop0;
+        if (hitBot && tBot0 > tTop0) {
+            if (!blocksBelow && tTop1 > tBot1) {
+                if (tBot1 > tBot0 + 1e-3) {
+                    tFar0 = tBot0;
+                    tNear1 = tBot1;
+                    tFar1 = tTop1;
+                    return 2;
+                }
+                tFar0 = tTop1;
+                return (tFar0 > tNear0) ? 1 : 0;
+            }
+            tFar0 = tBot0;
+            return (tFar0 > tNear0) ? 1 : 0;
+        }
+        tFar0 = tTop1;
+        return (tFar0 > tNear0) ? 1 : 0;
+    }
+}
+
 bool intersectCylinderShellM(
     vec3 roM,
     vec3 rd,
@@ -407,7 +513,8 @@ float evalCumulusLocalCoverage(
     vec2 camCloudXZ,
     vec2 advectL0XZ,
     vec4 l0CoverageAndBlend,
-    sampler2D noise2D
+    sampler2D noise2D,
+    float midBankAmt
 ) {
     vec2 p = posXZ + camCloudXZ + advectL0XZ;
     vec2 warp = (textureLod(noise2D, p * 0.000009 + vec2(0.31, 0.73), 0.0).ra - 0.5) * 14000.0;
@@ -422,6 +529,17 @@ float evalCumulusLocalCoverage(
     if (stratusBlend < 0.999) {
         float c = mix(l0CoverageAndBlend.x, l0CoverageAndBlend.y, nCov);
         covCu = cloudLinearStep(1.0 - c, 1.0, nShape);
+        float mb = clamp(midBankAmt, 0.0, 1.0);
+        if (mb > 1e-3) {
+            vec2 bankUv = cloudRot2D(pw, 0.8, 0.6) * 0.000010 + vec2(0.23, 0.67); // exact M=4e6 wrap (32, 24)
+            float nBank = textureLod(noise2D, bankUv, 0.0).r;
+            float nBankSub = textureLod(noise2D, cloudRot2D(pw, -0.6, 0.8) * 0.0000175 + vec2(0.57, 0.19), 0.0).a; // exact M=4e6 wrap (-42, 56)
+            float bankField = clamp(0.68 * nBank + 0.32 * nBankSub, 0.0, 1.0);
+            float bankMask = smoothstep(0.38, 0.74, bankField);
+            float bankCov = clamp(c * mix(0.35, 1.85, bankMask), 0.0, 0.96);
+            float covBank = cloudLinearStep(1.0 - bankCov, 1.0, 0.64 * nShape + 0.36 * nBankSub);
+            covCu = mix(covCu, max(covCu * 0.55, covBank), mb);
+        }
     }
     if (stratusBlend > 0.001) {
         float nMesoCell = textureLod(noise2D, cloudRot2D(pw, -0.6, 0.8) * 0.0000375 + vec2(0.17, 0.43), 0.0).a; // exact M=4e6 wrap (-90, 120)
@@ -441,6 +559,16 @@ float evalCumulusLocalCoverage(
     return mix(covCu, covSt, stratusBlend);
 }
 
+float evalCumulusLocalCoverage(
+    vec2 posXZ,
+    vec2 camCloudXZ,
+    vec2 advectL0XZ,
+    vec4 l0CoverageAndBlend,
+    sampler2D noise2D
+) {
+    return evalCumulusLocalCoverage(posXZ, camCloudXZ, advectL0XZ, l0CoverageAndBlend, noise2D, 0.0);
+}
+
 // ---------- Soft Cloud Shadow Helpers (BSM Task B only; visual raymarching untouched) ----------
 
 float evalCloudShadowTransmittance(float tau, float scatterLobe, float multiScale) {
@@ -456,7 +584,9 @@ struct CumulusShadowPrecomp {
     float covLo;
     float covHi;
     float stBlend;
+    float cuCov;
     float cuThresh;
+    float midBankAmt;
     float baseSt;
     float overcastMix;
 };
@@ -466,7 +596,8 @@ CumulusShadowPrecomp evalCumulusShadowCoveragePrecomp(
     vec2 camCloudXZ,
     vec2 advectL0XZ,
     vec4 l0CoverageAndBlend,
-    sampler2D noise2D
+    sampler2D noise2D,
+    float midBankAmt
 ) {
     CumulusShadowPrecomp pre;
     vec2 p = centerPosXZ + camCloudXZ + advectL0XZ;
@@ -477,7 +608,9 @@ CumulusShadowPrecomp evalCumulusShadowCoveragePrecomp(
     pre.covHi = l0CoverageAndBlend.y;
     pre.stBlend = clamp(l0CoverageAndBlend.z, 0.0, 1.0);
     float c = mix(pre.covLo, pre.covHi, pre.nCov);
+    pre.cuCov = c;
     pre.cuThresh = 1.0 - c;
+    pre.midBankAmt = clamp(midBankAmt, 0.0, 1.0);
     if (pre.stBlend > 0.001) {
         pre.baseSt = cloudCubicSmooth(cloudLinearStep(
             0.82 - pre.covLo * 0.68,
@@ -490,6 +623,16 @@ CumulusShadowPrecomp evalCumulusShadowCoveragePrecomp(
         pre.overcastMix = 0.0;
     }
     return pre;
+}
+
+CumulusShadowPrecomp evalCumulusShadowCoveragePrecomp(
+    vec2 centerPosXZ,
+    vec2 camCloudXZ,
+    vec2 advectL0XZ,
+    vec4 l0CoverageAndBlend,
+    sampler2D noise2D
+) {
+    return evalCumulusShadowCoveragePrecomp(centerPosXZ, camCloudXZ, advectL0XZ, l0CoverageAndBlend, noise2D, 0.0);
 }
 
 float evalCumulusShadowCoverageTap(
@@ -505,6 +648,16 @@ float evalCumulusShadowCoverageTap(
 
     if (pre.stBlend < 0.999) {
         covCu = cloudLinearStep(pre.cuThresh, 1.0, nShape);
+        if (pre.midBankAmt > 1e-3) {
+            vec2 bankUv = cloudRot2D(pw, 0.8, 0.6) * 0.000010 + vec2(0.23, 0.67); // exact M=4e6 wrap (32, 24)
+            float nBank = textureLod(noise2D, bankUv, 0.0).r;
+            float nBankSub = textureLod(noise2D, cloudRot2D(pw, -0.6, 0.8) * 0.0000175 + vec2(0.57, 0.19), 0.0).a; // exact M=4e6 wrap (-42, 56)
+            float bankField = clamp(0.68 * nBank + 0.32 * nBankSub, 0.0, 1.0);
+            float bankMask = smoothstep(0.38, 0.74, bankField);
+            float bankCov = clamp(pre.cuCov * mix(0.35, 1.85, bankMask), 0.0, 0.96);
+            float covBank = cloudLinearStep(1.0 - bankCov, 1.0, 0.64 * nShape + 0.36 * nBankSub);
+            covCu = mix(covCu, max(covCu * 0.55, covBank), pre.midBankAmt);
+        }
     }
     if (pre.stBlend > 0.001) {
         float nMesoCell = textureLod(noise2D, cloudRot2D(pw, -0.6, 0.8) * 0.0000375 + vec2(0.17, 0.43), 0.0).a; // exact M=4e6 wrap (-90, 120)
@@ -627,6 +780,7 @@ float evalCumulusAltShaping(float density, float altFrac, float stratusBlend) {
     }
     density -= smoothstep(0.2, 1.0, altFrac) * (0.6 - 0.3 * sb);
     density *= smoothstep(0.0, 0.2, altFrac);
+    density *= (1.0 - smoothstep(0.72, 1.0, altFrac));
     return density;
 }
 
@@ -635,7 +789,8 @@ float evalCumulusDensitySimple(
     vec4 l0CoverageAndBlend,
     float rBot,
     float thick,
-    sampler2D covMap
+    sampler2D covMap,
+    float midBankAmt
 ) {
     float r = length(posCloud);
     float rTop = rBot + thick;
@@ -648,8 +803,23 @@ float evalCumulusDensitySimple(
     }
 
     float density = textureLod(covMap, covUv, 0.0).r;
-    float altFrac = (r - rBot) / max(thick, 1.0);
-    density = evalCumulusAltShaping(density, altFrac, l0CoverageAndBlend.z);
+    float covRaw = density;
+    float sb = clamp(l0CoverageAndBlend.z, 0.0, 1.0);
+    float mb = clamp(midBankAmt, 0.0, 1.0);
+    float rawAltFrac = clamp((r - rBot) / max(thick, 1.0), 0.0, 1.0);
+    float localTopFrac = mix(1.0, mix(0.56, 1.0, smoothstep(0.32, 0.82, covRaw)), mb);
+    float localAlt = rawAltFrac / max(localTopFrac, 0.25);
+    if (localAlt >= 1.0) {
+        return 0.0;
+    }
+    float altFrac = localAlt;
+    density = evalCumulusAltShaping(density, altFrac, sb);
+    if (mb > 1e-3 && covRaw > 0.20) {
+        float bankShoulder = smoothstep(0.28, 0.52, rawAltFrac)
+                           * (1.0 - smoothstep(0.55, 0.75, rawAltFrac))
+                           * 0.14 * mb * smoothstep(0.20, 0.60, covRaw) * (1.0 - 0.7 * sb);
+        density = clamp(density + bankShoulder, 0.0, 1.0);
+    }
     if (density <= 1e-4) {
         return 0.0;
     }
@@ -665,7 +835,18 @@ float evalCumulusDensitySimple(
     density = max(density, 0.0);
     density = cloudLift(density, mix(3.0, 12.0, altFrac));
     density *= 0.1 + 0.9 * smoothstep(0.2, 0.7, altFrac);
+    density *= (1.0 - smoothstep(0.84, 1.0, localAlt));
     return sanitizeFloatMax(density, 1.0);
+}
+
+float evalCumulusDensitySimple(
+    vec3 posCloud,
+    vec4 l0CoverageAndBlend,
+    float rBot,
+    float thick,
+    sampler2D covMap
+) {
+    return evalCumulusDensitySimple(posCloud, l0CoverageAndBlend, rBot, thick, covMap, 0.0);
 }
 
 float applyCumulusCarveAndLift(
@@ -685,7 +866,7 @@ float applyCumulusCarveAndLift(
 
     density = max(density, 0.0);
     float liftAmt = mix(l0DetailAndSharp.z, l0DetailAndSharp.w, altFrac);
-    liftAmt *= mix(1.0, 0.30, sb * smoothstep(0.65, 0.0, altFrac));
+    liftAmt *= mix(1.0, 0.30, sb * (1.0 - smoothstep(0.0, 0.65, altFrac)));
     density = cloudLift(density, liftAmt);
     density *= 0.1 + 0.9 * smoothstep(0.2, 0.7, altFrac);
     return sanitizeFloatMax(density, 1.0);
@@ -717,7 +898,8 @@ float evalCumulusDensityCoarse(
     float rBot,
     float thick,
     sampler2D covMap,
-    sampler3D worleyBubbly
+    sampler3D worleyBubbly,
+    float midBankAmt
 ) {
     float r = length(posCloud);
     float effThick = (l0CoverageAndBlend.w > 1e-6) ? clamp(0.8 / l0CoverageAndBlend.w, 0.45 * thick, thick) : thick;
@@ -732,9 +914,22 @@ float evalCumulusDensityCoarse(
     float density = textureLod(covMap, covUv, 0.0).r;
     float covRaw = density;
     float sb = clamp(l0CoverageAndBlend.z, 0.0, 1.0);
+    float mb = clamp(midBankAmt, 0.0, 1.0);
+    float rawAltFrac = clamp((r - rBot) / max(effThick, 1.0), 0.0, 1.0);
+    float localTopFrac = mix(1.0, mix(0.56, 1.0, smoothstep(0.32, 0.82, covRaw)), mb);
+    float localAlt = rawAltFrac / max(localTopFrac, 0.25);
+    if (localAlt >= 1.0) {
+        return 0.0;
+    }
     float baseLift = (1.0 - clamp(covRaw, 0.0, 1.0)) * 0.36 * mix(0.25, 1.0, sb);
-    float altFrac = clamp((r - rBot) / max(effThick, 1.0) - baseLift, 0.0, 1.0);
+    float altFrac = clamp(localAlt - baseLift, 0.0, 1.0);
     density = evalCumulusAltShaping(density, altFrac, sb);
+    if (mb > 1e-3 && covRaw > 0.20) {
+        float bankShoulder = smoothstep(0.28, 0.52, rawAltFrac)
+                           * (1.0 - smoothstep(0.55, 0.75, rawAltFrac))
+                           * 0.14 * mb * smoothstep(0.20, 0.60, covRaw) * (1.0 - 0.7 * sb);
+        density = clamp(density + bankShoulder, 0.0, 1.0);
+    }
     if (density <= 1e-4) {
         return 0.0;
     }
@@ -748,8 +943,27 @@ float evalCumulusDensityCoarse(
     vec2 w0WarpedXZ = w0Pos.xz + (vec2(covRaw - 0.5, 0.5 - covRaw) * 280.0 + altFrac * vec2(220.0, -170.0));
     vec2 w0RotXZ = cloudRot2D(w0WarpedXZ, 0.8, 0.6); // exact M=4e6 wrap (1760, 1320)
     float worley0 = textureLod(worleyBubbly, vec3(w0RotXZ.x, w0Pos.y, w0RotXZ.y) * 0.00055, 0.0).r;
+    worley0 = mix(worley0, smoothstep(0.06, 0.92, worley0), 0.35);
 
-    return applyCumulusCarveAndLift(density, altFrac, sb, worley0, 0.0, 0.0, l0DetailAndSharp);
+    float dOut = applyCumulusCarveAndLift(density, altFrac, sb, worley0, 0.0, 0.0, l0DetailAndSharp);
+    return sanitizeFloatMax(dOut * (1.0 - smoothstep(0.84, 1.0, localAlt)), 1.0);
+}
+
+float evalCumulusDensityCoarse(
+    vec3 posCloud,
+    vec2 camCloudXZ,
+    vec2 advectL0XZ,
+    vec4 l0CoverageAndBlend,
+    vec4 l0DetailAndSharp,
+    float rBot,
+    float thick,
+    sampler2D covMap,
+    sampler3D worleyBubbly
+) {
+    return evalCumulusDensityCoarse(
+        posCloud, camCloudXZ, advectL0XZ, l0CoverageAndBlend, l0DetailAndSharp,
+        rBot, thick, covMap, worleyBubbly, 0.0
+    );
 }
 
 float evalCumulusDensity(
@@ -762,7 +976,8 @@ float evalCumulusDensity(
     float thick,
     sampler2D covMap,
     sampler3D worleyBubbly,
-    sampler3D worleySwirley
+    sampler3D worleySwirley,
+    float midBankAmt
 ) {
     float r = length(posCloud);
     float effThick = (l0CoverageAndBlend.w > 1e-6) ? clamp(0.8 / l0CoverageAndBlend.w, 0.45 * thick, thick) : thick;
@@ -777,9 +992,22 @@ float evalCumulusDensity(
     float density = textureLod(covMap, covUv, 0.0).r;
     float covRaw = density;
     float sb = clamp(l0CoverageAndBlend.z, 0.0, 1.0);
+    float mb = clamp(midBankAmt, 0.0, 1.0);
+    float rawAltFrac = clamp((r - rBot) / max(effThick, 1.0), 0.0, 1.0);
+    float localTopFrac = mix(1.0, mix(0.56, 1.0, smoothstep(0.32, 0.82, covRaw)), mb);
+    float localAlt = rawAltFrac / max(localTopFrac, 0.25);
+    if (localAlt >= 1.0) {
+        return 0.0;
+    }
     float baseLift = (1.0 - clamp(covRaw, 0.0, 1.0)) * 0.36 * mix(0.25, 1.0, sb);
-    float altFrac = clamp((r - rBot) / max(effThick, 1.0) - baseLift, 0.0, 1.0);
+    float altFrac = clamp(localAlt - baseLift, 0.0, 1.0);
     density = evalCumulusAltShaping(density, altFrac, sb);
+    if (mb > 1e-3 && covRaw > 0.20) {
+        float bankShoulder = smoothstep(0.28, 0.52, rawAltFrac)
+                           * (1.0 - smoothstep(0.55, 0.75, rawAltFrac))
+                           * 0.14 * mb * smoothstep(0.20, 0.60, covRaw) * (1.0 - 0.7 * sb);
+        density = clamp(density + bankShoulder, 0.0, 1.0);
+    }
     if (density <= 1e-4) {
         return 0.0;
     }
@@ -795,15 +1023,36 @@ float evalCumulusDensity(
     vec2 w0WarpedXZ = w0Pos.xz + (vec2(covRaw - 0.5, 0.5 - covRaw) * 280.0 + altFrac * vec2(220.0, -170.0));
     vec2 w0RotXZ = cloudRot2D(w0WarpedXZ, 0.8, 0.6); // exact M=4e6 wrap (1760, 1320)
     float worley0 = textureLod(worleyBubbly, vec3(w0RotXZ.x, w0Pos.y, w0RotXZ.y) * 0.00055, 0.0).r;
+    worley0 = mix(worley0, smoothstep(0.06, 0.92, worley0), 0.35);
 
-    float w1Fade = smoothstep(6500.0, 1800.0, length(posCloud.xz));
+    float w1Fade = 1.0 - smoothstep(2400.0, 9500.0, length(posCloud.xz));
     float worley1 = 0.0;
     if (w1Fade > 1e-3 && l0DetailAndSharp.y > 1e-4) {
         vec2 w1RotXZ = cloudRot2D(w1Pos.xz, -0.28, 0.96); // exact M=4e6 wrap (-5600, 19200)
         worley1 = textureLod(worleySwirley, vec3(w1RotXZ.x, w1Pos.y, w1RotXZ.y) * 0.005, 0.0).r;
+        worley1 = mix(worley1, smoothstep(0.08, 0.90, worley1), 0.40);
     }
 
-    return applyCumulusCarveAndLift(density, altFrac, sb, worley0, worley1, w1Fade, l0DetailAndSharp);
+    float dOut = applyCumulusCarveAndLift(density, altFrac, sb, worley0, worley1, w1Fade, l0DetailAndSharp);
+    return sanitizeFloatMax(dOut * (1.0 - smoothstep(0.84, 1.0, localAlt)), 1.0);
+}
+
+float evalCumulusDensity(
+    vec3 posCloud,
+    vec2 camCloudXZ,
+    vec2 advectL0XZ,
+    vec4 l0CoverageAndBlend,
+    vec4 l0DetailAndSharp,
+    float rBot,
+    float thick,
+    sampler2D covMap,
+    sampler3D worleyBubbly,
+    sampler3D worleySwirley
+) {
+    return evalCumulusDensity(
+        posCloud, camCloudXZ, advectL0XZ, l0CoverageAndBlend, l0DetailAndSharp,
+        rBot, thick, covMap, worleyBubbly, worleySwirley, 0.0
+    );
 }
 
 float evalAltocumulusBaseDensity(
@@ -827,7 +1076,7 @@ float evalAltocumulusBaseDensity(
     }
 
     float dynThick = mix(0.5, 1.0, smoothstep(0.4, 0.6, l1Params.y));
-    float altFrac = 0.8 * (r - rBot) / max(thick * dynThick, 1.0);
+    float altFrac = clamp((r - rBot) / max(thick * dynThick, 1.0), 0.0, 1.0);
     outAltFrac = altFrac;
 
     vec2 pXZ = posCloud.xz + camCloudXZ + advectL1XZ;
@@ -849,6 +1098,7 @@ float evalAltocumulusBaseDensity(
         dAc -= 1.9 * (oneMinusDet * oneMinusDet) * cloudDampen(clamp(1.0 - dAc, 0.0, 1.0));
         dAc -= smoothstep(0.2, 1.0, altFrac) * 0.6;
         dAc *= smoothstep(0.0, 0.2, altFrac);
+        dAc *= (1.0 - smoothstep(0.74, 1.0, altFrac));
     }
 
     // Altostratus
@@ -899,6 +1149,7 @@ float evalAltocumulusDensitySimple(
     density = max(density, 0.0);
     density = cloudLift(density, mix(sharp.x, sharp.y, altFrac));
     density *= 0.1 + 0.9 * smoothstep(0.2, 0.7, altFrac);
+    density *= (1.0 - smoothstep(0.86, 1.0, altFrac));
     return sanitizeFloatMax(density, 1.0);
 }
 
@@ -934,6 +1185,7 @@ float evalAltocumulusDensity(
     density = max(density, 0.0);
     density = cloudLift(density, mix(sharp.x, sharp.y, altFrac));
     density *= 0.1 + 0.9 * smoothstep(0.2, 0.7, altFrac);
+    density *= (1.0 - smoothstep(0.86, 1.0, altFrac));
     return sanitizeFloatMax(density, 1.0);
 }
 
@@ -1214,37 +1466,56 @@ vec3 evalCloudAerialPerspective(
     float thunder,
     sampler2D transLUT
 ) {
-    vec3 boostedEndM = mix(roCloudM, rayEndCloudM, 1.6);
+    // Exact segment endpoints (no 1.6x overshoot that plunged downward rays underground).
     float r0 = max(length(roCloudM), CLOUD_PLANET_RADIUS_M);
-    float r1 = max(length(boostedEndM), CLOUD_PLANET_RADIUS_M);
+    float r1 = max(length(rayEndCloudM), CLOUD_PLANET_RADIUS_M);
     float r0Km = r0 * 0.001;
     float r1Km = r1 * 0.001;
+    float distKm = length(rayEndCloudM - roCloudM) * 0.001;
 
-    vec3 airTrans;
-    if (r0 <= r1) {
-        float mu0 = max(dot(roCloudM / r0, rayDir), 0.002);
-        float mu1 = max(dot(boostedEndM / r1, rayDir), 0.002);
-        vec3 t0 = atmoSampleTransmittance(transLUT, r0Km, mu0);
-        vec3 t1 = atmoSampleTransmittance(transLUT, r1Km, mu1);
-        airTrans = clamp(t0 / max(t1, vec3(1e-4)), vec3(0.0), vec3(1.0));
-    } else {
-        float mu0 = max(dot(roCloudM / r0, -rayDir), 0.002);
-        float mu1 = max(dot(boostedEndM / r1, -rayDir), 0.002);
-        vec3 t0 = atmoSampleTransmittance(transLUT, r0Km, mu0);
-        vec3 t1 = atmoSampleTransmittance(transLUT, r1Km, mu1);
-        airTrans = clamp(t1 / max(t0, vec3(1e-4)), vec3(0.0), vec3(1.0));
+    // Symmetric 3-point Simpson optical depth for grazing / horizontal chords (C-inf across r0 == r1).
+    float h0Km = max(r0Km - ATMO_BOTTOM_RADIUS_KM, 0.0);
+    float h1Km = max(r1Km - ATMO_BOTTOM_RADIUS_KM, 0.0);
+    float rMidKm = max(length(0.5 * (roCloudM + rayEndCloudM)) * 0.001, ATMO_BOTTOM_RADIUS_KM);
+    float hMidKm = max(rMidKm - ATMO_BOTTOM_RADIUS_KM, 0.0);
+    vec3 extAvg = (sampleAtmoMedium(h0Km, 1.0).extinction
+                 + 4.0 * sampleAtmoMedium(hMidKm, 1.0).extinction
+                 + sampleAtmoMedium(h1Km, 1.0).extinction) * (1.0 / 6.0);
+    vec3 chordTrans = exp(-distKm * extAvg);
+
+    // Ordered endpoint LUT ratio for steep upward/downward segments, blended smoothly with chordTrans
+    // so there is zero flip discontinuity near r0 ~= r1 or on dipping horizontal chords.
+    bool ascending = (r1 >= r0);
+    vec3 pLow = ascending ? roCloudM : rayEndCloudM;
+    vec3 pHigh = ascending ? rayEndCloudM : roCloudM;
+    float rLow = ascending ? r0 : r1;
+    float rHigh = ascending ? r1 : r0;
+    vec3 dUp = ascending ? rayDir : -rayDir;
+
+    float muLow = dot(pLow / max(rLow, 1.0), dUp);
+    float muHigh = dot(pHigh / max(rHigh, 1.0), dUp);
+    float lutW = smoothstep(0.004, 0.030, muLow);
+
+    vec3 airTrans = chordTrans;
+    if (lutW > 1e-4 && distKm > 1e-5) {
+        vec3 tLow = atmoSampleTransmittance(transLUT, rLow * 0.001, max(muLow, 0.004));
+        vec3 tHigh = atmoSampleTransmittance(transLUT, rHigh * 0.001, max(muHigh, 0.004));
+        vec3 lutTrans = clamp(tLow / max(tHigh, vec3(1e-4)), vec3(0.0), vec3(1.0));
+        airTrans = mix(chordTrans, lutTrans, lutW);
     }
+    // Gentle 1.35x optical depth scaling keeps distant horizon clouds smoothly dissolved into clearSky
+    // without distorting segment geometry or plunging endpoints underground.
+    airTrans = clamp(airTrans, vec3(0.0), vec3(1.0));
+    airTrans = airTrans * pow(max(airTrans, vec3(1e-6)), vec3(0.35));
 
     float rainC = clamp(rain, 0.0, 1.0);
     float thunderC = clamp(thunder, 0.0, 1.0);
-    float distKm = length(rayEndCloudM - roCloudM) * 0.001;
     airTrans *= exp(-distKm * (0.055 * rainC + 0.045 * thunderC));
 
     // 75% desaturation toward monochrome transmittance & overcast haze hue in rain
-    airTrans = mix(airTrans, vec3(airTrans.x), 0.75 * rainC);
-    // Always fade distant horizon clouds into clearSky (skyViewLUT along rayDir) so
-    // overcast storm clouds dissolve seamlessly into horizon mist with ZERO brightness cliff.
-    return mix((1.0 - cloudTrans) * clearSky, cloudScat, airTrans);
+    airTrans = clamp(mix(airTrans, vec3(airTrans.x), 0.75 * rainC), vec3(0.0), vec3(1.0));
+    // Energy-conserving Continuum-style cloud aerial perspective: dissolves seamlessly into glare-free clearSky.
+    return mix((1.0 - clamp(cloudTrans, 0.0, 1.0)) * clearSky, cloudScat, airTrans);
 }
 
 // ---------- Warped Beer Shadow Map Sampling ----------
@@ -1268,7 +1539,7 @@ float sampleBeerShadowMapInternal(sampler2D bsmTex, mat4 bsmVP, vec3 camRelPos, 
     vec4 tex = textureLod(bsmTex, uv, 0.0);
     float rawTrans = cumulusOnly ? tex.r : tex.a;
     float safeTrans = (isnan(rawTrans) || isinf(rawTrans)) ? 1.0 : clamp(rawTrans, 0.02, 1.0);
-    float edgeMask = smoothstep(0.95, 0.88, r);
+    float edgeMask = 1.0 - smoothstep(0.88, 0.95, r);
     return mix(1.0, safeTrans, edgeMask);
 }
 
@@ -1278,6 +1549,31 @@ float sampleBeerShadowMap(sampler2D bsmTex, mat4 bsmVP, vec3 camRelPos, vec4 bsm
 
 float sampleBeerShadowMapCumulus(sampler2D bsmTex, mat4 bsmVP, vec3 camRelPos, vec4 bsmBounds) {
     return sampleBeerShadowMapInternal(bsmTex, bsmVP, camRelPos, bsmBounds, true);
+}
+
+// Single-fetch volumetric BSM sample returning vec2(cumulusRaysR, altocumulusSoftG)
+// for crisp cloud-gap crepuscular shafts in froxel_inject.comp.
+vec2 sampleBeerShadowMapVolumetric(sampler2D bsmTex, mat4 bsmVP, vec3 camRelPos, vec4 bsmBounds) {
+    if (bsmBounds.w < 0.5) {
+        return vec2(1.0);
+    }
+    vec4 clip = bsmVP * vec4(camRelPos, 1.0);
+    if (abs(clip.w) < 1e-6) {
+        return vec2(1.0);
+    }
+    vec2 ndcXY = clip.xy / clip.w;
+    vec2 warped = ndcXY / (1.0 + length(ndcXY));
+    float r = length(warped);
+    if (r >= 0.95) {
+        return vec2(1.0);
+    }
+    // Inverted-Y Vulkan viewport convention
+    vec2 uv = vec2(warped.x * 0.5 + 0.5, 0.5 - warped.y * 0.5);
+    vec2 rg = textureLod(bsmTex, uv, 0.0).rg;
+    float safeR = (isnan(rg.r) || isinf(rg.r)) ? 1.0 : clamp(rg.r, 0.02, 1.0);
+    float safeG = (isnan(rg.g) || isinf(rg.g)) ? 1.0 : clamp(rg.g, 0.02, 1.0);
+    float edgeMask = 1.0 - smoothstep(0.88, 0.95, r);
+    return mix(vec2(1.0), vec2(safeR, safeG), edgeMask);
 }
 
 #endif

@@ -171,6 +171,32 @@ class WeatherPhysicsTest {
         assertEquals(0.0f, out.cirrocumulusAmount, 0.0f);
         assertEquals(0.0f, out.noctilucentAmount, 0.0f);
         assertEquals(0.0f, out.congestusBlend, 0.0f);
+        assertEquals(0.0f, out.midBankAmount, 0.0f);
+    }
+
+    @Test
+    void evaluatePhotonWeatherMidBankAmountIsBoundedAcrossWeatherStates() {
+        WeatherSimulationManager.CloudsParams out = new WeatherSimulationManager.CloudsParams();
+        double[] ages = {0.0, 120.0, 600.0, 1800.0, 4200.0, 9600.0};
+        float[] rains = {0.0f, 0.4f, 1.0f};
+        for (double age : ages) {
+            for (float rain : rains) {
+                WeatherSimulationManager.evaluatePhotonWeather(
+                        age, 2L, 0.45f, 0.65f, 0.70f, rain, 0.0f, 0.0f, true, -1.0f, -1.0f, out
+                );
+                assertTrue(Float.isFinite(out.midBankAmount)
+                                && out.midBankAmount >= 0.0f
+                                && out.midBankAmount <= 1.0f,
+                        () -> "Expected midBankAmount in [0, 1], got " + out.midBankAmount);
+            }
+        }
+        WeatherSimulationManager.evaluatePhotonWeather(
+                100.0, 0L, 0.5f, 0.5f, 0.5f, 0.0f, 0.0f, 0.0f, false, -1.0f, -1.0f, out
+        );
+        assertTrue(Float.isFinite(out.midBankAmount)
+                        && out.midBankAmount >= 0.0f
+                        && out.midBankAmount <= 1.0f,
+                () -> "Expected static midBankAmount in [0, 1], got " + out.midBankAmount);
     }
 
     @Test

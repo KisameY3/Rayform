@@ -116,6 +116,7 @@ public class WeatherSimulationManager {
         public float cirrusAmount;
         public float cirrocumulusAmount;
         public float noctilucentAmount;
+        public float midBankAmount;
     }
 
     // Static pure-FOSS procedural noise LUTs (initialized once)
@@ -356,7 +357,7 @@ public class WeatherSimulationManager {
         long worldDay = (long) Math.floor(smoothDayTime / 24000.0);
 
         evaluatePhotonWeather(
-                smoothDayTime / 20.0,
+                this.weatherClockSec,
                 worldDay,
                 sunElev,
                 ctx.biomeTemperature,
@@ -408,6 +409,18 @@ public class WeatherSimulationManager {
                 : clamp01(0.35f * this.cloudsParams.l0CovMin + 0.65f * this.cloudsParams.l0CovMax);
 
         CloudsParams cp = this.cloudsParams;
+        float effMidBank = (Float.isFinite(HybridConfig.TEST_CLOUD_BANKS) && HybridConfig.TEST_CLOUD_BANKS >= 0.0f)
+                ? clamp01(HybridConfig.TEST_CLOUD_BANKS)
+                : clamp01(cp.midBankAmount);
+        if (cp.l0CovMax <= 1.0e-4f) {
+            effMidBank = 0.0f;
+        }
+        float cuThickM = lerp(CUMULUS_THICK_M, 1950.0f, effMidBank);
+        float baseDynThick = Math.clamp(0.8f / (Math.max(cp.l0AltitudeScale, 1.0e-6f) * CUMULUS_THICK_M), 0.45f, 1.0f);
+        float effDynThick = lerp(baseDynThick, 1.0f, effMidBank);
+        float effAltScale = 0.8f / (effDynThick * cuThickM);
+        int midBankByte = Math.round(effMidBank * 255.0f) & 0xFF;
+
         int weatherFlags = (HybridConfig.DYNAMIC_WEATHER_ENABLED ? 1 : 0)
                 | (HybridConfig.CLOUD_QUALITY != null && HybridConfig.CLOUD_QUALITY.enableCongestus ? 2 : 0)
                 | (cp.l0CovMax > 1.0e-4f ? 4 : 0)
@@ -429,7 +442,7 @@ public class WeatherSimulationManager {
                 // offset 96: weatherAxesAndDay (temperature, humidity, wind, dayFactor)
                 .putVec4(cp.temperature, cp.humidity, cp.wind, cp.dayFactor)
                 // offset 112: l0CoverageAndBlend (covMin, covMax, stratusBlend, altitudeScale)
-                .putVec4(cp.l0CovMin, cp.l0CovMax, cp.l0StratusBlend, cp.l0AltitudeScale)
+                .putVec4(cp.l0CovMin, cp.l0CovMax, cp.l0StratusBlend, effAltScale)
                 // offset 128: l0DetailAndSharp (detail0, detail1, edgeSharp0, edgeSharp1)
                 .putVec4(cp.l0Detail0, cp.l0Detail1, cp.l0EdgeSharp0, cp.l0EdgeSharp1)
                 // offset 144: l0OpticsAndShadow (extCoeff, scatCoeff, l0Shadow, crepuscularAmount)
@@ -441,13 +454,13 @@ public class WeatherSimulationManager {
                 // offset 192: windBaseAndStorm (worldWindXZ, localStorm, camWorldY)
                 .putVec4(this.localWindX, this.localWindZ, this.localStormStrength, (float) camY)
                 // offset 208: layerRadiiM (cuBaseR, cuThick, acBaseR, acThick)
-                .putVec4(CLOUD_PLANET_RADIUS_M + CUMULUS_ALT_M, CUMULUS_THICK_M,
+                .putVec4(CLOUD_PLANET_RADIUS_M + CUMULUS_ALT_M, cuThickM,
                         CLOUD_PLANET_RADIUS_M + ALTO_ALT_M, ALTO_THICK_M)
                 // offset 224: highRadiiM (congBaseR, congThick, cirrusR, cirrusThick)
                 .putVec4(CLOUD_PLANET_RADIUS_M + CONGESTUS_ALT_M, CONGESTUS_THICK_M,
                         CLOUD_PLANET_RADIUS_M + CIRRUS_ALT_M, CIRRUS_THICK_M)
-                // offset 240: weatherFlagsAndFrame (flags, frameCounter, coverageMapDim, 0)
-                .putIVec4(weatherFlags, this.frameCounter, COVERAGE_MAP_DIM, 0)
+                // offset 240: weatherFlagsAndFrame (flags, frameCounter, coverageMapDim, midBankByte)
+                .putIVec4(weatherFlags, this.frameCounter, COVERAGE_MAP_DIM, midBankByte)
                 .finish(PARAMS_BYTES);
 
         this.frameCounter++;
@@ -720,6 +733,16 @@ public class WeatherSimulationManager {
             }
         }
 
+        // Towering inter-tier cloud banks (slow independent macro-wave with convective/meteorological gating)
+        float bankWave = dynamicEnabled ? noise1D(safeAge * (0.29 * PHI / 600.0) + 127.4) : 0.45f;
+        float bankEnv = linearStep(0.36f, 0.78f, hum)
+                * linearStep(0.28f, 0.72f, temp)
+                * linearStep(0.18f, 0.55f, wind)
+                * (1.0f - 0.55f * linearStep(0.78f, 1.0f, wind))
+                * (1.0f - smoothstep(0.45f, 0.90f, rain))
+                * (1.0f - smoothstep(0.35f, 0.75f, stBlend));
+        float midBank = clamp01(linearStep(0.34f, 0.78f, bankWave) * (0.35f + 0.65f * bankEnv));
+
         if (Float.isFinite(testCoverage) && testCoverage >= 0.0f) {
             float tc = clamp01(testCoverage);
             if (tc <= 0.005f) {
@@ -731,6 +754,7 @@ public class WeatherSimulationManager {
                 cirrusAmt = 0.0f;
                 cirrocumAmt = 0.0f;
                 nlcAmt = 0.0f;
+                midBank = 0.0f;
             } else {
                 covMin = clamp01(tc - 0.18f * (1.0f - tc));
                 covMax = clamp01(tc + 0.22f * (1.0f - tc));
@@ -739,11 +763,11 @@ public class WeatherSimulationManager {
 
         // 8. Detail weights, edge sharpening, altitude scale
         float windTorn = linearStep(0.66f, 0.90f, wind) * (1.0f - stBlend);
-        float detail0 = lerp(0.35f * (1.0f + 0.45f * windTorn), 0.11f, stBlend * stBlend);
-        float detail1 = lerp(0.40f * (1.0f + 0.45f * windTorn), 0.14f, stBlend);
+        float detail0 = lerp(0.42f * (1.0f + 0.45f * windTorn), 0.11f, stBlend * stBlend);
+        float detail1 = lerp(0.48f * (1.0f + 0.45f * windTorn), 0.14f, stBlend);
 
-        float sharp0 = lerp(4.2f, 2.8f, stBlend * stBlend);
-        float sharp1 = lerp(14.5f, 9.0f, stBlend * stBlend);
+        float sharp0 = lerp(4.8f, 2.8f, stBlend * stBlend);
+        float sharp1 = lerp(16.0f, 9.0f, stBlend * stBlend);
 
         float covMeanWeighted = 0.25f * covMin + 0.75f * covMax;
         float dynThick = Math.max(
@@ -757,19 +781,18 @@ public class WeatherSimulationManager {
                 * dampen(dayFactor);
         float l0Shadow = clamp01(Math.max(l1Shadow, rain * 0.45f + thunder * 0.40f));
 
-        float extCoeff = lerp(0.05f, 0.10f, smoothstep(0.0f, 0.30f, Math.abs(safeSunElev)));
-        extCoeff *= (1.0f - 0.30f * rain);
-        extCoeff *= (1.0f - 0.45f * l0Shadow);
-        extCoeff *= (1.0f - 0.35f * stBlend);
-        extCoeff = Math.clamp(extCoeff, 0.025f, 0.11f);
+        float extCoeff = lerp(0.065f, 0.105f, smoothstep(0.0f, 0.30f, Math.abs(safeSunElev)));
+        extCoeff *= lerp(1.0f, 1.24f, rain) * lerp(1.0f, 1.15f, thunder);
+        extCoeff *= (1.0f - 0.18f * stBlend);
+        extCoeff = Math.clamp(extCoeff, 0.065f, 0.135f);
 
-        // Single-scattering albedo drops from 1.0 (white cumulus) -> 0.64 (rain) -> ~0.54 (thunder)
-        float albedo = lerp(1.0f, 0.64f, rain) * lerp(1.0f, 0.84f, thunder);
+        // Single-scattering albedo drops from 1.0 (white cumulus) -> 0.58 (rain) -> ~0.464 (thunder)
+        float albedo = lerp(1.0f, 0.58f, rain) * lerp(1.0f, 0.80f, thunder);
         float scatCoeff = extCoeff * albedo;
 
-        // 10. Crepuscular rays (strongest in humid partly-to-mostly cloudy skies)
+        // 10. Crepuscular rays (active in fair/partly-cloudy skies too; strictly 0 when testCoverage == 0)
         float crep = dampen(clamp01(2.0f * hum))
-                * linearStep(0.38f, 0.68f, (1.0f + 0.2f * stBlend * stBlend) * (0.66f * covMin + 0.33f * covMax) + 0.09f * l1CovMax)
+                * linearStep(0.12f, 0.48f, (1.0f + 0.2f * stBlend * stBlend) * (0.66f * covMin + 0.33f * covMax) + 0.09f * l1CovMax)
                 * (1.0f - smoothstep(0.70f, 0.98f, rain));
 
         out.l0CovMin = covMin;
@@ -791,6 +814,7 @@ public class WeatherSimulationManager {
         out.cirrusAmount = cirrusAmt;
         out.cirrocumulusAmount = cirrocumAmt;
         out.noctilucentAmount = nlcAmt;
+        out.midBankAmount = midBank;
     }
 
     // ---- Legacy static weather physics helpers (unit-tested by WeatherPhysicsTest) ----

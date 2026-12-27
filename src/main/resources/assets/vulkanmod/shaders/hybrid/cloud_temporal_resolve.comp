@@ -9,7 +9,7 @@
 layout (local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
 layout (push_constant) uniform ResolvePC {
-    ivec4 pc; // x = targetW, y = targetH, z = checkerDim (2 or 4), w = hasHistory (0/1)
+    ivec4 pc; // x = targetW, y = targetH, z = checkerDim (1, 2 or 4), w = hasHistory (0/1)
 };
 
 layout (std430, set = 0, binding = 0) readonly buffer VolumetricParams {
@@ -85,15 +85,25 @@ bool isValidVec4(vec4 v) {
     return !(any(isnan(v)) || any(isinf(v)));
 }
 
+// Strictly monotonic, pole-free log2 perceptual compression for HDR 3x3 AABB clamping.
+vec3 cloudPerceptualEncode(vec3 c) {
+    return log2(vec3(1.0) + max(c, vec3(0.0)));
+}
+
+vec3 cloudPerceptualDecode(vec3 p) {
+    return max(exp2(clamp(p, vec3(0.0), vec3(8.0))) - vec3(1.0), vec3(0.0));
+}
+
 // Per-layer cloud-space wind converted to world m/s.
 vec2 selectLayerWorldWindXZ(vec3 currCamRel, float tHitKm) {
     float cloudScale = max(weather.camCloudPosAndScale.w, 1e-4);
     float rCloud = length(vec3(0.0, weather.camCloudPosAndScale.y, 0.0) + currCamRel * cloudScale);
     float acBaseR = weather.layerRadiiM.z;
     float cirrusR = weather.highRadiiM.z;
+    bool hasCongestus = ((weather.weatherFlagsAndFrame.x & 2) != 0) && (weather.l1Params.w > 0.05);
 
     vec2 cloudWindXZ;
-    if (tHitKm >= 2.8 && rCloud < cirrusR) {
+    if (hasCongestus && tHitKm >= 2.8 && rCloud < cirrusR) {
         cloudWindXZ = weather.windL2AndCongestusXZ.zw;
     } else if (rCloud >= cirrusR) {
         cloudWindXZ = weather.windL2AndCongestusXZ.xy;
@@ -293,7 +303,7 @@ void main() {
 
     bool centerValid = isValidVec4(centerRawVal) && centerRawVal.a >= 0.0;
     float centerDistKm = (centerValid && !isnan(centerAuxVal.r) && !isinf(centerAuxVal.r) && centerAuxVal.r > 0.0)
-            ? clamp(centerAuxVal.r, 0.02, MAX_CLOUD_HIT_KM)
+            ? clamp(centerAuxVal.r, 0.004, MAX_CLOUD_HIT_KM)
             : 0.0;
 
     // Fast path for stationary non-sampled checkerboard pixels (~75% of sky pixels):
@@ -322,9 +332,10 @@ void main() {
                     float prevHitKm = prevMeta.r;
                     bool validPrev = minPrevA >= 0.0 && !isnan(prevHitKm) && !isinf(prevHitKm) && prevHitKm > 0.0;
                     if (validPrev) {
-                        float clampedPrevHitKm = clamp(prevHitKm, 0.02, MAX_CLOUD_HIT_KM);
+                        float clampedPrevHitKm = clamp(prevHitKm, 0.004, MAX_CLOUD_HIT_KM);
                         bool distOk = abs(centerDistKm - clampedPrevHitKm) <= max(centerDistKm, clampedPrevHitKm) * 0.35;
-                        bool terrainOk = anySky || (maxSceneDistKm >= max(centerDistKm, clampedPrevHitKm) * 0.92);
+                        float fastRefKm = max(centerDistKm, clampedPrevHitKm);
+                        bool terrainOk = anySky || (maxSceneDistKm >= min(fastRefKm * 0.88, max(fastRefKm - 0.015, 0.003)));
                         if (distOk && terrainOk) {
                             vec4 rawHist = textureLod(inCloudResolvedPrev, prevUV, 0.0);
                             float pixelAge = clamp(sanitizeFloat(prevMeta.g), 0.0, 1.0) * MAX_PIXEL_AGE;
@@ -387,8 +398,9 @@ void main() {
                 auxVal = texelFetch(inCloudAux, nAux, 0).rg;
             }
             vec4 safeVal = vec4(sanitizeRgb(nVal.rgb, MAX_CLOUD_RAD), clamp(nVal.a, 0.0, 1.0));
+            vec4 safeValP = vec4(cloudPerceptualEncode(safeVal.rgb), safeVal.a);
             float nDistKm = (!isnan(auxVal.r) && !isinf(auxVal.r) && auxVal.r > 0.0)
-                    ? clamp(auxVal.r, 0.02, MAX_CLOUD_HIT_KM)
+                    ? clamp(auxVal.r, 0.004, MAX_CLOUD_HIT_KM)
                     : 0.0;
             if (nDistKm > 0.0) {
                 minDistKm = min(minDistKm, nDistKm);
@@ -418,11 +430,11 @@ void main() {
             wSum += w;
             validCount += 1.0;
 
-            boxMin = min(boxMin, safeVal);
-            boxMax = max(boxMax, safeVal);
+            boxMin = min(boxMin, safeValP);
+            boxMax = max(boxMax, safeValP);
             if (dx == 0 || dy == 0) {
-                crossMin = min(crossMin, safeVal);
-                crossMax = max(crossMax, safeVal);
+                crossMin = min(crossMin, safeValP);
+                crossMax = max(crossMax, safeValP);
                 crossCount += 1.0;
             }
         }
@@ -448,19 +460,19 @@ void main() {
             : spatialFallback;
     float tHitKm = (isCurrSample && centerDistKm > 0.0)
             ? centerDistKm
-            : clamp(distSum / wSum, 0.02, MAX_CLOUD_HIT_KM);
+            : clamp(distSum / wSum, 0.004, MAX_CLOUD_HIT_KM);
     float currAmb = (isCurrSample && centerValid)
             ? sanitizeFloatMax(centerAuxVal.g, MAX_AMBIENT_SCATTER)
             : sanitizeFloatMax(ambSum / wSum, MAX_AMBIENT_SCATTER);
 
-    // Depth consistency check for terrain poking inside the cloud shell.
-    if (!anySky && maxSceneDistKm < tHitKm * 0.92) {
+    // Depth consistency check for terrain poking inside the cloud shell (preserves 4..50 m clouds in front of mountains).
+    if (!anySky && maxSceneDistKm < min(tHitKm * 0.88, max(tHitKm - 0.015, 0.003))) {
         imageStore(outCloudResolved, tPx, vec4(0.0, 0.0, 0.0, -1.0));
         imageStore(outCloudMeta, tPx, vec4(0.0));
         return;
     }
 
-    vec4 resolved = spatialFallback;
+    vec4 resolved = (checkerDim <= 1) ? currSample : spatialFallback;
     float newAge = 0.0;
     float outHitKm = tHitKm;
     float outAmb = currAmb;
@@ -493,40 +505,65 @@ void main() {
                 float prevAmb = sanitizeFloatMax(prevMeta.b, MAX_AMBIENT_SCATTER);
 
                 bool validPrev = minPrevA >= 0.0 && !isnan(prevHitKm) && !isinf(prevHitKm) && prevHitKm > 0.0;
+                float clampedPrevHitKm = validPrev ? clamp(prevHitKm, 0.004, MAX_CLOUD_HIT_KM) : 0.0;
+                bool distOk = validPrev && (abs(tHitKm - clampedPrevHitKm) <= max(tHitKm, clampedPrevHitKm) * 0.35);
 
-                if (validPrev) {
+                if (validPrev && (isCurrSample || distOk)) {
                     vec4 rawHist = textureLod(inCloudResolvedPrev, prevUV, 0.0);
                     vec4 history = vec4(
                         sanitizeRgb(max(rawHist.rgb, vec3(0.0)), MAX_CLOUD_RAD),
                         clamp(sanitizeFloat(rawHist.a), 0.0, 1.0)
                     );
 
-                    // Screen-space motion 3x3 AABB clamp (zero clamping when stationary).
+                    // Screen-space motion 3x3 AABB clamp in PQ-style perceptual space (zero clamping when stationary).
                     float motionPx = length((prevUV - uv) * vec2(float(targetW), float(targetH)));
                     vec4 boxSpan = max(aabbMax - aabbMin, vec4(0.0));
 
                     disoccFlag = 0.0;
                     newAge = min(pixelAge + 1.0, MAX_PIXEL_AGE);
                     if (isCurrSample) {
-                        float clampW = smoothstep(0.35, 2.5, motionPx);
+                        float clampW = distOk ? smoothstep(0.35, 2.5, motionPx) : 1.0;
                         vec4 pad = boxSpan * 0.22 + vec4(0.025);
-                        history = mix(history, clamp(history, aabbMin - pad, aabbMax + pad), clampW);
+                        if (clampW > 1e-4) {
+                            vec4 histP = vec4(cloudPerceptualEncode(history.rgb), history.a);
+                            vec4 clampedHistP = clamp(histP, max(aabbMin - pad, vec4(0.0)), aabbMax + pad);
+                            vec4 clampedHist = vec4(
+                                sanitizeRgb(cloudPerceptualDecode(clampedHistP.rgb), MAX_CLOUD_RAD),
+                                clamp(clampedHistP.a, 0.0, 1.0)
+                            );
+                            history = mix(history, clampedHist, clampW);
+                        }
 
-                        int cycleLen = max(checkerDim * checkerDim, 1);
-                        float baseAlpha = 1.0 / clamp(pixelAge / float(cycleLen) + 2.0, 3.0, 12.0);
-                        float alphaFloor = mix(0.08, 0.28, smoothstep(0.75, 3.5, motionPx));
-                        float alpha = max(baseAlpha, alphaFloor);
+                        float alpha;
+                        if (checkerDim <= 1) {
+                            float baseAlpha = 1.0 / clamp(pixelAge + 2.0, 2.0, 8.0);
+                            float alphaFloor = mix(0.12, 0.35, smoothstep(0.5, 3.0, motionPx));
+                            alpha = distOk ? max(baseAlpha, alphaFloor) : max(baseAlpha, 0.65);
+                        } else {
+                            int cycleLen = max(checkerDim * checkerDim, 1);
+                            float baseAlpha = 1.0 / clamp(pixelAge / float(cycleLen) + 2.0, 3.0, 12.0);
+                            float alphaFloor = mix(0.08, 0.28, smoothstep(0.75, 3.5, motionPx));
+                            alpha = distOk ? max(baseAlpha, alphaFloor) : max(baseAlpha, 0.55);
+                        }
                         resolved = mix(history, currSample, alpha);
                         outHitKm = tHitKm;
                         outAmb = currAmb;
                     } else {
                         float clampW = smoothstep(0.85, 3.2, motionPx) * 0.45;
                         vec4 pad = boxSpan * 0.30 + vec4(0.03);
-                        history = mix(history, clamp(history, aabbMin - pad, aabbMax + pad), clampW);
+                        if (clampW > 1e-4) {
+                            vec4 histP = vec4(cloudPerceptualEncode(history.rgb), history.a);
+                            vec4 clampedHistP = clamp(histP, max(aabbMin - pad, vec4(0.0)), aabbMax + pad);
+                            vec4 clampedHist = vec4(
+                                sanitizeRgb(cloudPerceptualDecode(clampedHistP.rgb), MAX_CLOUD_RAD),
+                                clamp(clampedHistP.a, 0.0, 1.0)
+                            );
+                            history = mix(history, clampedHist, clampW);
+                        }
 
                         // Keep sharp history & prevMeta on non-sampled checkerboard pixels.
                         resolved = history;
-                        outHitKm = clamp(prevHitKm, 0.02, MAX_CLOUD_HIT_KM);
+                        outHitKm = clampedPrevHitKm;
                         outAmb = prevAmb;
                     }
                 }

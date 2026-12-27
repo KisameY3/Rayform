@@ -45,6 +45,7 @@ void main() {
     int dimMode = atmo.atmoFlagsAndFrame.x;
     int atmoFlags = atmo.atmoFlagsAndFrame.y;
     int wFlags = weather.weatherFlagsAndFrame.x;
+    float midBankAmt = float(weather.weatherFlagsAndFrame.w & 255) * (1.0 / 255.0);
     vec2 camCloudXZ = weather.camCloudPosAndScale.xz;
 
     // Task A: Cumulus local coverage map (150 km warped domain, r16f)
@@ -58,9 +59,9 @@ void main() {
             if (rp < 1.05) {
                 vec2 posXZ = unprojectCumulusCoverageMap(covUv);
                 cov = evalCumulusLocalCoverage(
-                    posXZ, camCloudXZ, weather.advectL0AndL1XZ.xy, weather.l0CoverageAndBlend, cloudNoise2D
+                    posXZ, camCloudXZ, weather.advectL0AndL1XZ.xy, weather.l0CoverageAndBlend, cloudNoise2D, midBankAmt
                 );
-                cov *= smoothstep(1.05, 0.96, rp);
+                cov *= (1.0 - smoothstep(0.96, 1.05, rp));
             }
         }
         imageStore(outCoverageMap, px, vec4(sanitizeFloatMax(cov, 1.0), 0.0, 0.0, 1.0));
@@ -114,7 +115,7 @@ void main() {
     vec3 roCloud = vec3(pSea.x * CLOUD_SCALE, CLOUD_PLANET_RADIUS_M, pSea.z * CLOUD_SCALE);
 
     float invMu = 1.0 / max(abs(rd.y), 0.08);
-    float pulseHorizon = smoothstep(-0.01, 0.06, rd.y) * smoothstep(0.30, 0.12, rd.y);
+    float pulseHorizon = smoothstep(-0.01, 0.06, rd.y) * (1.0 - smoothstep(0.12, 0.30, rd.y));
     float distFadeStrength = 1e-8 * pulseHorizon;
 
     // Physically-scaled penumbra basis (day sun or night moon angular radius + cloud-base Mie diffusion)
@@ -146,7 +147,7 @@ void main() {
             float distFade = exp2(-distFadeStrength * length(pCu.xz));
 
             CumulusShadowPrecomp cuPre = evalCumulusShadowCoveragePrecomp(
-                pCu.xz, camCloudXZ, weather.advectL0AndL1XZ.xy, weather.l0CoverageAndBlend, cloudNoise2D
+                pCu.xz, camCloudXZ, weather.advectL0AndL1XZ.xy, weather.l0CoverageAndBlend, cloudNoise2D, midBankAmt
             );
 
             float cuAltM = max((cuBaseR + 0.35 * cuThick) - CLOUD_PLANET_RADIUS_M, 600.0);
@@ -160,10 +161,9 @@ void main() {
             float scatterLobeCu = mix(0.28, 0.10, stormAmt);
 
             float cov0 = evalCumulusShadowCoverageTap(cuPre, vec2(0.0), cloudNoise2D);
-            float tCenter = evalCloudShadowTransmittance(
-                tauScaleCu * evalCumulusShadowDensityFromCov(cov0, cuPre.stBlend),
-                scatterLobeCu, 0.24
-            );
+            float tauCenter = max(tauScaleCu * evalCumulusShadowDensityFromCov(cov0, cuPre.stBlend), 0.0);
+            float tCenter = evalCloudShadowTransmittance(tauCenter, scatterLobeCu, 0.24);
+            shadowCuRays = clamp(exp(-tauCenter * 1.55), 0.02, 1.0);
 
             if (cuPre.stBlend <= 0.001) {
                 // 9-tap concentric Gaussian transmittance disk:
@@ -210,7 +210,6 @@ void main() {
                 float tInnerAvg = 0.25 * (tIn0 + tIn1 + tIn2 + tIn3);
                 float tOuterAvg = 0.25 * (tOut0 + tOut1 + tOut2 + tOut3);
                 shadowCuSoft = 0.24 * tCenter + 0.46 * tInnerAvg + 0.30 * tOuterAvg;
-                shadowCuRays = mix(tCenter, tInnerAvg, 0.25);
             } else {
                 // 5-tap deterministic cross during stratus/overcast (stBlend > 0.001) to keep fetches tight
                 const float diag85 = 0.85 * 0.70710678;
@@ -235,7 +234,6 @@ void main() {
 
                 float tDiagAvg = 0.25 * (tD0 + tD1 + tD2 + tD3);
                 shadowCuSoft = 0.36 * tCenter + 0.64 * tDiagAvg;
-                shadowCuRays = mix(tCenter, tDiagAvg, 0.25);
             }
         }
     }
