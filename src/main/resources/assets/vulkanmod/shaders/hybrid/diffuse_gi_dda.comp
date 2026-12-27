@@ -294,7 +294,7 @@ vec3 computeSkyGi(vec3 camRelPos, vec3 rayDir, vec3 p, bool exitedBox, bool rtMi
     vec3 sky = textureLod(skyCloudEnvLUT, atmoOctEncodeHemi(rayDir), 0.0).rgb;
     float rainG = clamp(atmo.weatherGlobal.x, 0.0, 1.0);
     float skyCloudOcc = max(localCloudT, rainG * 0.75);
-    sky *= mix(vec3(0.65, 0.71, 0.80), vec3(1.0), skyCloudOcc);
+    sky *= mix(vec3(0.78, 0.83, 0.90), vec3(1.0), skyCloudOcc);
     vec3 caveFloor = vec3(0.006, 0.008, 0.012);
 
     if (skyLight >= 0.85) {
@@ -423,7 +423,7 @@ vec3 traceDiffuseRay(
     }
 
     vec3 toCam = -camRelPos / max(camDist, 1e-4);
-    float camPull = clamp(0.015 + camDist * 0.0005, 0.015, 0.045);
+    float camPull = clamp(0.015 + camDist * 0.0004 + (camDist * camDist) * 1.6e-6, 0.015, 0.35);
     float rtNBias = isEntityMat(matId) ? max(0.04, camDist * 0.002) : max(0.025, camDist * 0.0015);
     float rtTMin = isEntityMat(matId) ? 0.05 : 0.001;
     vec3 rtOriginCamRel = isBacklitFoliageRay
@@ -465,7 +465,7 @@ vec3 traceDiffuseRay(
                 } else {
                     vis = rtIsOccludedOpaque(
                         originTlas + rayDir * hit.hitT + surfN * 0.06, sunDir,
-                        0.02, 192.0, RT_MASK_SOLID | RT_MASK_LEAVES | RT_MASK_ENTITY) ? 0.0 : 1.0;
+                        0.02, 384.0, RT_MASK_SOLID | RT_MASK_LEAVES | RT_MASK_ENTITY) ? 0.0 : 1.0;
                 }
                 if (vis > 0.001 && atmo.cloudShadowBounds.w > 0.5) {
                     vis *= sampleBeerShadowMap(beerShadowMap, atmo.cloudShadowVP, hitCamRel, atmo.cloudShadowBounds);
@@ -513,7 +513,7 @@ vec3 traceDiffuseRay(
                 } else if ((rtFlags & RT_FLAG_FULL_SUN) != 0u) {
                     vis = rtIsOccludedOpaque(
                         originTlas + rayDir * hit.hitT + surfN * 0.06, sunDir,
-                        0.005, 192.0, RT_MASK_SOLID | RT_MASK_LEAVES | RT_MASK_ENTITY) ? 0.0 : 1.0;
+                        0.005, 384.0, RT_MASK_SOLID | RT_MASK_LEAVES | RT_MASK_ENTITY) ? 0.0 : 1.0;
                 } else {
                     vis = isPointLitInShadowMap(shadowMap, params.shadowVP, dimMode, params.sunColorAndIntensity.w, hitCamRel, surfN, min(skyLight, 0.25), true);
                 }
@@ -560,7 +560,7 @@ vec3 traceDiffuseRay(
                 vis = (skyLight <= 0.01) ? 0.0 : clamp(skyLight * 1.15, 0.0, 1.0);
             } else {
                 bool sunOcc = rtIsOccludedOpaque(originTlas + rayDir * hit.hitT + surfN * 0.10, sunDir,
-                        0.01, 192.0, RT_MASK_SOLID | RT_MASK_LEAVES | RT_MASK_ENTITY);
+                        0.01, 384.0, RT_MASK_SOLID | RT_MASK_LEAVES | RT_MASK_ENTITY);
                 vis = sunOcc ? 0.0 : 1.0;
             }
             if (vis > 0.001 && atmo.cloudShadowBounds.w > 0.5) {

@@ -441,6 +441,180 @@ float evalCumulusLocalCoverage(
     return mix(covCu, covSt, stratusBlend);
 }
 
+// ---------- Soft Cloud Shadow Helpers (BSM Task B only; visual raymarching untouched) ----------
+
+float evalCloudShadowTransmittance(float tau, float scatterLobe, float multiScale) {
+    float t = max(tau, 0.0);
+    float tDirect = exp(-t);
+    float tMulti  = exp(-t * multiScale);
+    return mix(tDirect, tMulti, scatterLobe);
+}
+
+struct CumulusShadowPrecomp {
+    vec2 baseWarpedXZ;
+    float nCov;
+    float covLo;
+    float covHi;
+    float stBlend;
+    float cuThresh;
+    float baseSt;
+    float overcastMix;
+};
+
+CumulusShadowPrecomp evalCumulusShadowCoveragePrecomp(
+    vec2 centerPosXZ,
+    vec2 camCloudXZ,
+    vec2 advectL0XZ,
+    vec4 l0CoverageAndBlend,
+    sampler2D noise2D
+) {
+    CumulusShadowPrecomp pre;
+    vec2 p = centerPosXZ + camCloudXZ + advectL0XZ;
+    vec2 warp = (textureLod(noise2D, p * 0.000009 + vec2(0.31, 0.73), 0.0).ra - 0.5) * 14000.0;
+    pre.baseWarpedXZ = p + warp;
+    pre.nCov = textureLod(noise2D, p * 0.000002, 0.0).r;
+    pre.covLo = l0CoverageAndBlend.x;
+    pre.covHi = l0CoverageAndBlend.y;
+    pre.stBlend = clamp(l0CoverageAndBlend.z, 0.0, 1.0);
+    float c = mix(pre.covLo, pre.covHi, pre.nCov);
+    pre.cuThresh = 1.0 - c;
+    if (pre.stBlend > 0.001) {
+        pre.baseSt = cloudCubicSmooth(cloudLinearStep(
+            0.82 - pre.covLo * 0.68,
+            1.05,
+            1.35 * pre.nCov * pre.covHi
+        ));
+        pre.overcastMix = smoothstep(0.72, 0.95, pre.covLo);
+    } else {
+        pre.baseSt = 0.0;
+        pre.overcastMix = 0.0;
+    }
+    return pre;
+}
+
+float evalCumulusShadowCoverageTap(
+    CumulusShadowPrecomp pre,
+    vec2 offsetXZ,
+    sampler2D noise2D
+) {
+    vec2 pw = pre.baseWarpedXZ + offsetXZ;
+    float nShape = textureLod(noise2D, cloudRot2D(pw, 0.8, 0.6) * 0.0000275, 0.0).a; // exact M=4e6 wrap (88, 66)
+
+    float covCu = 0.0;
+    float covSt = 0.0;
+
+    if (pre.stBlend < 0.999) {
+        covCu = cloudLinearStep(pre.cuThresh, 1.0, nShape);
+    }
+    if (pre.stBlend > 0.001) {
+        float nMesoCell = textureLod(noise2D, cloudRot2D(pw, -0.6, 0.8) * 0.0000375 + vec2(0.17, 0.43), 0.0).a; // exact M=4e6 wrap (-90, 120)
+        float nRainBand = textureLod(noise2D, cloudRot2D(pw, 0.6, 0.8) * vec2(1.6, 0.85) * 0.000075 + vec2(0.61, 0.29), 0.0).r; // exact M=4e6 wrap (288,384; 153,204)
+        float billowField = 0.40 * nShape + 0.35 * nMesoCell + 0.25 * nRainBand;
+        float undulation = mix(0.22, 1.0, cloudLinearStep(0.24, 0.82, billowField));
+        covSt = clamp(pre.baseSt * undulation, 0.0, 1.0);
+        covSt = mix(covSt, clamp(0.14 + 0.86 * covSt, 0.0, 1.0), pre.overcastMix);
+    }
+
+    return mix(covCu, covSt, pre.stBlend);
+}
+
+float evalCumulusShadowDensityFromCov(float rawCov, float stratusBlend) {
+    float c = clamp(rawCov, 0.0, 1.0);
+    float s = smoothstep(0.0, 0.85, c);
+    return s * mix(s, 1.0, 0.35 + 0.30 * clamp(stratusBlend, 0.0, 1.0));
+}
+
+struct AltocumulusShadowPrecomp {
+    vec2 baseAdvXZ;
+    float sb;
+    float acEdge0;
+    float acAltSub;
+    float acAltMul;
+    float asBase;
+    float asAltProf;
+    float topRamp;
+};
+
+AltocumulusShadowPrecomp evalAltocumulusShadowPrecomp(
+    vec3 centerPosCloud,
+    vec2 camCloudXZ,
+    vec2 advectL1XZ,
+    vec4 l1Params,
+    float rBot,
+    float thick,
+    sampler2D noise2D
+) {
+    AltocumulusShadowPrecomp pre;
+    float r = length(centerPosCloud);
+    float dynThick = mix(0.5, 1.0, smoothstep(0.4, 0.6, l1Params.y));
+    float altFrac = 0.8 * clamp((r - rBot) / max(thick * dynThick, 1.0), 0.0, 1.25);
+
+    pre.baseAdvXZ = centerPosCloud.xz + camCloudXZ + advectL1XZ;
+    float nCov = textureLod(noise2D, pre.baseAdvXZ * 0.000005 + 0.01, 0.0).r;
+    pre.sb = clamp(l1Params.z, 0.0, 1.0);
+
+    float covAc = mix(l1Params.x, l1Params.y, cloudDampen(nCov));
+    float oneMinusD = 1.0 - covAc;
+    pre.acEdge0 = oneMinusD * oneMinusD;
+    pre.acAltSub = smoothstep(0.2, 1.0, altFrac) * 0.6;
+    pre.acAltMul = smoothstep(0.0, 0.2, altFrac);
+
+    if (pre.sb > 0.001) {
+        pre.asBase = cloudCubicSmooth(cloudLinearStep(
+            0.9 - l1Params.x,
+            1.0,
+            2.0 * nCov * l1Params.y
+        ));
+        pre.asAltProf = cloudDampen(
+            clamp(2.0 * altFrac, 0.0, 1.0)
+            * cloudLinearStep(0.0, 0.1, altFrac)
+            * cloudLinearStep(0.0, 0.6, 1.0 - altFrac)
+        );
+    } else {
+        pre.asBase = 0.0;
+        pre.asAltProf = 0.0;
+    }
+    pre.topRamp = 0.1 + 0.9 * smoothstep(0.2, 0.7, altFrac);
+    return pre;
+}
+
+float evalAltocumulusShadowDensityTap(
+    AltocumulusShadowPrecomp pre,
+    vec2 offsetXZ,
+    sampler2D noise2D
+) {
+    vec2 pXZ = pre.baseAdvXZ + offsetXZ;
+    vec2 nAR = textureLod(noise2D, cloudRot2D(pXZ, 0.6, 0.8) * 0.0000475 + 0.30, 0.0).ar; // exact M=4e6 wrap (114, 152)
+
+    float dAc = 0.0;
+    if (pre.sb < 0.999) {
+        float nDet = textureLod(noise2D, cloudRot2D(pXZ, -0.8, 0.6) * 0.000100 + 0.60, 0.0).a; // exact M=4e6 wrap (-320, 240)
+        dAc = cloudLinearStep(pre.acEdge0, 1.0, nAR.x);
+        float oneMinusDet = 1.0 - nDet;
+        dAc -= 1.9 * (oneMinusDet * oneMinusDet) * cloudDampen(clamp(1.0 - dAc, 0.0, 1.0));
+        dAc -= pre.acAltSub;
+        dAc *= pre.acAltMul;
+    }
+
+    float dAs = 0.0;
+    if (pre.sb > 0.001) {
+        dAs = pre.asBase;
+        dAs = 0.5 * dAs + dAs * cloudLinearStep(0.3, 0.6, nAR.x);
+        dAs = 0.5 * dAs + dAs * cloudLinearStep(0.3, 0.7, nAR.y);
+        dAs = dAs / (dAs + 1.0);
+        dAs = clamp(dAs * pre.asAltProf, 0.0, 1.0);
+    }
+
+    float density = mix(dAc, dAs, pre.sb);
+    if (density <= 1e-4) {
+        return 0.0;
+    }
+    // Smooth C^1 ramp without harsh cloudLift cliff
+    float s = clamp(density * 1.45, 0.0, 1.0);
+    float softD = s * s * (3.0 - 2.0 * s) * pre.topRamp;
+    return sanitizeFloatMax(softD, 1.0);
+}
+
 float evalCumulusAltShaping(float density, float altFrac, float stratusBlend) {
     float sb = clamp(stratusBlend, 0.0, 1.0);
     if (sb > 1e-3) {
