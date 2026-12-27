@@ -1,13 +1,15 @@
 #version 460
 #extension GL_GOOGLE_include_directive : enable
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_vote : enable
 
 #include "hybrid/common.glsl"
+#include "hybrid/light_common.glsl"
 
 layout (local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
 layout (push_constant) uniform AtrousPC {
-    ivec4 sizeAndStep; // xy = renderWidth, renderHeight, z = stepSize, w = 0
+    ivec4 sizeAndStep; // xy = renderWidth, renderHeight, z = stepSize, w = isLastPass (0 or 1)
 } pc;
 
 layout (binding = 0) uniform sampler2D gNormalMat;
@@ -18,10 +20,11 @@ layout (binding = 3, rgba16f) uniform writeonly image2D outAtrous;
 
 const float16_t KERNEL[2] = float16_t[](float16_t(1.0), float16_t(2.0 / 3.0));
 
-// Compact FP16 10x10 shared-memory tile for step==1 pass
-shared f16vec4 sVal[100];      // rgb = irrad, a = variance
-shared f16vec4 sNormMat[100];  // rgb = normal, a = float16_t(matClass)
-shared float sDist[100];       // FP32 camera distance (sky sentinel 1e9)
+// Compact FP16 shared-memory tile for step==1 (10x10 = 100) and step==2 (12x12 = 144)
+shared f16vec4 sVal[144];      // rgb = irrad, a = variance
+shared f16vec4 sNormMat[144];  // rgb = normal, a = float16_t(matClass)
+shared float sDist[144];       // FP32 camera distance (sky/OOB sentinel 1e9)
+shared uint sHasGeo;           // Workgroup-uniform sky/particle early-out flag
 
 float16_t luminance16(f16vec3 c) {
     return dot(c, f16vec3(0.2126hf, 0.7152hf, 0.0722hf));
@@ -37,52 +40,116 @@ f16vec4 sanitizeAtrous(vec4 v) {
     return f16vec4(min(clean, vec4(65504.0)));
 }
 
-uint matClassOf(uint matId) {
-    if (matId == 0u) return 0u;                // sky
-    if (matId == 2u || matId == 5u) return 1u; // foliage
-    if (matId == 3u) return 2u;                // water
-    if (matId == 8u) return 4u;                // moving entities
-    return 3u;                                 // solid / emissive
-}
-
 void main() {
     ivec2 size = pc.sizeAndStep.xy;
     int stepSize = max(1, pc.sizeAndStep.z);
+    bool isLastPass = (pc.sizeAndStep.w != 0);
     ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    bool inBounds = (px.x < size.x && px.y < size.y);
 
     if (stepSize == 1) {
+        // Workgroup-uniform sky/particle early-out BEFORE 10x10 SMEM load.
+        float myDist = inBounds ? texelFetch(currDistHistory, px, 0).r : 1e9;
+        vec4 myNm = vec4(0.0);
+        uint myMatId = 0u;
+        bool isGeo = (myDist <= 1e8);
+        if (isGeo) {
+            myNm = texelFetch(gNormalMat, px, 0);
+            myMatId = unpackMatId(myNm.a);
+            isGeo = (myMatId != 0u);
+        }
+
+        if (gl_LocalInvocationIndex == 0u) {
+            sHasGeo = 0u;
+        }
+        memoryBarrierShared();
+        barrier();
+        if (subgroupAny(isGeo)) {
+            if (subgroupElect()) {
+                atomicOr(sHasGeo, 1u);
+            }
+        }
+        memoryBarrierShared();
+        barrier();
+
+        if (sHasGeo == 0u) {
+            if (inBounds) {
+                imageStore(outAtrous, px, vec4(0.0));
+            }
+            return;
+        }
+
+        // Reuse each thread's already-fetched interior pixel (64 texels) + cooperatively load 36 border texels.
+        int cx = int(gl_LocalInvocationID.x) + 1;
+        int cy = int(gl_LocalInvocationID.y) + 1;
+        int cIdx = cy * 10 + cx;
+        if (!isGeo) {
+            sDist[cIdx] = 1e9;
+            sVal[cIdx] = f16vec4(0.0hf);
+            sNormMat[cIdx] = f16vec4(0.0hf);
+        } else {
+            sDist[cIdx] = myDist;
+            sVal[cIdx] = sanitizeAtrous(texelFetch(inAtrous, px, 0));
+            sNormMat[cIdx] = f16vec4(f16vec3(myNm.rgb), float16_t(matClassOf(myMatId)));
+        }
+
         ivec2 tileOrigin = ivec2(gl_WorkGroupID.xy) * 8 - 1;
         int localIdx = int(gl_LocalInvocationIndex);
-        for (int idx = localIdx; idx < 100; idx += 64) {
-            int ty = idx / 10;
-            int tx = idx - ty * 10;
-            ivec2 sp = clamp(tileOrigin + ivec2(tx, ty), ivec2(0), size - 1);
-            float d = texelFetch(currDistHistory, sp, 0).r;
-            sDist[idx] = d;
-            if (d > 1e8) {
-                sVal[idx] = f16vec4(0.0hf);
-                sNormMat[idx] = f16vec4(0.0hf);
+        if (localIdx < 36) {
+            int tx, ty;
+            if (localIdx < 10) {
+                tx = localIdx;
+                ty = 0;
+            } else if (localIdx < 20) {
+                tx = localIdx - 10;
+                ty = 9;
+            } else if (localIdx < 28) {
+                tx = 0;
+                ty = localIdx - 19;
             } else {
-                vec4 nm = texelFetch(gNormalMat, sp, 0);
-                sVal[idx] = sanitizeAtrous(texelFetch(inAtrous, sp, 0));
-                sNormMat[idx] = f16vec4(f16vec3(nm.rgb), float16_t(matClassOf(unpackMatId(nm.a))));
+                tx = 9;
+                ty = localIdx - 27;
+            }
+            int bIdx = ty * 10 + tx;
+            ivec2 sp = tileOrigin + ivec2(tx, ty);
+            if (sp.x < 0 || sp.y < 0 || sp.x >= size.x || sp.y >= size.y) {
+                sDist[bIdx] = 1e9;
+                sVal[bIdx] = f16vec4(0.0hf);
+                sNormMat[bIdx] = f16vec4(0.0hf);
+            } else {
+                float d = texelFetch(currDistHistory, sp, 0).r;
+                if (d > 1e8) {
+                    sDist[bIdx] = 1e9;
+                    sVal[bIdx] = f16vec4(0.0hf);
+                    sNormMat[bIdx] = f16vec4(0.0hf);
+                } else {
+                    vec4 nm = texelFetch(gNormalMat, sp, 0);
+                    uint mId = unpackMatId(nm.a);
+                    if (mId == 0u) {
+                        sDist[bIdx] = 1e9;
+                        sVal[bIdx] = f16vec4(0.0hf);
+                        sNormMat[bIdx] = f16vec4(0.0hf);
+                    } else {
+                        sDist[bIdx] = d;
+                        sVal[bIdx] = sanitizeAtrous(texelFetch(inAtrous, sp, 0));
+                        sNormMat[bIdx] = f16vec4(f16vec3(nm.rgb), float16_t(matClassOf(mId)));
+                    }
+                }
             }
         }
         barrier();
 
-        if (px.x >= size.x || px.y >= size.y) {
+        if (!inBounds) {
+            return;
+        }
+        if (!isGeo) {
+            if (isLastPass) {
+                imageStore(outAtrous, px, vec4(0.0));
+            }
             return;
         }
 
-        int cx = int(gl_LocalInvocationID.x) + 1;
-        int cy = int(gl_LocalInvocationID.y) + 1;
-        int cIdx = cy * 10 + cx;
-        float centerDist = sDist[cIdx];
-        if (centerDist > 1e8) {
-            imageStore(outAtrous, px, vec4(0.0));
-            return;
-        }
-
+        float centerDist = myDist;
         f16vec4 centerSample = sVal[cIdx];
         f16vec4 centerNm = sNormMat[cIdx];
         float16_t centerMatClass = centerNm.a;
@@ -123,7 +190,7 @@ void main() {
 
         float phiLum = 4.5 * sqrt(max(blurredVar, 1e-6)) + 0.12;
         float invPhiDist = -1.44269504 / phiDist;
-        float16_t invPhiLum = float16_t(-1.44269504 / phiLum);
+        float invPhiLum = -1.44269504 / phiLum;
 
         f16vec3 sumColor = centerSample.rgb;
         float sumVar = float(centerSample.a);
@@ -145,58 +212,262 @@ void main() {
                 f16vec4 sv = sVal[nbIdx];
                 float16_t sLum = luminance16(sv.rgb);
 
-                float16_t nd = max(dot(centerN, nbNm.rgb), 0.0hf);
+                float16_t nd = clamp(dot(centerN, nbNm.rgb), 0.0hf, 1.0hf);
                 float16_t nd2 = nd * nd;
                 float16_t nd4 = nd2 * nd2;
                 float16_t nd8 = nd4 * nd4;
                 float16_t nd16 = nd8 * nd8;
                 float16_t wNorm = nd16 * nd16;
-                float16_t wDist = float16_t(exp2(abs(centerDist - nbDist) * invPhiDist));
-                float16_t wLum = exp2(abs(centerLum - sLum) * invPhiLum);
+                float16_t wDistLum = float16_t(exp2(
+                    abs(centerDist - nbDist) * invPhiDist
+                    + float(abs(centerLum - sLum)) * invPhiLum
+                ));
 
-                float16_t w = (KERNEL[abs(dx)] * wy) * wNorm * wDist * wLum;
+                float16_t w = (KERNEL[abs(dx)] * wy) * wNorm * wDistLum;
                 sumColor += sv.rgb * w;
-                float wf = float(w);
-                sumVar += float(sv.a) * (wf * wf);
+                if (!isLastPass) {
+                    float wf = float(w);
+                    sumVar += float(sv.a) * (wf * wf);
+                }
                 sumW += w;
             }
         }
 
         float invW = 1.0 / max(float(sumW), 1e-4);
-        vec4 outVal = vec4(vec3(sumColor) * invW, sumVar * (invW * invW));
+        vec3 outRgb = vec3(sumColor) * invW;
+        float outVar = isLastPass ? 0.0 : max(sanitizeFloat(sumVar * (invW * invW)), 0.0);
         imageStore(outAtrous, px, vec4(
-            max(sanitizeFloat(outVal.x), 0.0),
-            max(sanitizeFloat(outVal.y), 0.0),
-            max(sanitizeFloat(outVal.z), 0.0),
-            max(sanitizeFloat(outVal.w), 0.0)
+            max(sanitizeFloat(outRgb.x), 0.0),
+            max(sanitizeFloat(outRgb.y), 0.0),
+            max(sanitizeFloat(outRgb.z), 0.0),
+            outVar
         ));
         return;
     }
 
-    // stepSize > 1 (passes 2 & 4): variance is already filtered by pass 1, so skip shared variance blur.
-    if (px.x >= size.x || px.y >= size.y) {
+    if (stepSize == 2) {
+        // Workgroup-uniform sky/particle early-out BEFORE 12x12 SMEM load.
+        float myDist = inBounds ? texelFetch(currDistHistory, px, 0).r : 1e9;
+        vec4 myNm = vec4(0.0);
+        uint myMatId = 0u;
+        bool isGeo = (myDist <= 1e8);
+        if (isGeo) {
+            myNm = texelFetch(gNormalMat, px, 0);
+            myMatId = unpackMatId(myNm.a);
+            isGeo = (myMatId != 0u);
+        }
+
+        if (gl_LocalInvocationIndex == 0u) {
+            sHasGeo = 0u;
+        }
+        memoryBarrierShared();
+        barrier();
+        if (subgroupAny(isGeo)) {
+            if (subgroupElect()) {
+                atomicOr(sHasGeo, 1u);
+            }
+        }
+        memoryBarrierShared();
+        barrier();
+
+        if (sHasGeo == 0u) {
+            if (inBounds) {
+                imageStore(outAtrous, px, vec4(0.0));
+            }
+            return;
+        }
+
+        // 12x12 shared-memory tile (8x8 WG + 2px halo on each side): reuse 64 interior pixels + load 80 border texels.
+        int cx = int(gl_LocalInvocationID.x) + 2;
+        int cy = int(gl_LocalInvocationID.y) + 2;
+        int cIdx = cy * 12 + cx;
+        if (!isGeo) {
+            sDist[cIdx] = 1e9;
+            sVal[cIdx] = f16vec4(0.0hf);
+            sNormMat[cIdx] = f16vec4(0.0hf);
+        } else {
+            sDist[cIdx] = myDist;
+            sVal[cIdx] = sanitizeAtrous(texelFetch(inAtrous, px, 0));
+            sNormMat[cIdx] = f16vec4(f16vec3(myNm.rgb), float16_t(matClassOf(myMatId)));
+        }
+
+        ivec2 tileOrigin = ivec2(gl_WorkGroupID.xy) * 8 - 2;
+        int localIdx = int(gl_LocalInvocationIndex);
+        for (int b = localIdx; b < 80; b += 64) {
+            int tx, ty;
+            if (b < 24) {
+                ty = b / 12;
+                tx = b - ty * 12;
+            } else if (b < 48) {
+                int k = b - 24;
+                int row = k / 12;
+                ty = 10 + row;
+                tx = k - row * 12;
+            } else if (b < 64) {
+                int k = b - 48;
+                ty = 2 + (k >> 1);
+                tx = k & 1;
+            } else {
+                int k = b - 64;
+                ty = 2 + (k >> 1);
+                tx = 10 + (k & 1);
+            }
+            int bIdx = ty * 12 + tx;
+            ivec2 sp = tileOrigin + ivec2(tx, ty);
+            if (sp.x < 0 || sp.y < 0 || sp.x >= size.x || sp.y >= size.y) {
+                sDist[bIdx] = 1e9;
+                sVal[bIdx] = f16vec4(0.0hf);
+                sNormMat[bIdx] = f16vec4(0.0hf);
+            } else {
+                float d = texelFetch(currDistHistory, sp, 0).r;
+                if (d > 1e8) {
+                    sDist[bIdx] = 1e9;
+                    sVal[bIdx] = f16vec4(0.0hf);
+                    sNormMat[bIdx] = f16vec4(0.0hf);
+                } else {
+                    vec4 nm = texelFetch(gNormalMat, sp, 0);
+                    uint mId = unpackMatId(nm.a);
+                    if (mId == 0u) {
+                        sDist[bIdx] = 1e9;
+                        sVal[bIdx] = f16vec4(0.0hf);
+                        sNormMat[bIdx] = f16vec4(0.0hf);
+                    } else {
+                        sDist[bIdx] = d;
+                        sVal[bIdx] = sanitizeAtrous(texelFetch(inAtrous, sp, 0));
+                        sNormMat[bIdx] = f16vec4(f16vec3(nm.rgb), float16_t(matClassOf(mId)));
+                    }
+                }
+            }
+        }
+        barrier();
+
+        if (!inBounds) {
+            return;
+        }
+        if (!isGeo) {
+            if (isLastPass) {
+                imageStore(outAtrous, px, vec4(0.0));
+            }
+            return;
+        }
+
+        float centerDist = myDist;
+        f16vec4 centerSample = sVal[cIdx];
+        f16vec4 centerNm = sNormMat[cIdx];
+        float16_t centerMatClass = centerNm.a;
+        f16vec3 nRaw = centerNm.rgb;
+        float16_t nLen2 = dot(nRaw, nRaw);
+        f16vec3 centerN = (nLen2 > 1e-4hf) ? (nRaw * inversesqrt(nLen2)) : f16vec3(0.0hf, 1.0hf, 0.0hf);
+        float16_t centerLum = luminance16(centerSample.rgb);
+
+        float phiLum = 4.5 * sqrt(max(float(centerSample.a), 1e-6)) + 0.07;
+        float phiDist = max(0.05 * centerDist, 0.03) * 2.0;
+        float maxDistDiff = phiDist * 6.0;
+        float invPhiDist = -1.44269504 / phiDist;
+        float invPhiLum = -1.44269504 / phiLum;
+
+        f16vec3 sumColor = centerSample.rgb;
+        float sumVar = float(centerSample.a);
+        float16_t sumW = 1.0hf;
+
+        for (int dy = -1; dy <= 1; ++dy) {
+            float16_t wy = KERNEL[abs(dy)];
+            int row = (cy + dy * 2) * 12 + cx;
+            for (int dx = -1; dx <= 1; ++dx) {
+                if (dx == 0 && dy == 0) {
+                    continue;
+                }
+                int nbIdx = row + dx * 2;
+                float nbDist = sDist[nbIdx];
+                float distDiff = abs(centerDist - nbDist);
+                if (nbDist > 1e8 || distDiff > maxDistDiff) {
+                    continue;
+                }
+                f16vec4 nbNm = sNormMat[nbIdx];
+                if (nbNm.a != centerMatClass) {
+                    continue;
+                }
+                float16_t nd = clamp(dot(centerN, nbNm.rgb), 0.0hf, 1.0hf);
+                if (nd < 0.75hf) {
+                    continue;
+                }
+                f16vec4 sv = sVal[nbIdx];
+                float16_t sLum = luminance16(sv.rgb);
+
+                float16_t nd2 = nd * nd;
+                float16_t nd4 = nd2 * nd2;
+                float16_t nd8 = nd4 * nd4;
+                float16_t nd16 = nd8 * nd8;
+                float16_t nd32 = nd16 * nd16;
+                float16_t wNorm = nd32 * nd32;
+                float16_t wDistLum = float16_t(exp2(
+                    distDiff * invPhiDist
+                    + float(abs(centerLum - sLum)) * invPhiLum
+                ));
+
+                float16_t w = (KERNEL[abs(dx)] * wy) * wNorm * wDistLum;
+                sumColor += sv.rgb * w;
+                if (!isLastPass) {
+                    float wf = float(w);
+                    sumVar += float(sv.a) * (wf * wf);
+                }
+                sumW += w;
+            }
+        }
+
+        float invW = 1.0 / max(float(sumW), 1e-4);
+        vec3 outRgb = vec3(sumColor) * invW;
+        float outVar = isLastPass ? 0.0 : max(sanitizeFloat(sumVar * (invW * invW)), 0.0);
+        imageStore(outAtrous, px, vec4(
+            max(sanitizeFloat(outRgb.x), 0.0),
+            max(sanitizeFloat(outRgb.y), 0.0),
+            max(sanitizeFloat(outRgb.z), 0.0),
+            outVar
+        ));
+        return;
+    }
+
+    // stepSize > 2 (pass 3, step == 5): direct texelFetch, skip SMEM load and variance output on last pass.
+    if (!inBounds) {
         return;
     }
 
     float centerDist = texelFetch(currDistHistory, px, 0).r;
     if (centerDist > 1e8) {
-        imageStore(outAtrous, px, vec4(0.0));
+        if (isLastPass) {
+            imageStore(outAtrous, px, vec4(0.0));
+        }
+        return;
+    }
+
+    vec4 centerNm = texelFetch(gNormalMat, px, 0);
+    uint centerMatId = unpackMatId(centerNm.a);
+    if (centerMatId == 0u) {
+        if (isLastPass) {
+            imageStore(outAtrous, px, vec4(0.0));
+        }
         return;
     }
 
     f16vec4 centerSample = sanitizeAtrous(texelFetch(inAtrous, px, 0));
-    vec4 centerNm = texelFetch(gNormalMat, px, 0);
-    uint centerMatClass = matClassOf(unpackMatId(centerNm.a));
+    float16_t centerLum = luminance16(centerSample.rgb);
+    float centerLumF = float(centerLum);
+    // Converged low-variance early-skip (luminance-relative so dim/moonlit surfaces still denoise).
+    if (float(centerSample.a) < max(1e-6, centerLumF * centerLumF * 1e-4)) {
+        imageStore(outAtrous, px, vec4(vec3(centerSample.rgb), isLastPass ? 0.0 : float(centerSample.a)));
+        return;
+    }
+
+    uint centerMatClass = matClassOf(centerMatId);
     f16vec3 nRaw = f16vec3(centerNm.rgb);
     float16_t nLen2 = dot(nRaw, nRaw);
     f16vec3 centerN = (nLen2 > 1e-4hf) ? (nRaw * inversesqrt(nLen2)) : f16vec3(0.0hf, 1.0hf, 0.0hf);
-    float16_t centerLum = luminance16(centerSample.rgb);
 
     float phiLum = 4.5 * sqrt(max(float(centerSample.a), 1e-6)) + 0.07;
     float phiDist = max(0.05 * centerDist, 0.03) * float(stepSize);
     float maxDistDiff = phiDist * 6.0;
     float invPhiDist = -1.44269504 / phiDist;
-    float16_t invPhiLum = float16_t(-1.44269504 / phiLum);
+    float invPhiLum = -1.44269504 / phiLum;
 
     f16vec3 sumColor = centerSample.rgb;
     float sumVar = float(centerSample.a);
@@ -224,7 +495,7 @@ void main() {
                 continue;
             }
             f16vec3 sN = f16vec3(sNm.rgb);
-            float16_t nd = max(dot(centerN, sN), 0.0hf);
+            float16_t nd = clamp(dot(centerN, sN), 0.0hf, 1.0hf);
             if (nd < 0.75hf) {
                 continue;
             }
@@ -237,23 +508,28 @@ void main() {
             float16_t nd16 = nd8 * nd8;
             float16_t nd32 = nd16 * nd16;
             float16_t wNorm = nd32 * nd32;
-            float16_t wDist = float16_t(exp2(distDiff * invPhiDist));
-            float16_t wLum = exp2(abs(centerLum - sLum) * invPhiLum);
+            float16_t wDistLum = float16_t(exp2(
+                distDiff * invPhiDist
+                + float(abs(centerLum - sLum)) * invPhiLum
+            ));
 
-            float16_t w = (KERNEL[abs(dx)] * wy) * wNorm * wDist * wLum;
+            float16_t w = (KERNEL[abs(dx)] * wy) * wNorm * wDistLum;
             sumColor += sv.rgb * w;
-            float wf = float(w);
-            sumVar += float(sv.a) * (wf * wf);
+            if (!isLastPass) {
+                float wf = float(w);
+                sumVar += float(sv.a) * (wf * wf);
+            }
             sumW += w;
         }
     }
 
     float invW = 1.0 / max(float(sumW), 1e-4);
-    vec4 outVal = vec4(vec3(sumColor) * invW, sumVar * (invW * invW));
+    vec3 outRgb = vec3(sumColor) * invW;
+    float outVar = isLastPass ? 0.0 : max(sanitizeFloat(sumVar * (invW * invW)), 0.0);
     imageStore(outAtrous, px, vec4(
-        max(sanitizeFloat(outVal.x), 0.0),
-        max(sanitizeFloat(outVal.y), 0.0),
-        max(sanitizeFloat(outVal.z), 0.0),
-        max(sanitizeFloat(outVal.w), 0.0)
+        max(sanitizeFloat(outRgb.x), 0.0),
+        max(sanitizeFloat(outRgb.y), 0.0),
+        max(sanitizeFloat(outRgb.z), 0.0),
+        outVar
     ));
 }

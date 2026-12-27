@@ -158,6 +158,80 @@ float evalCloudPowder(float dEff, float cosTheta) {
     return mix(powder, 1.0, 0.8 * f * f);
 }
 
+vec2 evalCloudScattering8OctPrecomp(
+    float density,
+    float tauLight,
+    float tauSky,
+    float tauGround,
+    float extCoeff,
+    float scatCoeff,
+    float stepT,
+    float cosTheta,
+    float bouncedLight,
+    float l0Shadow,
+    float stratusBlend,
+    float anisoDecay,
+    float extDecay,
+    float octScale,
+    float basePhase
+) {
+    vec2 scattering = vec2(0.0);
+
+    float scatterAmount = max(scatCoeff, 0.0);
+    float negExtLog2 = -1.44269504 * max(extCoeff, 0.0);
+    float scatIntegral = (1.0 - clamp(stepT, 0.0, 1.0)) / max(extCoeff, 1e-5);
+
+    float dEff = density + density * max(stratusBlend, 0.0);
+    float powder = evalCloudPowder(dEff, cosTheta);
+    float mu = clamp(cosTheta, -1.0, 1.0);
+
+    float scatNorm = cloudLift(clamp(scatCoeff / 0.1, 0.0, 1.0), 0.33);
+    float scatFalloff = clamp(octScale, 0.0, 0.55) * mix(scatNorm, 1.0, mu * 0.5 + 0.5);
+
+    const float isoPhase = 1.0 / (4.0 * ATMO_PI);
+    float phase = basePhase;
+    vec3 tLKG = max(vec3(tauLight, tauSky, tauGround), vec3(0.0));
+    vec3 phaseG = exp2(vec3(-0.73696559, -0.15200309, -1.73696559) * (1.0 + tLKG.x));
+    float shadowMix = clamp(l0Shadow, 0.0, 1.0);
+    float directWeight = 1.0 - 0.5 * shadowMix;
+    float groundWeight = isoPhase * bouncedLight;
+    float skyShadowWeight = isoPhase * shadowMix * 0.5;
+
+    for (int i = 0; i < 5; ++i) {
+        vec3 eLKG = exp2(negExtLog2 * tLKG);
+
+        scattering.x += scatterAmount * (eLKG.x * phase * directWeight
+                                       + eLKG.z * groundWeight
+                                       + eLKG.y * skyShadowWeight);
+        scattering.y += scatterAmount * eLKG.y;
+
+        scatterAmount *= scatFalloff * powder;
+        negExtLog2 *= extDecay;
+        powder = mix(powder, sqrt(max(powder, 0.0)), 0.5);
+        if (i < 4) {
+            phaseG *= anisoDecay;
+            phase = evalCloudPhaseMulti(mu, phaseG);
+        }
+    }
+
+    // Closed-form geometric tail folding octaves 5..7 (a^5 + a^6 + a^7) with
+    // weighted-average optical-depth attenuation and isotropic-relaxed tail phase.
+    float r5 = scatFalloff * powder;
+    float tailGeom = 1.0 + r5 + r5 * r5;
+    float rExt = r5 * extDecay;
+    float tailExtScale = (1.0 + rExt + rExt * rExt) / max(tailGeom, 1e-6);
+    vec3 eTail = exp2((negExtLog2 * tailExtScale) * tLKG);
+    float tailAmount = scatterAmount * tailGeom;
+    float tailPhase = mix(isoPhase, phase, anisoDecay * 0.85);
+    scattering.x += tailAmount * (eTail.x * tailPhase * directWeight
+                                + eTail.z * groundWeight
+                                + eTail.y * skyShadowWeight);
+    scattering.y += tailAmount * eTail.y;
+
+    scattering.y *= isoPhase;
+    return scattering * scatIntegral;
+}
+
 vec2 evalCloudScattering8Oct(
     float density,
     float tauLight,
@@ -174,45 +248,12 @@ vec2 evalCloudScattering8Oct(
     float extDecay,
     float octScale
 ) {
-    vec2 scattering = vec2(0.0);
-
-    float scatterAmount = max(scatCoeff, 0.0);
-    float extinctAmount = max(extCoeff, 0.0);
-    float scatIntegral = (1.0 - clamp(stepT, 0.0, 1.0)) / max(extCoeff, 1e-5);
-
-    float dEff = density + density * max(stratusBlend, 0.0);
-    float powder = evalCloudPowder(dEff, cosTheta);
-    float mu = clamp(cosTheta, -1.0, 1.0);
-
-    float scatNorm = cloudLift(clamp(scatCoeff / 0.1, 0.0, 1.0), 0.33);
-    float scatFalloff = clamp(octScale, 0.0, 0.55) * mix(scatNorm, 1.0, mu * 0.5 + 0.5);
-
-    const float isoPhase = 1.0 / (4.0 * ATMO_PI);
-    float phase = evalCloudPhaseSingle(mu);
-    float tL = max(tauLight, 0.0);
-    float tK = max(tauSky, 0.0);
-    float tG = max(tauGround, 0.0);
-    vec3 phaseG = pow(vec3(0.6, 0.9, 0.3), vec3(1.0 + tL));
-    float shadowMix = clamp(l0Shadow, 0.0, 1.0);
-
-    for (int i = 0; i < 8; ++i) {
-        float eL = exp(-extinctAmount * tL);
-        float eK = exp(-extinctAmount * tK);
-        float eG = exp(-extinctAmount * tG);
-
-        scattering.x += scatterAmount * eL * phase * (1.0 - 0.5 * shadowMix);
-        scattering.x += scatterAmount * eG * isoPhase * bouncedLight;
-        scattering.x += scatterAmount * eK * isoPhase * shadowMix * 0.5;
-        scattering.y += scatterAmount * eK * isoPhase;
-
-        scatterAmount *= scatFalloff * powder;
-        extinctAmount *= extDecay;
-        phaseG *= anisoDecay;
-        powder = mix(powder, sqrt(max(powder, 0.0)), 0.5);
-        phase = evalCloudPhaseMulti(mu, phaseG);
-    }
-
-    return scattering * scatIntegral;
+    float basePhase = evalCloudPhaseSingle(clamp(cosTheta, -1.0, 1.0));
+    return evalCloudScattering8OctPrecomp(
+        density, tauLight, tauSky, tauGround,
+        extCoeff, scatCoeff, stepT, cosTheta, bouncedLight,
+        l0Shadow, stratusBlend, anisoDecay, extDecay, octScale, basePhase
+    );
 }
 
 // ---------- Cloud-Space Geometry Intersection (Meters, Planet-Centered) ----------
@@ -424,8 +465,11 @@ float evalCumulusDensitySimple(
 ) {
     float r = length(posCloud);
     float rTop = rBot + thick;
+    if (r < rBot || r > rTop) {
+        return 0.0;
+    }
     vec2 covUv = projectCumulusCoverageMap(posCloud);
-    if (r < rBot || r > rTop || covUv.x < 0.0 || covUv.x > 1.0 || covUv.y < 0.0 || covUv.y > 1.0) {
+    if (covUv.x < 0.0 || covUv.x > 1.0 || covUv.y < 0.0 || covUv.y > 1.0) {
         return 0.0;
     }
 
@@ -489,6 +533,51 @@ float evalCumulusDensityFromCov(
     return applyCumulusCarveAndLift(density, a, sb, 0.5, 0.5, 1.0, l0DetailAndSharp);
 }
 
+// Optical-depth coarse cumulus density: keeps low-freq worleyBubbly3D (w0), skips worleySwirley3D (w1).
+float evalCumulusDensityCoarse(
+    vec3 posCloud,
+    vec2 camCloudXZ,
+    vec2 advectL0XZ,
+    vec4 l0CoverageAndBlend,
+    vec4 l0DetailAndSharp,
+    float rBot,
+    float thick,
+    sampler2D covMap,
+    sampler3D worleyBubbly
+) {
+    float r = length(posCloud);
+    float effThick = (l0CoverageAndBlend.w > 1e-6) ? clamp(0.8 / l0CoverageAndBlend.w, 0.45 * thick, thick) : thick;
+    if (r < rBot || r > rBot + effThick) {
+        return 0.0;
+    }
+    vec2 covUv = projectCumulusCoverageMap(posCloud);
+    if (covUv.x < 0.0 || covUv.x > 1.0 || covUv.y < 0.0 || covUv.y > 1.0) {
+        return 0.0;
+    }
+
+    float density = textureLod(covMap, covUv, 0.0).r;
+    float covRaw = density;
+    float sb = clamp(l0CoverageAndBlend.z, 0.0, 1.0);
+    float baseLift = (1.0 - clamp(covRaw, 0.0, 1.0)) * 0.36 * mix(0.25, 1.0, sb);
+    float altFrac = clamp((r - rBot) / max(effThick, 1.0) - baseLift, 0.0, 1.0);
+    density = evalCumulusAltShaping(density, altFrac, sb);
+    if (density <= 1e-4) {
+        return 0.0;
+    }
+
+    vec3 samplePos = vec3(
+        posCloud.x + camCloudXZ.x + advectL0XZ.x,
+        posCloud.y,
+        posCloud.z + camCloudXZ.y + advectL0XZ.y
+    );
+    vec3 w0Pos = samplePos + vec3(0.2 * advectL0XZ.x, 0.0, 0.2 * advectL0XZ.y);
+    vec2 w0WarpedXZ = w0Pos.xz + (vec2(covRaw - 0.5, 0.5 - covRaw) * 280.0 + altFrac * vec2(220.0, -170.0));
+    vec2 w0RotXZ = cloudRot2D(w0WarpedXZ, 0.8, 0.6); // exact M=4e6 wrap (1760, 1320)
+    float worley0 = textureLod(worleyBubbly, vec3(w0RotXZ.x, w0Pos.y, w0RotXZ.y) * 0.00055, 0.0).r;
+
+    return applyCumulusCarveAndLift(density, altFrac, sb, worley0, 0.0, 0.0, l0DetailAndSharp);
+}
+
 float evalCumulusDensity(
     vec3 posCloud,
     vec2 camCloudXZ,
@@ -503,8 +592,11 @@ float evalCumulusDensity(
 ) {
     float r = length(posCloud);
     float effThick = (l0CoverageAndBlend.w > 1e-6) ? clamp(0.8 / l0CoverageAndBlend.w, 0.45 * thick, thick) : thick;
+    if (r < rBot || r > rBot + effThick) {
+        return 0.0;
+    }
     vec2 covUv = projectCumulusCoverageMap(posCloud);
-    if (r < rBot || r > rBot + effThick || covUv.x < 0.0 || covUv.x > 1.0 || covUv.y < 0.0 || covUv.y > 1.0) {
+    if (covUv.x < 0.0 || covUv.x > 1.0 || covUv.y < 0.0 || covUv.y > 1.0) {
         return 0.0;
     }
 
@@ -569,34 +661,42 @@ float evalAltocumulusBaseDensity(
 
     float nCov = textureLod(noise2D, pXZ * 0.000005 + 0.01, 0.0).r;
     vec2 nAR = textureLod(noise2D, cloudRot2D(pXZ, 0.6, 0.8) * 0.0000475 + 0.30, 0.0).ar; // exact M=4e6 wrap (114, 152)
-    float nDet = textureLod(noise2D, cloudRot2D(pXZ, -0.8, 0.6) * 0.000100 + 0.60, 0.0).a; // exact M=4e6 wrap (-320, 240)
+
+    float sb = clamp(l1Params.z, 0.0, 1.0);
 
     // Altocumulus
-    float dAc = mix(l1Params.x, l1Params.y, cloudDampen(nCov));
-    float oneMinusD = 1.0 - dAc;
-    dAc = cloudLinearStep(oneMinusD * oneMinusD, 1.0, nAR.x);
-    float oneMinusDet = 1.0 - nDet;
-    dAc -= 1.9 * (oneMinusDet * oneMinusDet) * cloudDampen(clamp(1.0 - dAc, 0.0, 1.0));
-    dAc -= smoothstep(0.2, 1.0, altFrac) * 0.6;
-    dAc *= smoothstep(0.0, 0.2, altFrac);
+    float dAc = 0.0;
+    if (sb < 0.999) {
+        float nDet = textureLod(noise2D, cloudRot2D(pXZ, -0.8, 0.6) * 0.000100 + 0.60, 0.0).a; // exact M=4e6 wrap (-320, 240)
+        dAc = mix(l1Params.x, l1Params.y, cloudDampen(nCov));
+        float oneMinusD = 1.0 - dAc;
+        dAc = cloudLinearStep(oneMinusD * oneMinusD, 1.0, nAR.x);
+        float oneMinusDet = 1.0 - nDet;
+        dAc -= 1.9 * (oneMinusDet * oneMinusDet) * cloudDampen(clamp(1.0 - dAc, 0.0, 1.0));
+        dAc -= smoothstep(0.2, 1.0, altFrac) * 0.6;
+        dAc *= smoothstep(0.0, 0.2, altFrac);
+    }
 
     // Altostratus
-    float dAs = cloudCubicSmooth(cloudLinearStep(
-        0.9 - l1Params.x,
-        1.0,
-        2.0 * nCov * l1Params.y
-    ));
-    dAs = 0.5 * dAs + dAs * cloudLinearStep(0.3, 0.6, nAR.x);
-    dAs = 0.5 * dAs + dAs * cloudLinearStep(0.3, 0.7, nAR.y);
-    dAs = dAs / (dAs + 1.0);
-    dAs *= cloudDampen(
-        clamp(2.0 * altFrac, 0.0, 1.0)
-        * cloudLinearStep(0.0, 0.1, altFrac)
-        * cloudLinearStep(0.0, 0.6, 1.0 - altFrac)
-    );
-    dAs = clamp(dAs, 0.0, 1.0);
+    float dAs = 0.0;
+    if (sb > 0.001) {
+        dAs = cloudCubicSmooth(cloudLinearStep(
+            0.9 - l1Params.x,
+            1.0,
+            2.0 * nCov * l1Params.y
+        ));
+        dAs = 0.5 * dAs + dAs * cloudLinearStep(0.3, 0.6, nAR.x);
+        dAs = 0.5 * dAs + dAs * cloudLinearStep(0.3, 0.7, nAR.y);
+        dAs = dAs / (dAs + 1.0);
+        dAs *= cloudDampen(
+            clamp(2.0 * altFrac, 0.0, 1.0)
+            * cloudLinearStep(0.0, 0.1, altFrac)
+            * cloudLinearStep(0.0, 0.6, 1.0 - altFrac)
+        );
+        dAs = clamp(dAs, 0.0, 1.0);
+    }
 
-    return mix(dAc, dAs, clamp(l1Params.z, 0.0, 1.0));
+    return mix(dAc, dAs, sb);
 }
 
 float evalAltocumulusDensitySimple(
@@ -663,6 +763,59 @@ float evalAltocumulusDensity(
     return sanitizeFloatMax(density, 1.0);
 }
 
+// Zero-3D-Worley congestus density for far optical-depth & sky shadow taps (preserves tower & anvil profile).
+float evalCongestusDensitySimple(
+    vec3 posCloud,
+    vec2 camCloudXZ,
+    vec2 advectCongXZ,
+    vec2 windCongXZ,
+    float congBlend,
+    float rBot,
+    float thick,
+    sampler2D noise2D
+) {
+    float r = length(posCloud);
+    float rTop = rBot + thick;
+    if (r < rBot || r > rTop) {
+        return 0.0;
+    }
+
+    float altFrac = (r - rBot) / max(thick, 1.0);
+    float distFrac = cloudLinearStep(30000.0, 50000.0, length(posCloud.xz));
+
+    vec2 baseXZ = posCloud.xz + camCloudXZ + advectCongXZ + windCongXZ * (50.0 * altFrac * altFrac);
+    float noise = textureLod(noise2D, baseXZ * 0.000003, 0.0).a;
+
+    float cb = clamp(congBlend, 0.0, 1.0);
+    float cov = cloudLinearStep(0.75 - 0.15 * cb, 1.0, sqrt(max(noise, 0.0)));
+    float density = 1.5 * cov * cov;
+
+    float eggCarve = cloudLinearStep(0.3, 1.0, altFrac);
+    density -= (eggCarve * eggCarve) * clamp(1.0 - 0.2 * cb, 0.0, 1.0);
+    density *= smoothstep(0.0, 0.1, altFrac);
+    density *= smoothstep(0.0, 0.1, 1.0 - altFrac);
+    density *= 4.0 * distFrac * (1.0 - distFrac);
+    density *= cloudLinearStep(0.0, 0.3, cb);
+    if (density <= 1e-4) {
+        return 0.0;
+    }
+
+    const float w0 = 0.5;
+    const float w1 = 0.5;
+    float detailFade = 0.20 * smoothstep(0.85, 1.0, 1.0 - altFrac)
+                     - 0.35 * smoothstep(0.05, 0.50, altFrac) + 0.80;
+    float invD = clamp(1.0 - density, 0.0, 1.0);
+    density -= 7.0 * (invD * invD) * (w0 * w0 * w0) * (altFrac * altFrac);
+    density -= 0.2 * (w1 * w1) * cloudDampen(invD)
+             * cloudDampen(cloudDampen(clamp(detailFade + 0.5 * altFrac * altFrac, 0.0, 1.0)));
+
+    density = max(density, 0.0);
+    density = cloudLift(clamp(density, 0.0, 1.0), mix(2.0, 10.0, altFrac));
+    float botRamp = cloudLinearStep(0.0, 0.5, altFrac);
+    density *= botRamp * botRamp;
+    return sanitizeFloatMax(density, 1.0);
+}
+
 float evalCongestusDensity(
     vec3 posCloud,
     vec2 camCloudXZ,
@@ -719,6 +872,52 @@ float evalCongestusDensity(
     return sanitizeFloatMax(density, 1.0);
 }
 
+// Curl-free cirrus/cirrocumulus density for optical-depth marches & soft BSM .b shadows.
+float evalCirrusDensitySimple(
+    vec2 posXZ,
+    float altFrac,
+    vec2 camCloudXZ,
+    vec2 advectL2XZ,
+    vec2 windL2XZ,
+    float cirrusAmount,
+    float ccAmount,
+    float dayFactor,
+    sampler2D noise2D
+) {
+    vec2 coord = posXZ + camCloudXZ + advectL2XZ;
+    float heightShaping = 1.0 - abs(1.0 - 2.0 * clamp(altFrac, 0.0, 1.0));
+
+    float dCi = 0.0;
+    if (cirrusAmount > 1e-4) {
+        dCi = 0.7 * textureLod(noise2D, 0.000001 * coord, 0.0).r
+            + 0.3 * textureLod(noise2D, 0.000008 * coord, 0.0).r;
+        dCi = cloudLinearStep(0.7 - cirrusAmount, 1.0, dCi);
+        if (dCi > 0.0) {
+            // Calibrated for mean 4-octave detail erosion: 0.5 * 0.20 * (1 + 0.6 + 0.36 + 0.216) ~= 0.2176
+            float cPos = max(dCi - 0.2176, 0.0);
+            dCi = mix(1.0, 0.75, clamp(dayFactor, 0.0, 1.0)) * (cPos * cPos * cPos) * (heightShaping * heightShaping);
+        }
+    }
+
+    float dCc = 0.0;
+    if (ccAmount > 1e-4) {
+        float ccCov = textureLod(noise2D, 0.0000025 * coord + 0.25, 0.0).a;
+        ccCov = 5.0 * cloudLinearStep(0.25, 0.90, ccAmount * ccCov);
+        if (ccCov > 0.0) {
+            dCc = cloudDampen(textureLod(noise2D, 0.000025 * coord, 0.0).a);
+            dCc = cloudLinearStep(1.0 - ccCov, 1.0, dCc);
+            if (dCc > 0.0) {
+                // Calibrated for mean 3-octave g^2 erosion: 0.25 * (1.0 + 0.5 + 0.1) = 0.40
+                dCc = max(dCc - 0.40, 0.0);
+                float d2 = dCc * dCc;
+                dCc = 0.25 * (d2 * d2) * heightShaping;
+            }
+        }
+    }
+
+    return sanitizeFloatMax(dCi + dCc, 2.0);
+}
+
 float evalCirrusDensity(
     vec2 posXZ,
     float altFrac,
@@ -746,20 +945,22 @@ float evalCirrusDensity(
             + 0.3 * textureLod(noise2D, 0.000008 * coord + 0.008 * curl, 0.0).r;
         dCi = cloudLinearStep(0.7 - cirrusAmount, 1.0, dCi);
 
-        vec2 detailCoord = coord;
-        float detailAmp = 0.20;
-        float detailFreq = 0.00002;
-        float curlStr = 0.10;
-        for (int i = 0; i < 4; ++i) {
-            float detail = textureLod(noise2D, detailCoord * detailFreq + curl * curlStr, 0.0).r;
-            dCi -= detail * detailAmp;
-            detailAmp *= 0.6;
-            detailFreq *= 2.0;
-            curlStr *= 4.0;
-            detailCoord += 0.3 * advectL2XZ;
+        if (dCi > 0.0) {
+            vec2 detailCoord = coord;
+            float detailAmp = 0.20;
+            float detailFreq = 0.00002;
+            float curlStr = 0.10;
+            for (int i = 0; i < 4; ++i) {
+                float detail = textureLod(noise2D, detailCoord * detailFreq + curl * curlStr, 0.0).r;
+                dCi -= detail * detailAmp;
+                detailAmp *= 0.6;
+                detailFreq *= 2.0;
+                curlStr *= 4.0;
+                detailCoord += 0.3 * advectL2XZ;
+            }
+            float cPos = max(dCi, 0.0);
+            dCi = mix(1.0, 0.75, clamp(dayFactor, 0.0, 1.0)) * (cPos * cPos * cPos) * (heightShaping * heightShaping);
         }
-        float cPos = max(dCi, 0.0);
-        dCi = mix(1.0, 0.75, clamp(dayFactor, 0.0, 1.0)) * (cPos * cPos * cPos) * (heightShaping * heightShaping);
     }
 
     // Cirrocumulus ripples
@@ -768,18 +969,22 @@ float evalCirrusDensity(
         float ccCov = textureLod(noise2D, 0.0000025 * coord + 0.25, 0.0).a; // exact M=4e6 wrap (10)
         ccCov = 5.0 * cloudLinearStep(0.25, 0.90, ccAmount * ccCov);
 
-        dCc = cloudDampen(textureLod(noise2D, 0.000025 * coord + 0.033 * curl, 0.0).a);
-        dCc = cloudLinearStep(1.0 - ccCov, 1.0, dCc);
+        if (ccCov > 0.0) {
+            dCc = cloudDampen(textureLod(noise2D, 0.000025 * coord + 0.033 * curl, 0.0).a);
+            dCc = cloudLinearStep(1.0 - ccCov, 1.0, dCc);
 
-        vec2 curlCc = cloudCurl2D(0.001 * coord, 4000);
-        float g0 = textureLod(noise2D, coord * 0.00005 + 0.003 * curlCc, 0.0).g;
-        float g1 = textureLod(noise2D, coord * 0.00020 + 0.007 * curlCc, 0.0).g;
-        float g2 = textureLod(noise2D, coord * 0.00080 + 0.030 * curlCc, 0.0).g;
-        dCc -= g0 * g0 * 1.0 + g1 * g1 * 0.5 + g2 * g2 * 0.1;
+            if (dCc > 0.0) {
+                vec2 curlCc = cloudCurl2D(0.001 * coord, 4000);
+                float g0 = textureLod(noise2D, coord * 0.00005 + 0.003 * curlCc, 0.0).g;
+                float g1 = textureLod(noise2D, coord * 0.00020 + 0.007 * curlCc, 0.0).g;
+                float g2 = textureLod(noise2D, coord * 0.00080 + 0.030 * curlCc, 0.0).g;
+                dCc -= g0 * g0 * 1.0 + g1 * g1 * 0.5 + g2 * g2 * 0.1;
 
-        dCc = max(dCc, 0.0);
-        float d2 = dCc * dCc;
-        dCc = 0.25 * (d2 * d2) * heightShaping;
+                dCc = max(dCc, 0.0);
+                float d2 = dCc * dCc;
+                dCc = 0.25 * (d2 * d2) * heightShaping;
+            }
+        }
     }
 
     return sanitizeFloatMax(dCi + dCc, 2.0);

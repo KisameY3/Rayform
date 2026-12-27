@@ -136,7 +136,7 @@ float evalVoxelSunFallback(vec3 camRelPos, vec3 sunDir, float eyeSkyLight) {
     return evalUnblockedSunFallback(worldY, eyeSkyLight);
 }
 
-float evalFarShadowSingleTap(vec3 camRelPos, vec3 sunDir, float eyeSkyLight) {
+float evalFarFallback(vec3 camRelPos, vec3 sunDir, float eyeSkyLight) {
 #if defined(HYBRID_USE_RT) && HYBRID_USE_RT
     if ((uint(params.tlasCamOffset.w + 0.5) & RT_FLAG_ACTIVE) != 0u) {
         float worldY = params.camWorldPosAndTime.y + camRelPos.y;
@@ -149,23 +149,36 @@ float evalFarShadowSingleTap(vec3 camRelPos, vec3 sunDir, float eyeSkyLight) {
             RT_MASK_SOLID | RT_MASK_LEAVES | RT_MASK_ENTITY) ? 0.0 : fallback;
     }
 #endif
-    if (params.farShadowCamOffset.w < 0.5) {
-        return evalVoxelSunFallback(camRelPos, sunDir, eyeSkyLight);
+    return evalVoxelSunFallback(camRelPos, sunDir, eyeSkyLight);
+}
+
+float evalFarShadowSingleTap(vec3 camRelPos, vec3 sunDir, float eyeSkyLight) {
+    bool allowFarMap = (params.farShadowCamOffset.w >= 0.5);
+#if defined(HYBRID_USE_RT) && HYBRID_USE_RT
+    if ((uint(params.tlasCamOffset.w + 0.5) & RT_FLAG_FULL_SUN) != 0u) {
+        allowFarMap = false;
+    }
+#endif
+    if (!allowFarMap) {
+        return evalFarFallback(camRelPos, sunDir, eyeSkyLight);
     }
     vec4 sc = params.shadowVP_far * vec4(camRelPos + params.farShadowCamOffset.xyz, 1.0);
     vec3 ndc = sc.xyz / sc.w;
     float edgeDist = max(abs(ndc.x), abs(ndc.y));
     if (edgeDist >= 1.0 || ndc.z <= 0.0 || ndc.z >= 1.0) {
-        return evalVoxelSunFallback(camRelPos, sunDir, eyeSkyLight);
+        return evalFarFallback(camRelPos, sunDir, eyeSkyLight);
     }
     vec2 suv = vec2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+    if (any(lessThan(suv, vec2(0.002))) || any(greaterThan(suv, vec2(0.998)))) {
+        return evalFarFallback(camRelPos, sunDir, eyeSkyLight);
+    }
     float mapZ = texture(shadowMapFar, suv).r;
     if (mapZ >= 0.99999) {
-        return evalVoxelSunFallback(camRelPos, sunDir, eyeSkyLight);
+        return evalFarFallback(camRelPos, sunDir, eyeSkyLight);
     }
     float vis = ((ndc.z - 0.00055) <= mapZ) ? 1.0 : 0.0;
     float borderBlend = smoothstep(0.88, 1.0, max(edgeDist, ndc.z));
-    float fallback = (borderBlend > 0.001) ? evalVoxelSunFallback(camRelPos, sunDir, eyeSkyLight) : 0.0;
+    float fallback = (borderBlend > 0.001) ? evalFarFallback(camRelPos, sunDir, eyeSkyLight) : 0.0;
     return mix(vis, fallback, borderBlend);
 }
 
@@ -207,24 +220,195 @@ float evalShadowSingleTap(vec3 camRelPos, vec3 sunDir, float eyeSkyLight) {
     return mix(vis, fallback, borderBlend);
 }
 
+float evalCapsuleDirectionalShadowMasked(vec3 camRelPos, vec3 lightDir, float tanHalfAngle, uint capMask) {
+    if (capMask == 0u || dot(camRelPos, camRelPos) > 576.0) {
+        return 1.0;
+    }
+    float vis = 1.0;
+    uint mask = capMask;
+    while (mask != 0u) {
+        uint i = uint(findLSB(mask));
+        mask &= mask - 1u;
+        EntityCapsule cap = entityCapsules.capsules[i];
+        vec3 p0 = cap.p0AndRadius.xyz;
+        vec3 p1 = cap.p1AndStrength.xyz;
+        float r = cap.p0AndRadius.w;
+        vec3 ab = p1 - p0;
+        vec3 ao = camRelPos - p0;
+        float ab2 = dot(ab, ab);
+        float dAb = dot(lightDir, ab);
+        float dAo = dot(lightDir, ao);
+        float abAo = dot(ab, ao);
+        float denom = ab2 - dAb * dAb;
+        float s;
+        if (ab2 <= 1e-6) {
+            s = 0.0;
+        } else if (denom <= 1e-4) {
+            s = (dAb >= 0.0) ? 1.0 : 0.0;
+        } else {
+            s = clamp((abAo - dAb * dAo) / denom, 0.0, 1.0);
+        }
+        vec3 C = p0 + ab * s;
+        vec3 oc = C - camRelPos;
+        float t = dot(oc, lightDir);
+        if (t <= 0.15) {
+            continue;
+        }
+        vec3 perp = oc - lightDir * t;
+        float distToRay = length(perp);
+        float coneR = t * tanHalfAngle;
+        float shadowTerm = smoothstep(-r, r, distToRay - coneR);
+        float capVis = mix(1.0, shadowTerm, cap.p1AndStrength.w);
+        vis *= capVis;
+        if (vis <= 0.25) {
+            return 0.25;
+        }
+    }
+    return max(vis, 0.25);
+}
+
 shared vec3 sRayDir[8][8];
+shared float sMsPhase[64];
+shared vec3 sViewEnv[64];
+shared float sSunAureoleW[64];
+shared vec3 sMidEnv;
 shared float sCamUwSky;
+shared uint sTileCapMask;
 
 void main() {
     ivec3 fCoord = ivec3(gl_GlobalInvocationID.xyz);
     ivec3 fSize = params.froxelSize.xyz;
     uvec3 lid = gl_LocalInvocationID;
+    uint rayIdx = lid.y * 8u + lid.x;
+
+    int envFlags = params.voxelOriginMod.w;
+    int dimMode = envFlags & 0xF;
+    int fogMode = (envFlags >> 4) & 0xF;
+    float isUnderwater = params.fogParams.w;
+    bool isOwClear = (fogMode != 1 && fogMode != 2 && fogMode != 3 && fogMode != 4 && fogMode != 5
+            && isUnderwater <= 0.5 && dimMode != 1 && dimMode != 2);
+
+    vec3 shadowDir = vec3(0.0, 1.0, 0.0);
+    float visSunElev = 0.0;
+    vec3 visSunDir = vec3(0.0, 1.0, 0.0);
+    vec3 visActiveDir = vec3(0.0, 1.0, 0.0);
+    float activeElev = 0.0;
+    if (isOwClear) {
+        shadowDir = normalize(params.sunDirAndElev.xyz);
+        visSunElev = atmo.visualSunDirAndElev.w;
+        vec3 visSunRaw = atmo.visualSunDirAndElev.xyz;
+        visSunDir = (length(visSunRaw) > 1e-5) ? normalize(visSunRaw) : shadowDir;
+        vec3 visMoonRaw = atmo.visualMoonDirAndPhase.xyz;
+        vec3 visMoonDir = (length(visMoonRaw) > 1e-5) ? normalize(visMoonRaw) : shadowDir;
+        visActiveDir = (visSunElev < -0.02) ? visMoonDir : visSunDir;
+        activeElev = (visSunElev < -0.02) ? visMoonDir.y : visSunElev;
+    }
+
     if (lid.z == 0u) {
         vec2 uv = (vec2(fCoord.xy) + 0.5) / vec2(fSize.xy);
-        sRayDir[lid.y][lid.x] = ((params.voxelOriginMod.w & 0xF) == 0 && atmo.atmoFlagsAndFrame.w > 0)
+        vec3 rDir = (dimMode == 0 && atmo.atmoFlagsAndFrame.w > 0)
                 ? reconstructSkyRay(atmo.invCurrUnjitteredVP, uv)
                 : reconstructSkyRay(params.invCurrMVP, uv);
+        sRayDir[lid.y][lid.x] = rDir;
+
+        if (isOwClear) {
+            // When visual light elevation is below the shadow clamp (0.14), blend Mie phase toward
+            // shadowDir so forward-scattering stays aligned with actual shadowed rays instead of bleeding through trees.
+            float sunShadowAlign = smoothstep(0.02, 0.14, activeElev);
+            vec3 alignedLightRaw = mix(shadowDir, visActiveDir, sunShadowAlign);
+            vec3 scatterLightDir = (length(alignedLightRaw) > 1e-4) ? normalize(alignedLightRaw) : shadowDir;
+            float cosRay = dot(rDir, scatterLightDir);
+
+            // 4-octave multi-scattering phase (dual-lobe HG + isotropic cascade), soft cap at 6.5
+            float msPhase = 0.0;
+            float scatterAmt = 1.0;
+            float aniso = 1.0;
+            for (int o = 0; o < 4; ++o) {
+                float p = 0.70 * phaseHG(cosRay, 0.65 * aniso) + 0.30 * phaseHG(cosRay, -0.20 * aniso);
+                msPhase += scatterAmt * p;
+                scatterAmt *= 0.50;
+                aniso *= 0.70;
+            }
+            sMsPhase[rayIdx] = min(msPhase * 12.56637, 6.5);
+
+            if (atmo.atmoFlagsAndFrame.w > 0) {
+                vec3 viewEnvDir = normalize(vec3(rDir.x, max(rDir.y, 0.12), rDir.z));
+                sViewEnv[rayIdx] = sanitizeRgb(textureLod(skyCloudEnvLUT, atmoOctEncodeHemi(viewEnvDir), 0.0).rgb, 16.0);
+                float sunCos = max(dot(rDir, visActiveDir), dot(viewEnvDir, visActiveDir));
+                sSunAureoleW[rayIdx] = 0.70 * (1.0 - smoothstep(0.45, 0.92, sunCos));
+            }
+        }
+
         if (lid.x == 0u && lid.y == 0u) {
             float camEyeSky = clamp(params.blockFogParams.w, 0.0, 1.0);
-            sCamUwSky = ((params.fogParams.w > 0.5 || ((params.voxelOriginMod.w >> 4) & 0xF) == 1) && (params.voxelOriginMod.w & 0xF) == 0)
+            sCamUwSky = ((isUnderwater > 0.5 || fogMode == 1) && dimMode == 0)
                     ? evalCeilingSkyFactor(vec3(0.0), camEyeSky, params.camWorldPosAndTime.y, false)
                     : camEyeSky;
+            if (isOwClear && atmo.atmoFlagsAndFrame.w > 0) {
+                vec3 antiSunDir = normalize(vec3(-visSunDir.x * 0.70, 0.40, -visSunDir.z * 0.70));
+                sMidEnv = sanitizeRgb(textureLod(skyCloudEnvLUT, atmoOctEncodeHemi(antiSunDir), 0.0).rgb, 16.0);
+            }
         }
+    } else if (lid.z == 1u && lid.x == 0u && lid.y == 0u) {
+        // Pre-cull up to 32 entity occlusion capsules per 8x8x4 workgroup in parallel with lid.z == 0
+        // (zero extra barrier; swept shadow-volume test against the tile's active [wgDistMin, 24m] sphere).
+        uint capCnt = isOwClear ? min(entityCapsules.meta.x, 32u) : 0u;
+        uint tileCapMask = 0u;
+        if (capCnt > 0u) {
+            float nearD0 = params.cameraDeltaAndNear.w;
+            float farD0 = params.fogParams.x;
+            float invFz = 1.0 / float(max(fSize.z, 1));
+            float tMinWg = (float(gl_WorkGroupID.z * 4u) + 0.25) * invFz;
+            float wgDistMin = nearD0 + (farD0 - nearD0) * (tMinWg * tMinWg);
+            if (wgDistMin < 24.0) {
+                float tMaxWg = (float(min(gl_WorkGroupID.z * 4u + 3u, uint(max(fSize.z - 1, 0)))) + 0.75) * invFz;
+                float wgDistMax = min(nearD0 + (farD0 - nearD0) * (tMaxWg * tMaxWg), 24.0);
+                vec2 invFxy = 1.0 / vec2(max(fSize.xy, ivec2(1)));
+                vec2 tileBase = vec2(gl_WorkGroupID.xy * 8u);
+                vec2 tileHi = min(tileBase + vec2(7.0), vec2(max(fSize.xy - 1, ivec2(0))));
+                mat4 rayInvVP = (dimMode == 0 && atmo.atmoFlagsAndFrame.w > 0)
+                        ? atmo.invCurrUnjitteredVP
+                        : params.invCurrMVP;
+                vec3 r00 = reconstructSkyRay(rayInvVP, (tileBase + 0.5) * invFxy);
+                vec3 r10 = reconstructSkyRay(rayInvVP, (vec2(tileHi.x, tileBase.y) + 0.5) * invFxy);
+                vec3 r01 = reconstructSkyRay(rayInvVP, (vec2(tileBase.x, tileHi.y) + 0.5) * invFxy);
+                vec3 r11 = reconstructSkyRay(rayInvVP, (tileHi + 0.5) * invFxy);
+                vec3 rCenter = normalize(r00 + r10 + r01 + r11);
+                float minCos = min(min(dot(rCenter, r00), dot(rCenter, r10)), min(dot(rCenter, r01), dot(rCenter, r11)));
+                float midDist = 0.5 * (wgDistMin + wgDistMax);
+                vec3 tileCenter = rCenter * midDist;
+                float rSqHi = wgDistMax * wgDistMax + midDist * midDist - 2.0 * wgDistMax * midDist * minCos;
+                float rSqLo = wgDistMin * wgDistMin + midDist * midDist - 2.0 * wgDistMin * midDist * minCos;
+                float tileRadius = sqrt(max(max(rSqHi, rSqLo), 0.0)) + 0.25;
+
+                for (uint i = 0u; i < capCnt; ++i) {
+                    EntityCapsule cap = entityCapsules.capsules[i];
+                    if (cap.p1AndStrength.w <= 0.0) {
+                        continue;
+                    }
+                    vec3 p0 = cap.p0AndRadius.xyz;
+                    vec3 p1 = cap.p1AndStrength.xyz;
+                    vec3 capCenter = 0.5 * (p0 + p1);
+                    if (dot(capCenter, capCenter) > 2304.0) {
+                        continue;
+                    }
+                    float halfLen = 0.5 * length(p1 - p0);
+                    float capSphereR = halfLen + cap.p0AndRadius.w;
+                    vec3 oc = capCenter - tileCenter;
+                    float tCenter = dot(oc, shadowDir);
+                    float tUpper = tCenter + tileRadius + halfLen;
+                    if (tUpper <= 0.15) {
+                        continue;
+                    }
+                    vec3 perp = oc - shadowDir * tCenter;
+                    float maxDist = tileRadius + capSphereR + max(tUpper, 0.0) * 0.06;
+                    if (dot(perp, perp) <= maxDist * maxDist) {
+                        tileCapMask |= (1u << i);
+                    }
+                }
+            }
+        }
+        sTileCapMask = tileCapMask;
     }
     barrier();
 
@@ -242,12 +426,8 @@ void main() {
     float t = (float(fCoord.z) + 0.25 + 0.5 * jitterZ) / float(fSize.z);
     float dist = nearD + (farD - nearD) * (t * t);
 
-    int envFlags = params.voxelOriginMod.w;
-    int dimMode = envFlags & 0xF;
-    int fogMode = (envFlags >> 4) & 0xF;
     float nightVision = clamp(params.envFogColorAndStrength.w, 0.0, 1.0);
     vec3 envFogLin = pow(clamp(params.envFogColorAndStrength.rgb, vec3(0.0), vec3(1.0)), vec3(2.2));
-    float isUnderwater = params.fogParams.w;
     vec3 camRelPos = rayDir * dist;
     float worldY = params.camWorldPosAndTime.y + camRelPos.y;
 
@@ -330,47 +510,33 @@ void main() {
     } else {
         // Overworld: Photon-inspired 2-component vertical profile (Rayleigh haze + patchy ground Mie mist)
         // with unclamped visual sun/moon phase alignment and 4-octave multi-scattering.
-        vec3 shadowDir = normalize(params.sunDirAndElev.xyz);
         float eyeSkyLight = clamp(params.blockFogParams.w, 0.0, 1.0);
-        float sunVis = evalShadowSingleTap(camRelPos, shadowDir, eyeSkyLight);
+        // Lossless early-out for dead underground/cave froxels: mistAltGate==0 below Y=38 and
+        // skyOpen==0 when eyeSkyLight<0.08 && worldY<110, forcing currVal==0 (and clampedPrev==0).
+        if (worldY <= 38.0 || (eyeSkyLight < 0.08 && worldY < 110.0)) {
+            imageStore(outFroxelRaw, fCoord, vec4(0.0));
+            return;
+        }
+
+        // Above Overworld build height (Y > 320): no terrain/ceiling can occlude an upward sun/sky ray.
+        float sunVis = (worldY > 320.0 && shadowDir.y > 0.0)
+                ? ((params.sunColorAndIntensity.w > 0.001) ? 1.0 : 0.0)
+                : evalShadowSingleTap(camRelPos, shadowDir, eyeSkyLight);
+        float geomSunVis = sunVis;
         if (sunVis > 0.001 && atmo.cloudShadowBounds.w > 0.5) {
             float bsmHeightFade = 1.0 - smoothstep(260.0, 420.0, worldY);
             float bsmT = sampleBeerShadowMap(beerShadowMap, atmo.cloudShadowVP, camRelPos, atmo.cloudShadowBounds);
             sunVis *= mix(1.0, bsmT, bsmHeightFade);
         }
-        if (dist < 24.0 && sunVis > 0.01 && entityCapsules.meta.x > 0u) {
-            sunVis *= evalCapsuleDirectionalShadow(camRelPos, shadowDir, 0.06);
+        if (dist < 24.0 && sunVis > 0.01 && sTileCapMask != 0u) {
+            sunVis *= evalCapsuleDirectionalShadowMasked(camRelPos, shadowDir, 0.06, sTileCapMask);
         }
 
-        float visSunElev = atmo.visualSunDirAndElev.w;
-        vec3 visSunRaw = atmo.visualSunDirAndElev.xyz;
-        vec3 visSunDir = (length(visSunRaw) > 1e-5) ? normalize(visSunRaw) : shadowDir;
-        vec3 visMoonRaw = atmo.visualMoonDirAndPhase.xyz;
-        vec3 visMoonDir = (length(visMoonRaw) > 1e-5) ? normalize(visMoonRaw) : shadowDir;
-        vec3 visActiveDir = (visSunElev < -0.02) ? visMoonDir : visSunDir;
-        float activeElev = (visSunElev < -0.02) ? visMoonDir.y : visSunElev;
-        // When visual light elevation is below the shadow clamp (0.14), blend Mie phase toward
-        // shadowDir so forward-scattering stays aligned with actual shadowed rays instead of bleeding through trees.
-        float sunShadowAlign = smoothstep(0.02, 0.14, activeElev);
-        vec3 alignedLightRaw = mix(shadowDir, visActiveDir, sunShadowAlign);
-        vec3 scatterLightDir = (length(alignedLightRaw) > 1e-4) ? normalize(alignedLightRaw) : shadowDir;
-        float cosRay = dot(rayDir, scatterLightDir);
-
-        // 4-octave multi-scattering phase (dual-lobe HG + isotropic cascade), soft cap at 10.0
-        float msPhase = 0.0;
-        float scatterAmt = 1.0;
-        float aniso = 1.0;
-        for (int o = 0; o < 4; ++o) {
-            float p = 0.70 * phaseHG(cosRay, 0.65 * aniso) + 0.30 * phaseHG(cosRay, -0.20 * aniso);
-            msPhase += scatterAmt * p;
-            scatterAmt *= 0.50;
-            aniso *= 0.70;
-        }
-        msPhase = min(msPhase * 12.56637, 6.5);
+        float msPhase = sMsPhase[rayIdx];
 
         float dayFactor = clamp((params.sunDirAndElev.w + 0.08) * 2.5, 0.0, 1.0);
         float heightMask = exp(-max(worldY - 62.0, 0.0) * 0.045);
-        float skyOpen = (sunVis > 0.5 && eyeSkyLight > 0.5 && worldY > 64.0)
+        float skyOpen = (worldY > 320.0 || (geomSunVis > 0.5 && eyeSkyLight > 0.5 && worldY > 64.0))
                 ? 1.0
                 : evalCeilingSkyFactor(camRelPos, eyeSkyLight, worldY, true);
         if (eyeSkyLight < 0.15) {
@@ -408,15 +574,11 @@ void main() {
         float eveningGlow = 0.35 * exp(-220.0 * (visSunElev + 0.015) * (visSunElev + 0.015));
         vec3 baseAmbFog = mix(vec3(0.015, 0.025, 0.06), vec3(0.22, 0.34, 0.54), dayFactor);
         if (atmo.atmoFlagsAndFrame.w > 0) {
-            vec3 viewEnvDir = normalize(vec3(rayDir.x, max(rayDir.y, 0.12), rayDir.z));
-            vec3 antiSunDir = normalize(vec3(-visSunDir.x * 0.70, 0.40, -visSunDir.z * 0.70));
-            vec3 viewEnv = sanitizeRgb(textureLod(skyCloudEnvLUT, atmoOctEncodeHemi(viewEnvDir), 0.0).rgb, 16.0);
-            vec3 midEnv = sanitizeRgb(textureLod(skyCloudEnvLUT, atmoOctEncodeHemi(antiSunDir), 0.0).rgb, 16.0);
+            vec3 viewEnv = sViewEnv[rayIdx];
+            vec3 midEnv = sMidEnv;
             // Suppress unshadowed solar/lunar aureole and vertical column stretch in ambient fog.
-            float sunCos = max(dot(rayDir, visActiveDir), dot(viewEnvDir, visActiveDir));
-            float sunAureoleMask = 1.0 - smoothstep(0.45, 0.92, sunCos);
             vec3 cappedViewEnv = min(viewEnv, midEnv * 1.35 + vec3(0.06));
-            vec3 skyMatchedEnv = mix(midEnv, cappedViewEnv, 0.70 * sunAureoleMask);
+            vec3 skyMatchedEnv = mix(midEnv, cappedViewEnv, sSunAureoleW[rayIdx]);
             baseAmbFog = mix(baseAmbFog, skyMatchedEnv * 0.85, 0.94);
         }
         ambientFog = baseAmbFog * (0.76 + 0.08 * heightMask) * skyOpen;

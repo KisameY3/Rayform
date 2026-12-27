@@ -383,13 +383,46 @@ public class VulkanImage {
     public static void batchTransitionCompute(MemoryStack stack, VkCommandBuffer cmd,
                                               VulkanImage[] readImages, VulkanImage[] writeImages,
                                               VulkanImage[] readWriteImages, boolean readInFragment) {
+        batchTransitionCompute(stack, cmd, readImages, writeImages, readWriteImages, readInFragment, null);
+    }
+
+    /**
+     * Issues a single batched {@code vkCmdPipelineBarrier2KHR} with optional extra
+     * {@code VkMemoryBarrier2KHR} entries (e.g. an {@code AS_BUILD -> COMPUTE|FRAGMENT} barrier
+     * merged directly into the Window A pre-barrier).
+     */
+    public static void batchTransitionCompute(MemoryStack stack, VkCommandBuffer cmd,
+                                              VulkanImage[] readImages, VulkanImage[] writeImages,
+                                              VulkanImage[] readWriteImages, boolean readInFragment,
+                                              VkMemoryBarrier2KHR.Buffer extraMemoryBarriers) {
+        VkDependencyInfoKHR.Buffer depInfos = buildBatchTransitionComputeDepInfo(
+                stack, readImages, writeImages, readWriteImages, readInFragment, extraMemoryBarriers);
+        if (depInfos != null) {
+            KHRSynchronization2.vkCmdPipelineBarrier2KHR(cmd, depInfos.get(0));
+        }
+    }
+
+    /**
+     * Builds a 1-element {@code VkDependencyInfoKHR.Buffer} (usable with both
+     * {@code vkCmdPipelineBarrier2KHR} and split-barrier {@code vkCmdSetEvent2KHR} /
+     * {@code vkCmdWaitEvents2KHR}) and advances each transitioned image's tracked layout.
+     * Returns {@code null} if no image or memory barriers were populated.
+     */
+    public static VkDependencyInfoKHR.Buffer buildBatchTransitionComputeDepInfo(
+            MemoryStack stack,
+            VulkanImage[] readImages, VulkanImage[] writeImages,
+            VulkanImage[] readWriteImages, boolean readInFragment,
+            VkMemoryBarrier2KHR.Buffer extraMemoryBarriers) {
         int maxCount = (readImages != null ? readImages.length : 0)
                 + (writeImages != null ? writeImages.length : 0)
                 + (readWriteImages != null ? readWriteImages.length : 0);
-        if (maxCount == 0) {
-            return;
+        boolean hasMemBarriers = extraMemoryBarriers != null && extraMemoryBarriers.remaining() > 0;
+        if (maxCount == 0 && !hasMemBarriers) {
+            return null;
         }
-        VkImageMemoryBarrier2KHR.Buffer barriers = VkImageMemoryBarrier2KHR.calloc(maxCount, stack);
+        VkImageMemoryBarrier2KHR.Buffer barriers = maxCount > 0
+                ? VkImageMemoryBarrier2KHR.calloc(maxCount, stack)
+                : null;
         int count = 0;
 
         long readDstStage = readInFragment
@@ -448,13 +481,21 @@ public class VulkanImage {
             }
         }
 
+        if (count == 0 && !hasMemBarriers) {
+            return null;
+        }
+
+        VkDependencyInfoKHR.Buffer depInfos = VkDependencyInfoKHR.calloc(1, stack);
+        VkDependencyInfo dependencyInfo = depInfos.get(0);
+        dependencyInfo.sType(VK_STRUCTURE_TYPE_DEPENDENCY_INFO_KHR);
+        if (hasMemBarriers) {
+            dependencyInfo.pMemoryBarriers(extraMemoryBarriers);
+        }
         if (count > 0) {
             barriers.limit(count);
-            VkDependencyInfoKHR dependencyInfo = VkDependencyInfoKHR.calloc(stack);
-            dependencyInfo.sType(VK_STRUCTURE_TYPE_DEPENDENCY_INFO_KHR);
             dependencyInfo.pImageMemoryBarriers(barriers);
-            KHRSynchronization2.vkCmdPipelineBarrier2KHR(cmd, dependencyInfo);
         }
+        return depInfos;
     }
 
     /**
@@ -511,7 +552,9 @@ public class VulkanImage {
             case VK_IMAGE_LAYOUT_GENERAL ->
                     VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR | VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR;
             case VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL ->
-                    VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR;
+                    VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT_KHR
+                            | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR
+                            | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR;
             case VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL ->
                     VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR;
             case VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL ->

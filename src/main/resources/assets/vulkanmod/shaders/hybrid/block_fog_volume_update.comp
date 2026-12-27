@@ -1,11 +1,6 @@
 #version 460
 #extension GL_GOOGLE_include_directive : enable
-#if defined(HYBRID_USE_RT) && HYBRID_USE_RT
-#extension GL_EXT_ray_query : require
-layout (binding = 9) uniform accelerationStructureEXT tlas;
-#endif
 
-#include "hybrid/rt_common.glsl"
 #include "hybrid/common.glsl"
 #include "hybrid/voxel_geom.glsl"
 #include "hybrid/light_common.glsl"
@@ -37,7 +32,7 @@ layout (binding = 9) uniform accelerationStructureEXT tlas;
 // and emitters and the march terminates at scene depth), and the result is smoothly
 // compressed toward MAX_CELL_LUMINANCE with tanh (no flat clipping plateau).
 
-layout (local_size_x = 8, local_size_y = 8, local_size_z = 4) in;
+layout (local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
 
 struct EmissiveLight {
     vec4 posAndRadius;
@@ -77,7 +72,7 @@ const ivec3 VOLUME_HALF = ivec3(64, 32, 64);
 const float EMA_ALPHA = 0.25;
 const float MAX_CELL_LUMINANCE = 6.0;
 const int MAX_CANDIDATES = 4;
-const int MAX_VIS_STEPS = 48;
+const int MAX_VIS_STEPS = 64;
 // A cell is refreshed every 16 frames; allow some slack before treating history as stale.
 const int MAX_HISTORY_AGE = 26;
 
@@ -108,42 +103,47 @@ float scatterWindow(float distSq, float radius) {
     return w * w;
 }
 
-// Voxel DDA from a fog cell to the emitter, identical in spirit to the surface
-// lighting trace in direct_lighting.comp (brick skipping + sub-voxel AABB tests).
-vec3 traceVoxelVisibility(vec3 startCamRel, vec3 lightPosCamRel) {
-    ivec3 originMod = params.voxelOriginMod.xyz;
-    vec3 p = startCamRel + params.voxelCamOffset.xyz;
-    if (all(greaterThanEqual(p, vec3(0.0))) && all(lessThan(p, vec3(128.0)))) {
-        ivec3 startVoxel = ivec3(floor(p));
-        uint startOcc = texelFetch(voxelOccupancy, (startVoxel + originMod) & 127, 0).r;
-        if (startOcc != 0u) {
-            uint startType = startOcc >> 28u;
-            if (startType == 1u || startType == 4u) {
-                return vec3(0.0);
-            } else if (startType == 5u) {
-                vec3 aabbMin = vec3(
-                    float(startOcc & 0xFu),
-                    float((startOcc >> 4u) & 0xFu),
-                    float((startOcc >> 8u) & 0xFu)
-                ) * (1.0 / 16.0);
-                vec3 aabbMax = vec3(
-                    float(((startOcc >> 12u) & 0xFu) + 1u),
-                    float(((startOcc >> 16u) & 0xFu) + 1u),
-                    float(((startOcc >> 20u) & 0xFu) + 1u)
-                ) * (1.0 / 16.0);
-                vec3 localP = p - vec3(startVoxel);
-                if (all(greaterThanEqual(localP, aabbMin)) && all(lessThanEqual(localP, aabbMax))) {
-                    return vec3(0.0);
-                }
-            } else if (startType == 8u) {
-                vec3 localP = p - vec3(startVoxel);
-                ivec3 oct = ivec3(greaterThanEqual(localP, vec3(0.5)));
-                if (((startOcc >> uint(oct.x | (oct.y << 1) | (oct.z << 2))) & 1u) != 0u) {
-                    return vec3(0.0);
-                }
-            }
-        }
+bool isStartInsideSolid(vec3 startWin) {
+    if (any(lessThan(startWin, vec3(0.0))) || any(greaterThanEqual(startWin, vec3(128.0)))) {
+        return false;
     }
+    ivec3 startVoxel = ivec3(floor(startWin));
+    uint startOcc = texelFetch(voxelOccupancy, (startVoxel + params.voxelOriginMod.xyz) & 127, 0).r;
+    if (startOcc == 0u) {
+        return false;
+    }
+    uint startType = startOcc >> 28u;
+    if (startType == 1u || startType == 4u) {
+        return true;
+    }
+    if (startType == 5u) {
+        vec3 aabbMin = vec3(
+            float(startOcc & 0xFu),
+            float((startOcc >> 4u) & 0xFu),
+            float((startOcc >> 8u) & 0xFu)
+        ) * (1.0 / 16.0);
+        vec3 aabbMax = vec3(
+            float(((startOcc >> 12u) & 0xFu) + 1u),
+            float(((startOcc >> 16u) & 0xFu) + 1u),
+            float(((startOcc >> 20u) & 0xFu) + 1u)
+        ) * (1.0 / 16.0);
+        vec3 localP = startWin - vec3(startVoxel);
+        return all(greaterThanEqual(localP, aabbMin)) && all(lessThanEqual(localP, aabbMax));
+    }
+    if (startType == 8u) {
+        vec3 localP = startWin - vec3(startVoxel);
+        ivec3 oct = ivec3(greaterThanEqual(localP, vec3(0.5)));
+        return ((startOcc >> uint(oct.x | (oct.y << 1) | (oct.z << 2))) & 1u) != 0u;
+    }
+    return false;
+}
+
+// Strict single-axis Amanatides-Woo Voxel DDA from a fog cell to the emitter:
+// guarantees 0% diagonal staircase seam leaks, classifies GRASS_BLOCK directly as solid,
+// intersects partial blocks (vtype 5/8) exactly, jumps empty 4x4x4 bricks cleanly,
+// and keeps RT cores free for surface rays.
+vec3 traceVoxelVisibility(vec3 startCamRel, vec3 startWin, vec3 lightPosCamRel) {
+    ivec3 originMod = params.voxelOriginMod.xyz;
 
     vec3 delta = lightPosCamRel - startCamRel;
     float totalDist = length(delta);
@@ -151,25 +151,31 @@ vec3 traceVoxelVisibility(vec3 startCamRel, vec3 lightPosCamRel) {
         return vec3(1.0);
     }
     vec3 rayDir = delta / totalDist;
-#if defined(HYBRID_USE_RT) && HYBRID_USE_RT
-    uint rtFlags = uint(params.tlasCamOffset.w + 0.5);
-    if ((rtFlags & RT_FLAG_ACTIVE) != 0u) {
-        vec3 lightPosWin = lightPosCamRel + params.voxelCamOffset.xyz;
-        float tMax = rtClipTMaxToTargetVoxel(p, rayDir, lightPosWin, totalDist - 0.05);
-        if (tMax <= 0.0005) {
-            return vec3(1.0);
-        }
-        vec3 originTlas = startCamRel + params.tlasCamOffset.xyz;
-        return rtTraceVisibilityTuring(
-            voxelOccupancy, voxelAlbedoEmit, originTlas, rayDir, 0.0005, tMax,
-            rtFlags, params.voxelCamOffset.xyz, params.tlasCamOffset.xyz, params.voxelOriginMod.xyz);
-    }
-#endif
     float targetDist = totalDist - 0.05;
     ivec3 targetVoxel = ivec3(floor(lightPosCamRel + params.voxelCamOffset.xyz));
 
+    ivec3 vCoord = ivec3(floor(startWin));
+    ivec3 stepDir = ivec3(
+        rayDir.x >= 0.0 ? 1 : -1,
+        rayDir.y >= 0.0 ? 1 : -1,
+        rayDir.z >= 0.0 ? 1 : -1
+    );
     vec3 invDir = safeInvDir(rayDir);
-    vec3 dirStep = vec3(greaterThanEqual(rayDir, vec3(0.0)));
+    vec3 nextBound = vec3(
+        rayDir.x >= 0.0 ? float(vCoord.x + 1) : float(vCoord.x),
+        rayDir.y >= 0.0 ? float(vCoord.y + 1) : float(vCoord.y),
+        rayDir.z >= 0.0 ? float(vCoord.z + 1) : float(vCoord.z)
+    );
+    vec3 tMax = vec3(
+        abs(rayDir.x) > 1e-6 ? (nextBound.x - startWin.x) * invDir.x : 1e30,
+        abs(rayDir.y) > 1e-6 ? (nextBound.y - startWin.y) * invDir.y : 1e30,
+        abs(rayDir.z) > 1e-6 ? (nextBound.z - startWin.z) * invDir.z : 1e30
+    );
+    vec3 tDelta = vec3(
+        abs(rayDir.x) > 1e-6 ? abs(invDir.x) : 1e30,
+        abs(rayDir.y) > 1e-6 ? abs(invDir.y) : 1e30,
+        abs(rayDir.z) > 1e-6 ? abs(invDir.z) : 1e30
+    );
 
     ivec3 brickOriginMod = originMod >> 2;
     ivec3 lastBrick = ivec3(-9999);
@@ -182,14 +188,13 @@ vec3 traceVoxelVisibility(vec3 startCamRel, vec3 lightPosCamRel) {
         if (t >= targetDist) {
             return transmittance;
         }
-        if (any(lessThan(p, vec3(0.0))) || any(greaterThanEqual(p, vec3(128.0)))) {
+        if (any(lessThan(vCoord, ivec3(0))) || any(greaterThanEqual(vCoord, ivec3(128)))) {
             break;
         }
-
-        ivec3 vCoord = ivec3(floor(p));
         if (vCoord == targetVoxel) {
             return transmittance;
         }
+
         ivec3 bCoord = vCoord >> 2;
         if (bCoord != lastBrick) {
             lastBrick = bCoord;
@@ -197,13 +202,67 @@ vec3 traceVoxelVisibility(vec3 startCamRel, vec3 lightPosCamRel) {
         }
 
         if ((brickMask & 1u) == 0u) {
-            vec3 nextBrick = (vec3(bCoord) + dirStep) * 4.0;
-            vec3 tMax = (nextBrick - p) * invDir;
-            float dt = max(min(tMax.x, min(tMax.y, tMax.z)), 0.001) + 1e-3;
-            p += rayDir * dt;
-            t += dt;
-            if (t >= targetDist) {
-                return transmittance;
+            // Exact single-axis 4x4x4 empty-brick jump (clamped to brick bounds so diagonal seams cannot be skipped).
+            ivec3 rem = ivec3(
+                stepDir.x > 0 ? (3 - (vCoord.x & 3)) : (vCoord.x & 3),
+                stepDir.y > 0 ? (3 - (vCoord.y & 3)) : (vCoord.y & 3),
+                stepDir.z > 0 ? (3 - (vCoord.z & 3)) : (vCoord.z & 3)
+            );
+            vec3 tBrick = tMax + vec3(rem) * tDelta;
+            if (tBrick.x <= tBrick.y && tBrick.x <= tBrick.z) {
+                float tExit = tBrick.x;
+                if (tExit >= targetDist) {
+                    return transmittance;
+                }
+                t = tExit;
+                vCoord.x += stepDir.x * (rem.x + 1);
+                tMax.x = tExit + tDelta.x;
+                if (tExit > tMax.y) {
+                    int ky = min(int(floor((tExit - tMax.y) * abs(rayDir.y))) + 1, rem.y);
+                    vCoord.y += stepDir.y * ky;
+                    tMax.y += float(ky) * tDelta.y;
+                }
+                if (tExit > tMax.z) {
+                    int kz = min(int(floor((tExit - tMax.z) * abs(rayDir.z))) + 1, rem.z);
+                    vCoord.z += stepDir.z * kz;
+                    tMax.z += float(kz) * tDelta.z;
+                }
+            } else if (tBrick.y <= tBrick.z) {
+                float tExit = tBrick.y;
+                if (tExit >= targetDist) {
+                    return transmittance;
+                }
+                t = tExit;
+                vCoord.y += stepDir.y * (rem.y + 1);
+                tMax.y = tExit + tDelta.y;
+                if (tExit > tMax.x) {
+                    int kx = min(int(floor((tExit - tMax.x) * abs(rayDir.x))) + 1, rem.x);
+                    vCoord.x += stepDir.x * kx;
+                    tMax.x += float(kx) * tDelta.x;
+                }
+                if (tExit > tMax.z) {
+                    int kz = min(int(floor((tExit - tMax.z) * abs(rayDir.z))) + 1, rem.z);
+                    vCoord.z += stepDir.z * kz;
+                    tMax.z += float(kz) * tDelta.z;
+                }
+            } else {
+                float tExit = tBrick.z;
+                if (tExit >= targetDist) {
+                    return transmittance;
+                }
+                t = tExit;
+                vCoord.z += stepDir.z * (rem.z + 1);
+                tMax.z = tExit + tDelta.z;
+                if (tExit > tMax.x) {
+                    int kx = min(int(floor((tExit - tMax.x) * abs(rayDir.x))) + 1, rem.x);
+                    vCoord.x += stepDir.x * kx;
+                    tMax.x += float(kx) * tDelta.x;
+                }
+                if (tExit > tMax.y) {
+                    int ky = min(int(floor((tExit - tMax.y) * abs(rayDir.y))) + 1, rem.y);
+                    vCoord.y += stepDir.y * ky;
+                    tMax.y += float(ky) * tDelta.y;
+                }
             }
             continue;
         }
@@ -225,12 +284,12 @@ vec3 traceVoxelVisibility(vec3 startCamRel, vec3 lightPosCamRel) {
                 }
             } else if (vtype == 5u) {
                 float subT;
-                if (intersectSubVoxelAabb(p, invDir, vCoord, occ, subT) && (t + subT < targetDist)) {
+                if (intersectSubVoxelAabb(startWin, invDir, vCoord, occ, subT) && (subT < targetDist)) {
                     return vec3(0.0);
                 }
             } else if (vtype == 8u) {
                 float subT;
-                if (intersectSubVoxelOctants(p, rayDir, invDir, vCoord, occ, subT) && (t + subT < targetDist)) {
+                if (intersectSubVoxelOctants(startWin, rayDir, invDir, vCoord, occ, subT) && (subT < targetDist)) {
                     return vec3(0.0);
                 }
             } else if (vtype != 3u && vtype != 6u) {
@@ -238,13 +297,19 @@ vec3 traceVoxelVisibility(vec3 startCamRel, vec3 lightPosCamRel) {
             }
         }
 
-        vec3 nextVoxel = vec3(vCoord) + dirStep;
-        vec3 tMax = (nextVoxel - p) * invDir;
-        float dt = max(min(tMax.x, min(tMax.y, tMax.z)), 0.001) + 1e-3;
-        p += rayDir * dt;
-        t += dt;
-        if (t >= targetDist) {
-            return transmittance;
+        // Advance strictly along the single axis with smallest tMax (never skip across diagonal corners).
+        if (tMax.x <= tMax.y && tMax.x <= tMax.z) {
+            t = tMax.x;
+            tMax.x += tDelta.x;
+            vCoord.x += stepDir.x;
+        } else if (tMax.y <= tMax.z) {
+            t = tMax.y;
+            tMax.y += tDelta.y;
+            vCoord.y += stepDir.y;
+        } else {
+            t = tMax.z;
+            tMax.z += tDelta.z;
+            vCoord.z += stepDir.z;
         }
     }
 
@@ -255,6 +320,12 @@ vec3 traceVoxelVisibility(vec3 startCamRel, vec3 lightPosCamRel) {
 vec3 gatherBlockScatter(vec3 centerRel, ivec3 worldCell) {
     int totalLights = int(params.lightGridCamOffset.w + 0.5);
     if (totalLights <= 0) {
+        return vec3(0.0);
+    }
+
+    // Hoisted solid-start check: skips LightGrid lookup, sorting, and all 4 traces on solid underground cells.
+    vec3 startWin = centerRel + params.voxelCamOffset.xyz;
+    if (isStartInsideSolid(startWin)) {
         return vec3(0.0);
     }
 
@@ -324,7 +395,7 @@ vec3 gatherBlockScatter(vec3 centerRel, ivec3 worldCell) {
         if (bestScore[k] <= 0.0) {
             break;
         }
-        vec3 vis = traceVoxelVisibility(centerRel, bestPosRel[k]);
+        vec3 vis = traceVoxelVisibility(centerRel, startWin, bestPosRel[k]);
         if (max(vis.r, max(vis.g, vis.b)) <= 0.0) {
             continue;
         }
@@ -369,8 +440,8 @@ void main() {
     vec3 frac2 = params.blockFogFrac.xyz;
     // Cell center relative to the camera (blocks), then one deterministic sub-cell sample
     // from an R3 low-discrepancy sequence seeded by the stable world-cell hash and the
-    // update round (frame / 16). Offset is (r - 0.5) * 0.44 blocks, i.e. within +-0.22
-    // blocks of the center, so every sample stays at least 3 cm inside the 0.5-block cell.
+    // update round (frame / 16). Offset is (r - 0.5) * 0.36 blocks, i.e. within +-0.18
+    // blocks of the center, so every sample stays at least 7 cm inside the 0.5-block cell.
     // The per-cell EMA accumulates these samples over update cycles; no extra visibility evaluation is added.
     vec3 cellCenterRel = (vec3(cellDelta) + 0.5 - frac2) * 0.5;
     int updateRound = frame >> 4;
@@ -380,7 +451,7 @@ void main() {
         float((h >> 20u) & 1023u) * (1.0 / 1024.0)
     );
     vec3 r3 = fract(r3Seed + float(updateRound) * R3_ALPHA);
-    vec3 centerRel = cellCenterRel + (r3 - 0.5) * 0.44;
+    vec3 centerRel = cellCenterRel + (r3 - 0.5) * 0.36;
 
     vec3 value = gatherBlockScatter(centerRel, worldCell);
 

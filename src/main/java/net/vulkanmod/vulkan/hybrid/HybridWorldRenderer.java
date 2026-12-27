@@ -10,6 +10,8 @@ import net.minecraft.world.level.LightLayer;
 import net.vulkanmod.render.shader.PipelineManager;
 import net.vulkanmod.render.vertex.CustomVertexFormat;
 import net.vulkanmod.vulkan.GpuPassProfiler;
+import net.vulkanmod.render.profiling.hud.CpuFrameTimings;
+import net.vulkanmod.vulkan.RenderTargetKind;
 import net.vulkanmod.vulkan.Renderer;
 import net.vulkanmod.vulkan.VRenderSystem;
 import net.vulkanmod.vulkan.Vulkan;
@@ -39,10 +41,18 @@ import org.lwjgl.system.MemoryStack;
 import org.lwjgl.system.MemoryUtil;
 import org.lwjgl.vulkan.KHRDynamicRendering;
 import org.lwjgl.vulkan.VkCommandBuffer;
+import org.lwjgl.vulkan.VkDependencyInfo;
+import org.lwjgl.vulkan.VkDependencyInfoKHR;
+import org.lwjgl.vulkan.VkEventCreateInfo;
+import org.lwjgl.vulkan.VkImageMemoryBarrier2;
+import org.lwjgl.vulkan.VkMemoryBarrier2;
+import org.lwjgl.vulkan.VkMemoryBarrier2KHR;
 import org.lwjgl.vulkan.VkRect2D;
 import org.lwjgl.vulkan.VkRenderingAttachmentInfo;
 import org.lwjgl.vulkan.VkRenderingInfo;
 import org.lwjgl.vulkan.VkViewport;
+
+import java.nio.LongBuffer;
 
 import static org.lwjgl.system.MemoryStack.stackPush;
 import static org.lwjgl.vulkan.KHRDynamicRendering.vkCmdBeginRenderingKHR;
@@ -51,9 +61,13 @@ import static org.lwjgl.vulkan.KHRSynchronization2.*;
 import static org.lwjgl.vulkan.VK10.*;
 
 /**
- * Coordinates Step 2 hybrid rendering: texel-snapped directional {@link ShadowMap},
- * half-resolution {@link MrtGbuffer} world pass with Halton(2,3) projection jitter,
- * and fullscreen composite into the native {@link SwapChain} prior to HUD/GUI rendering.
+ * Coordinates the hybrid path tracing frame pipeline: 2-cascade directional {@link ShadowMap},
+ * optional ray-tracing acceleration structures ({@link RtAccelerationManager}), jittered
+ * {@link MrtGbuffer} world pass, overlapped compute lighting/GI/volumetrics/clouds/SHaRC
+ * (Pre-Window A, Window A, and Window B), SVGF denoising, half-res RT specular, volumetric
+ * HDR composition, single-pass translucent terrain, deferred forward HDR entities, temporal
+ * upscaling (FSR 3 / DLSS / fallback), native-res rain &amp; first-person hand rendering, and
+ * post-process exposure/bloom/AgX tonemap presentation into the {@link SwapChain}.
  */
 public class HybridWorldRenderer {
 
@@ -130,7 +144,7 @@ public class HybridWorldRenderer {
     private int bakedCompositeColorFormat = VK_FORMAT_UNDEFINED;
     private int bakedCompositeDepthFormat = VK_FORMAT_UNDEFINED;
 
-    private final VulkanImage[] windowAReadBatch = new VulkanImage[17];
+    private final VulkanImage[] windowAReadBatch = new VulkanImage[13];
     private final VulkanImage[] windowAWriteBatch = new VulkanImage[7];
     private final VulkanImage[] windowARwBatch = new VulkanImage[3];
     private final VulkanImage[] windowBReadBatch = new VulkanImage[7];
@@ -138,6 +152,7 @@ public class HybridWorldRenderer {
     private final VulkanImage[] windowBRwBatch = new VulkanImage[1];
     private final VulkanImage[] postWindowBReadBatch = new VulkanImage[12];
     private final VulkanImage[] postWindowBWriteBatch = new VulkanImage[1];
+    private long[] winAEvents;
 
     private int displayWidth;
     private int displayHeight;
@@ -294,6 +309,7 @@ public class HybridWorldRenderer {
         this.upscalerManager.init(this.renderWidth, this.renderHeight, this.displayWidth, this.displayHeight, Renderer.getFramesNum());
 
         createHandDepthTarget();
+        createWinAEvents(Renderer.getFramesNum());
 
         Framebuffer mainFb = Renderer.getInstance().getMainPass().getMainFramebuffer();
         int swapFmt = mainFb != null ? mainFb.getFormat() : VK_FORMAT_UNDEFINED;
@@ -534,6 +550,7 @@ public class HybridWorldRenderer {
         if (this.postProcessManager != null) {
             this.postProcessManager.recreateForFrames(newFramesNum);
         }
+        createWinAEvents(newFramesNum);
     }
 
     public void onResize(int swapWidth, int swapHeight) {
@@ -765,6 +782,10 @@ public class HybridWorldRenderer {
             return;
         }
 
+        CpuFrameTimings cpuTimings = CpuFrameTimings.getInstance();
+        cpuTimings.endSpan(CpuFrameTimings.CpuSpan.TICK_AND_CULL);
+        cpuTimings.beginSpan(CpuFrameTimings.CpuSpan.HYBRID_PREP);
+
         if (this.voxelWorldManager != null) {
             this.voxelWorldManager.update(cmd, frameIndex, level, camX, camY, camZ);
         }
@@ -804,6 +825,9 @@ public class HybridWorldRenderer {
         if (rtActive) {
             this.rtAccelerationManager.updateBlas(cmd, frameIndex, level, camX, camY, camZ);
         }
+
+        cpuTimings.endSpan(CpuFrameTimings.CpuSpan.HYBRID_PREP);
+        cpuTimings.beginSpan(CpuFrameTimings.CpuSpan.GBUFFER_RECORD);
 
         renderer.setHybridWorldPassActive(true);
         GpuPassProfiler.beginCurrentPass(GpuPassProfiler.Pass.GBUFFER);
@@ -877,6 +901,8 @@ public class HybridWorldRenderer {
         renderer.endMrtPass(cmd);
         this.modelPartMotionTracker.endFrame();
         GpuPassProfiler.endCurrentPass(GpuPassProfiler.Pass.GBUFFER);
+        CpuFrameTimings cpuTimings = CpuFrameTimings.getInstance();
+        cpuTimings.endSpan(CpuFrameTimings.CpuSpan.GBUFFER_RECORD);
 
         SwapChain swapChain = renderer.getSwapChain();
         if (swapChain == null || !swapChain.hasImages()
@@ -885,6 +911,8 @@ public class HybridWorldRenderer {
                 || this.displayWidth <= 0 || this.displayHeight <= 0) {
             return;
         }
+
+        cpuTimings.beginSpan(CpuFrameTimings.CpuSpan.TLAS_AND_PARAMS);
 
         try (MemoryStack stack = stackPush()) {
             this.mrtGbuffer.transitionToShaderRead(stack, cmd);
@@ -899,9 +927,14 @@ public class HybridWorldRenderer {
         // GPU TLAS build overlaps with ATMO_LUTS until recordPendingAsReadBarrier before Window A.
         this.entityPartProxyCollector.finalizeForTlas(level);
         if (this.rtAccelerationManager != null && this.rtAccelerationManager.isActive()) {
-            this.rtAccelerationManager.buildTlas(
-                    cmd, currentFrame, this.entityPartProxyCollector,
-                    this.pendingCamX, this.pendingCamY, this.pendingCamZ);
+            GpuPassProfiler.beginCurrentPass(GpuPassProfiler.Pass.TLAS_BUILD);
+            try {
+                this.rtAccelerationManager.buildTlas(
+                        cmd, currentFrame, this.entityPartProxyCollector,
+                        this.pendingCamX, this.pendingCamY, this.pendingCamZ);
+            } finally {
+                GpuPassProfiler.endCurrentPass(GpuPassProfiler.Pass.TLAS_BUILD);
+            }
         }
         CameraType currCameraType = (mc != null && mc.options != null) ? mc.options.getCameraType() : null;
         this.currForward.set(-this.currModelView.m02(), -this.currModelView.m12(), -this.currModelView.m22());
@@ -925,10 +958,12 @@ public class HybridWorldRenderer {
         this.pendingLevelReset = false;
         this.frameWasFirst = false;
 
-        if (cameraCut) {
+        if (rainWorldReset) {
             if (this.sharcRadianceCache != null) {
                 this.sharcRadianceCache.resetHistory();
             }
+        }
+        if (cameraCut) {
             if (this.rtSpecularManager != null) {
                 this.rtSpecularManager.resetHistory();
             }
@@ -1232,9 +1267,10 @@ public class HybridWorldRenderer {
             VulkanImage skyCloudEnv = (this.atmosphereManager != null)
                     ? this.atmosphereManager.getSkyCloudEnvLUT()
                     : null;
-            VulkanImage beerShadowImg = (bsmActive && weatherActive)
+            VulkanImage beerShadowImg = (bsmActive && weatherActive && atmoCloudsEnabled)
                     ? this.volumetricManager.getBeerShadowMap()
                     : (this.atmosphereManager != null ? this.atmosphereManager.getDummyWhiteBsm() : null);
+            boolean aerialActive = atmoActive && this.frameContext.renderDistanceBlocks > 192.0f;
 
             if (directReady && giReady && volReady) {
                 pipelineReady = true;
@@ -1267,6 +1303,9 @@ public class HybridWorldRenderer {
                     this.rtSpecularManager.recordPreWindowAFill(cmd);
                 }
 
+                cpuTimings.endSpan(CpuFrameTimings.CpuSpan.TLAS_AND_PARAMS);
+                cpuTimings.beginSpan(CpuFrameTimings.CpuSpan.COMPUTE_RECORD);
+
                 try (MemoryStack stack = stackPush()) {
                     // 1a. Pre-Window A sub-batch 1a: sky-view LUT.
                     // 1b. Pre-Window A sub-batch 1b: unified cloud_prep (coverageMap + BSM) + octahedral sky/cloud env LUT.
@@ -1276,7 +1315,7 @@ public class HybridWorldRenderer {
                         if (atmoActive) {
                             this.atmosphereManager.dispatchPreWindowASky(stack, cmd, currentFrame);
                         }
-                        if (weatherActive && atmoActive) {
+                        if (weatherActive && atmoActive && atmoCloudsEnabled) {
                             this.volumetricManager.dispatchCloudPrep(
                                     stack, cmd, currentFrame, this.weatherSimulationManager, this.atmosphereManager);
                         }
@@ -1288,11 +1327,14 @@ public class HybridWorldRenderer {
                         GpuPassProfiler.endCurrentPass(GpuPassProfiler.Pass.ATMO_LUTS);
                     }
 
-                    // Overlapped compute Windows A & B bracketed as a single DIRECT_LIGHT timestamp
-                    // (no nested IRC_UPDATE / BLOCK_FOG timestamps inside the overlapped window).
+                    // Overlapped compute Windows A & B bracketed under DIRECT_LIGHT,
+                    // with inner WINDOW_A and WINDOW_B sub-pass timestamps.
                     GpuPassProfiler.beginCurrentPass(GpuPassProfiler.Pass.DIRECT_LIGHT);
                     Renderer.pushDebugSection("Hybrid_OverlapAB");
                     try {
+                        boolean profileCloudDetail = HybridConfig.PROFILE_ATMO_DETAIL || HybridConfig.PROFILE_OVERLAP_DETAIL;
+                        boolean isolateOverlap = HybridConfig.PROFILE_OVERLAP_DETAIL;
+
                         // 2. Window A: 1 batched pre-barrier, NO barriers between dispatches
                         this.windowAReadBatch[0] = this.directLightManager.getPrevDistHistoryActive();
                         this.windowAReadBatch[1] = this.directLightManager.getResStatePrevActive();
@@ -1307,16 +1349,12 @@ public class HybridWorldRenderer {
                         this.windowAReadBatch[10] = this.weatherSimulationManager != null ? this.weatherSimulationManager.getCloudNoise2D() : null;
                         this.windowAReadBatch[11] = this.weatherSimulationManager != null ? this.weatherSimulationManager.getWorleyBubbly3D() : null;
                         this.windowAReadBatch[12] = this.weatherSimulationManager != null ? this.weatherSimulationManager.getWorleySwirley3D() : null;
-                        this.windowAReadBatch[13] = null;
-                        this.windowAReadBatch[14] = null;
-                        this.windowAReadBatch[15] = null;
-                        this.windowAReadBatch[16] = null;
 
                         this.windowAWriteBatch[0] = this.directLightManager.getResStateTmp();
                         this.windowAWriteBatch[1] = this.directLightManager.getResStatsTmp();
                         this.windowAWriteBatch[2] = this.volumetricManager.getOutFroxelActive();
                         this.windowAWriteBatch[3] = specReady ? this.rtSpecularManager.getHizDepth() : null;
-                        this.windowAWriteBatch[4] = atmoActive ? this.atmosphereManager.getAerialPerspectiveLUT() : null;
+                        this.windowAWriteBatch[4] = aerialActive ? this.atmosphereManager.getAerialPerspectiveLUT() : null;
                         this.windowAWriteBatch[5] = this.volumetricManager.getCloudRawCurr();
                         this.windowAWriteBatch[6] = this.volumetricManager.getCloudAuxCurr();
 
@@ -1324,58 +1362,90 @@ public class HybridWorldRenderer {
                         this.windowARwBatch[1] = bfActive ? blockFog.getVolume() : null;
                         this.windowARwBatch[2] = bfActive ? blockFog.getMeta() : null;
 
-                        VulkanImage.batchTransitionCompute(stack, cmd,
-                                this.windowAReadBatch, this.windowAWriteBatch, this.windowARwBatch, true);
-                        if (this.rtAccelerationManager != null) {
-                            this.rtAccelerationManager.recordPendingAsReadBarrier(stack, cmd);
+                        // Merge deferred AS_BUILD -> COMPUTE|FRAGMENT barrier directly into Window A's
+                        // pre-barrier to eliminate the mid-window compute drain and let non-RT & RT
+                        // Window A passes execute concurrently.
+                        VkMemoryBarrier2KHR.Buffer winAExtraMemBarriers = null;
+                        if (this.rtAccelerationManager != null && this.rtAccelerationManager.consumePendingAsReadBarrier()) {
+                            winAExtraMemBarriers = VkMemoryBarrier2KHR.calloc(1, stack);
+                            winAExtraMemBarriers.get(0)
+                                    .sType(VK_STRUCTURE_TYPE_MEMORY_BARRIER_2_KHR)
+                                    .srcStageMask(VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR)
+                                    .srcAccessMask(VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR)
+                                    .dstStageMask(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR)
+                                    .dstAccessMask(VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR);
                         }
+
+                        long winAEvent = getWinAEvent(currentFrame);
+                        if (winAEvent != VK_NULL_HANDLE) {
+                            vkCmdResetEvent2KHR(cmd, winAEvent, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT_KHR);
+                        }
+
+                        VulkanImage.batchTransitionCompute(stack, cmd,
+                                this.windowAReadBatch, this.windowAWriteBatch, this.windowARwBatch, true,
+                                winAExtraMemBarriers);
                         if (specReady) {
                             this.rtSpecularManager.recordWindowAPreBarrier(stack, cmd);
                         }
 
-                        this.directLightManager.dispatchTemporal(
-                                cmd, currentFrame, this.mrtGbuffer, this.voxelWorldManager, this.lightGridManager);
-                        this.giManager.dispatchIrcUpdate(
-                                cmd, currentFrame, this.shadowMap, this.voxelWorldManager, this.lightGridManager,
-                                this.rtAccelerationManager, skyCloudEnv, this.atmosphereManager, beerShadowImg, dynLightsBuf);
-                        this.volumetricManager.dispatchFroxelInject(
-                                cmd, currentFrame, this.shadowMap, this.voxelWorldManager, this.rtAccelerationManager,
-                                this.atmosphereManager, beerShadowImg, entityCapsulesBuf);
-                        if (bfActive) {
-                            this.volumetricManager.dispatchBlockFogVolumeUpdate(
-                                    cmd, currentFrame, this.voxelWorldManager, this.lightGridManager, this.rtAccelerationManager);
-                        }
-                        if (sharcReady) {
-                            this.sharcRadianceCache.dispatchUpdate(
-                                    cmd, currentFrame, this.mrtGbuffer, this.shadowMap,
-                                    this.voxelWorldManager, this.lightGridManager, this.rtAccelerationManager,
-                                    skyCloudEnv, this.atmosphereManager, beerShadowImg);
-                        }
-                        if (HybridConfig.PROFILE_ATMO_DETAIL) {
-                            GpuPassProfiler.beginCurrentPass(GpuPassProfiler.Pass.CLOUD_MARCH);
-                            try {
+                        GpuPassProfiler.beginCurrentPass(GpuPassProfiler.Pass.WINDOW_A);
+                        try {
+                            // 2a. Non-RT & RT Window A passes execute concurrently with no mid-window barrier.
+                            this.directLightManager.dispatchTemporal(
+                                    cmd, currentFrame, this.mrtGbuffer, this.voxelWorldManager, this.lightGridManager);
+                            if (bfActive) {
+                                this.volumetricManager.dispatchBlockFogVolumeUpdate(
+                                        cmd, currentFrame, this.voxelWorldManager, this.lightGridManager, this.rtAccelerationManager);
+                            }
+                            if (profileCloudDetail) {
+                                if (isolateOverlap) {
+                                    emitComputeBarrier(stack, cmd);
+                                }
+                                GpuPassProfiler.beginCurrentPass(GpuPassProfiler.Pass.CLOUD_MARCH);
+                                try {
+                                    this.volumetricManager.dispatchCloudRaymarchWindowA(
+                                            cmd, currentFrame, this.mrtGbuffer, this.weatherSimulationManager,
+                                            this.atmosphereManager, beerShadowImg);
+                                } finally {
+                                    GpuPassProfiler.endCurrentPass(GpuPassProfiler.Pass.CLOUD_MARCH);
+                                    if (isolateOverlap) {
+                                        emitComputeBarrier(stack, cmd);
+                                    }
+                                }
+                            } else {
                                 this.volumetricManager.dispatchCloudRaymarchWindowA(
                                         cmd, currentFrame, this.mrtGbuffer, this.weatherSimulationManager,
                                         this.atmosphereManager, beerShadowImg);
-                            } finally {
-                                GpuPassProfiler.endCurrentPass(GpuPassProfiler.Pass.CLOUD_MARCH);
                             }
-                        } else {
-                            this.volumetricManager.dispatchCloudRaymarchWindowA(
-                                    cmd, currentFrame, this.mrtGbuffer, this.weatherSimulationManager,
-                                    this.atmosphereManager, beerShadowImg);
-                        }
-                        if (atmoActive) {
-                            this.atmosphereManager.dispatchAerialWindowA(cmd, currentFrame);
-                        }
-                        if (specReady) {
-                            this.rtSpecularManager.dispatchWindowAPrep(
-                                    cmd, currentFrame, this.mrtGbuffer, this.voxelWorldManager);
+                            if (aerialActive) {
+                                this.atmosphereManager.dispatchAerialWindowA(cmd, currentFrame);
+                            }
+                            if (specReady) {
+                                this.rtSpecularManager.dispatchWindowAPrep(
+                                        cmd, currentFrame, this.mrtGbuffer, this.voxelWorldManager);
+                            }
+
+                            this.volumetricManager.dispatchFroxelInject(
+                                    cmd, currentFrame, this.shadowMap, this.voxelWorldManager, this.rtAccelerationManager,
+                                    this.atmosphereManager, beerShadowImg, entityCapsulesBuf);
+                            if (sharcReady) {
+                                this.sharcRadianceCache.dispatchUpdate(
+                                        cmd, currentFrame, this.mrtGbuffer, this.shadowMap,
+                                        this.voxelWorldManager, this.lightGridManager, this.rtAccelerationManager,
+                                        skyCloudEnv, this.atmosphereManager, beerShadowImg);
+                            }
+                            if (winAEvent == VK_NULL_HANDLE) {
+                                this.giManager.dispatchIrcUpdate(
+                                        cmd, currentFrame, this.shadowMap, this.voxelWorldManager, this.lightGridManager,
+                                        this.rtAccelerationManager, skyCloudEnv, this.atmosphereManager, beerShadowImg, dynLightsBuf);
+                            }
+                        } finally {
+                            GpuPassProfiler.endCurrentPass(GpuPassProfiler.Pass.WINDOW_A);
                         }
 
-                        // 3. Window B: 1 batched barrier between A and B.
-                        // ircVolume stays in GENERAL so irc_update overlaps across BOTH Window A and B!
-                        // outCloud and aerialPerspectiveLUT also stay in GENERAL until post-Window B barrier.
+                        // 3. Window B: split-barrier VkEvent between A and B so irc_update.comp truly overlaps
+                        // BOTH Window A's tail and Window B without blocking the A->B transition.
+                        // ircVolume stays in GENERAL; outCloud and aerialPerspectiveLUT stay in GENERAL until post-Window B.
                         this.windowBReadBatch[0] = this.directLightManager.getResStateTmp();
                         this.windowBReadBatch[1] = this.directLightManager.getResStatsTmp();
                         this.windowBReadBatch[2] = this.volumetricManager.getOutFroxelActive();
@@ -1396,38 +1466,76 @@ public class HybridWorldRenderer {
 
                         this.windowBRwBatch[0] = specReady ? this.rtSpecularManager.getHizDepth() : null;
 
-                        VulkanImage.batchTransitionCompute(stack, cmd,
-                                this.windowBReadBatch, this.windowBWriteBatch, this.windowBRwBatch, true);
-                        if (sharcReady) {
-                            this.sharcRadianceCache.recordUpdateToResolveBarrier(stack, cmd);
-                        }
-
-                        this.directLightManager.dispatchDirectLighting(
-                                cmd, currentFrame, this.mrtGbuffer, this.shadowMap, this.voxelWorldManager,
-                                this.rtAccelerationManager, beerShadowImg, dynLightsBuf);
-                        this.volumetricManager.dispatchFroxelRaymarch(cmd, currentFrame);
-                        if (bfMarchActive) {
-                            this.volumetricManager.dispatchBlockFogHalfMarch(
-                                    cmd, currentFrame, this.mrtGbuffer, this.shadowMap, this.voxelWorldManager,
-                                    this.atmosphereManager, beerShadowImg, dynLightsBuf);
-                        }
-                        if (HybridConfig.PROFILE_ATMO_DETAIL) {
-                            GpuPassProfiler.beginCurrentPass(GpuPassProfiler.Pass.CLOUD_RESOLVE);
-                            try {
-                                this.volumetricManager.dispatchCloudResolveWindowB(
-                                        cmd, currentFrame, this.mrtGbuffer, this.weatherSimulationManager, this.atmosphereManager);
-                            } finally {
-                                GpuPassProfiler.endCurrentPass(GpuPassProfiler.Pass.CLOUD_RESOLVE);
+                        if (winAEvent != VK_NULL_HANDLE) {
+                            VkMemoryBarrier2KHR.Buffer sharcMemBarriers = null;
+                            if (sharcReady) {
+                                sharcMemBarriers = VkMemoryBarrier2KHR.calloc(1, stack);
+                                sharcMemBarriers.get(0)
+                                        .sType(VK_STRUCTURE_TYPE_MEMORY_BARRIER_2_KHR)
+                                        .srcStageMask(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR)
+                                        .srcAccessMask(VK_ACCESS_2_SHADER_WRITE_BIT_KHR)
+                                        .dstStageMask(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR)
+                                        .dstAccessMask(VK_ACCESS_2_SHADER_READ_BIT_KHR | VK_ACCESS_2_SHADER_WRITE_BIT_KHR);
+                            }
+                            VkDependencyInfoKHR.Buffer winABDepInfos = VulkanImage.buildBatchTransitionComputeDepInfo(
+                                    stack, this.windowBReadBatch, this.windowBWriteBatch, this.windowBRwBatch,
+                                    true, sharcMemBarriers);
+                            if (winABDepInfos != null) {
+                                vkCmdSetEvent2KHR(cmd, winAEvent, winABDepInfos.get(0));
+                                this.giManager.dispatchIrcUpdate(
+                                        cmd, currentFrame, this.shadowMap, this.voxelWorldManager, this.lightGridManager,
+                                        this.rtAccelerationManager, skyCloudEnv, this.atmosphereManager, beerShadowImg, dynLightsBuf);
+                                vkCmdWaitEvents2KHR(cmd, stack.longs(winAEvent), winABDepInfos);
+                            } else {
+                                this.giManager.dispatchIrcUpdate(
+                                        cmd, currentFrame, this.shadowMap, this.voxelWorldManager, this.lightGridManager,
+                                        this.rtAccelerationManager, skyCloudEnv, this.atmosphereManager, beerShadowImg, dynLightsBuf);
                             }
                         } else {
-                            this.volumetricManager.dispatchCloudResolveWindowB(
-                                    cmd, currentFrame, this.mrtGbuffer, this.weatherSimulationManager, this.atmosphereManager);
+                            VulkanImage.batchTransitionCompute(stack, cmd,
+                                    this.windowBReadBatch, this.windowBWriteBatch, this.windowBRwBatch, true);
+                            if (sharcReady) {
+                                this.sharcRadianceCache.recordUpdateToResolveBarrier(stack, cmd);
+                            }
                         }
-                        if (sharcReady) {
-                            this.sharcRadianceCache.dispatchResolve(cmd, currentFrame);
-                        }
-                        if (specReady) {
-                            this.rtSpecularManager.dispatchWindowBPrep(cmd, currentFrame);
+
+                        GpuPassProfiler.beginCurrentPass(GpuPassProfiler.Pass.WINDOW_B);
+                        try {
+                            this.directLightManager.dispatchDirectLighting(
+                                    cmd, currentFrame, this.mrtGbuffer, this.shadowMap, this.voxelWorldManager,
+                                    this.rtAccelerationManager, beerShadowImg, dynLightsBuf);
+                            this.volumetricManager.dispatchFroxelRaymarch(cmd, currentFrame);
+                            if (bfMarchActive) {
+                                this.volumetricManager.dispatchBlockFogHalfMarch(
+                                        cmd, currentFrame, this.mrtGbuffer, this.shadowMap, this.voxelWorldManager,
+                                        this.atmosphereManager, beerShadowImg, dynLightsBuf);
+                            }
+                            if (profileCloudDetail) {
+                                if (isolateOverlap) {
+                                    emitComputeBarrier(stack, cmd);
+                                }
+                                GpuPassProfiler.beginCurrentPass(GpuPassProfiler.Pass.CLOUD_RESOLVE);
+                                try {
+                                    this.volumetricManager.dispatchCloudResolveWindowB(
+                                            cmd, currentFrame, this.mrtGbuffer, this.weatherSimulationManager, this.atmosphereManager);
+                                } finally {
+                                    GpuPassProfiler.endCurrentPass(GpuPassProfiler.Pass.CLOUD_RESOLVE);
+                                    if (isolateOverlap) {
+                                        emitComputeBarrier(stack, cmd);
+                                    }
+                                }
+                            } else {
+                                this.volumetricManager.dispatchCloudResolveWindowB(
+                                        cmd, currentFrame, this.mrtGbuffer, this.weatherSimulationManager, this.atmosphereManager);
+                            }
+                            if (sharcReady) {
+                                this.sharcRadianceCache.dispatchResolve(cmd, currentFrame);
+                            }
+                            if (specReady) {
+                                this.rtSpecularManager.dispatchWindowBPrep(cmd, currentFrame);
+                            }
+                        } finally {
+                            GpuPassProfiler.endCurrentPass(GpuPassProfiler.Pass.WINDOW_B);
                         }
                     } finally {
                         Renderer.popDebugSection();
@@ -1711,6 +1819,10 @@ public class HybridWorldRenderer {
                 && HybridConfig.DEBUG_VIEW == HybridConfig.DebugView.LIT) {
             beginNativeHandPass(cmd, renderer, this.upscalerManager.getUpscaledHdr());
         }
+
+        cpuTimings.endSpan(CpuFrameTimings.CpuSpan.TLAS_AND_PARAMS);
+        cpuTimings.endSpan(CpuFrameTimings.CpuSpan.COMPUTE_RECORD);
+        cpuTimings.beginSpan(CpuFrameTimings.CpuSpan.POST_HAND_HUD);
     }
 
     /**
@@ -1730,7 +1842,7 @@ public class HybridWorldRenderer {
             this.handPassOpen = false;
             if (renderer != null) {
                 renderer.setHybridHandPassActive(false);
-                renderer.setActiveTargetSignature(0);
+                renderer.setActiveTargetSignature(RenderTargetKind.SWAPCHAIN);
             }
             return;
         }
@@ -1843,22 +1955,38 @@ public class HybridWorldRenderer {
 
         try (MemoryStack stack = stackPush()) {
             int hdrCur = upscaledHdr.getCurrentLayout();
-            long hdrSrcStage = (hdrCur == VK_IMAGE_LAYOUT_UNDEFINED)
-                    ? VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT_KHR
-                    : (VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR
+            long hdrSrcStage;
+            long hdrSrcAccess;
+            switch (hdrCur) {
+                case VK_IMAGE_LAYOUT_UNDEFINED -> {
+                    hdrSrcStage = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT_KHR;
+                    hdrSrcAccess = 0L;
+                }
+                case VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL -> {
+                    hdrSrcStage = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT_KHR;
+                    hdrSrcAccess = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT_KHR;
+                }
+                case VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL -> {
+                    hdrSrcStage = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR
+                            | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR;
+                    hdrSrcAccess = 0L;
+                }
+                case VK_IMAGE_LAYOUT_GENERAL -> {
+                    hdrSrcStage = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR
+                            | VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR;
+                    hdrSrcAccess = VK_ACCESS_2_SHADER_WRITE_BIT_KHR
+                            | VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR;
+                }
+                default -> {
+                    hdrSrcStage = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR
                             | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR
-                            | VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT_KHR);
-            long hdrSrcAccess = (hdrCur == VK_IMAGE_LAYOUT_UNDEFINED)
-                    ? 0L
-                    : (VK_ACCESS_2_SHADER_READ_BIT_KHR | VK_ACCESS_2_SHADER_WRITE_BIT_KHR
-                            | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT_KHR);
-            upscaledHdr.transitionLayout2(
-                    stack, cmd,
-                    hdrSrcStage, hdrSrcAccess,
-                    VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT_KHR,
-                    VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT_KHR | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT_KHR,
-                    hdrCur, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
-            );
+                            | VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT_KHR
+                            | VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR;
+                    hdrSrcAccess = VK_ACCESS_2_SHADER_WRITE_BIT_KHR
+                            | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT_KHR
+                            | VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR;
+                }
+            }
 
             int dCur = this.handDepth.getCurrentLayout();
             int dOldLayout = clearDepth ? VK_IMAGE_LAYOUT_UNDEFINED : dCur;
@@ -1868,13 +1996,52 @@ public class HybridWorldRenderer {
             long dSrcAccess = (dCur == VK_IMAGE_LAYOUT_UNDEFINED)
                     ? 0L
                     : VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT_KHR;
-            this.handDepth.transitionLayout2(
-                    stack, cmd,
-                    dSrcStage, dSrcAccess,
-                    VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT_KHR | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT_KHR,
-                    VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT_KHR | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT_KHR,
-                    dOldLayout, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL
-            );
+
+            VkImageMemoryBarrier2.Buffer barriers = VkImageMemoryBarrier2.calloc(2, stack);
+
+            VkImageMemoryBarrier2 hdrBarrier = barriers.get(0);
+            hdrBarrier.sType(VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2_KHR);
+            hdrBarrier.srcStageMask(hdrSrcStage);
+            hdrBarrier.srcAccessMask(hdrSrcAccess);
+            hdrBarrier.dstStageMask(VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT_KHR);
+            hdrBarrier.dstAccessMask(VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT_KHR | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT_KHR);
+            hdrBarrier.oldLayout(hdrCur);
+            hdrBarrier.newLayout(VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+            hdrBarrier.srcQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED);
+            hdrBarrier.dstQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED);
+            hdrBarrier.image(upscaledHdr.getId());
+            hdrBarrier.subresourceRange()
+                    .aspectMask(upscaledHdr.aspect)
+                    .baseMipLevel(0)
+                    .levelCount(VK_REMAINING_MIP_LEVELS)
+                    .baseArrayLayer(0)
+                    .layerCount(VK_REMAINING_ARRAY_LAYERS);
+
+            VkImageMemoryBarrier2 depthBarrier = barriers.get(1);
+            depthBarrier.sType(VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2_KHR);
+            depthBarrier.srcStageMask(dSrcStage);
+            depthBarrier.srcAccessMask(dSrcAccess);
+            depthBarrier.dstStageMask(VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT_KHR | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT_KHR);
+            depthBarrier.dstAccessMask(VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT_KHR | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT_KHR);
+            depthBarrier.oldLayout(dOldLayout);
+            depthBarrier.newLayout(VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+            depthBarrier.srcQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED);
+            depthBarrier.dstQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED);
+            depthBarrier.image(this.handDepth.getId());
+            depthBarrier.subresourceRange()
+                    .aspectMask(this.handDepth.aspect)
+                    .baseMipLevel(0)
+                    .levelCount(VK_REMAINING_MIP_LEVELS)
+                    .baseArrayLayer(0)
+                    .layerCount(VK_REMAINING_ARRAY_LAYERS);
+
+            VkDependencyInfo depInfo = VkDependencyInfo.calloc(stack);
+            depInfo.sType(VK_STRUCTURE_TYPE_DEPENDENCY_INFO_KHR);
+            depInfo.pImageMemoryBarriers(barriers);
+
+            vkCmdPipelineBarrier2KHR(cmd, depInfo);
+            upscaledHdr.setCurrentLayout(VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+            this.handDepth.setCurrentLayout(VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
 
             VkRenderingAttachmentInfo.Buffer colorAtt = VkRenderingAttachmentInfo.calloc(1, stack);
             colorAtt.sType(KHRDynamicRendering.VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO_KHR);
@@ -1905,7 +2072,7 @@ public class HybridWorldRenderer {
             vkCmdBeginRenderingKHR(cmd, info);
             this.handPassOpen = true;
             renderer.setDynamicRenderingActive(true);
-            renderer.setActiveTargetSignature(3);
+            renderer.setActiveTargetSignature(RenderTargetKind.LINEAR_HDR_FORWARD);
             renderer.setHybridHandPassActive(true);
             renderer.setBoundFramebuffer(renderer.getMainPass().getMainFramebuffer());
 
@@ -1952,7 +2119,7 @@ public class HybridWorldRenderer {
             if (renderer != null) {
                 renderer.setDynamicRenderingActive(false);
                 renderer.setHybridHandPassActive(false);
-                renderer.setActiveTargetSignature(0);
+                renderer.setActiveTargetSignature(RenderTargetKind.SWAPCHAIN);
                 renderer.setBoundFramebuffer(null);
             }
             if (cmd != null && this.upscalerManager != null && this.upscalerManager.getUpscaledHdr() != null) {
@@ -2217,6 +2384,7 @@ public class HybridWorldRenderer {
 
     public void cleanUp() {
         this.debugCompositePipeline = HybridResourceUtil.cleanUpPipeline(this.debugCompositePipeline);
+        destroyWinAEvents();
         freeHandDepthTarget();
         if (this.forwardEntityPassManager != null) {
             this.forwardEntityPassManager.cleanUp();
@@ -2296,6 +2464,7 @@ public class HybridWorldRenderer {
             this.mrtGbuffer.cleanUp();
             this.mrtGbuffer = null;
         }
+        SharedDummyResources.cleanUp();
         this.screenshotHelper.cleanUp();
         this.movingEntityTracker.reset();
         this.modelPartMotionTracker.reset();
@@ -2322,6 +2491,14 @@ public class HybridWorldRenderer {
 
     public int getRenderHeight() {
         return this.renderHeight;
+    }
+
+    public int getDisplayWidth() {
+        return this.displayWidth;
+    }
+
+    public int getDisplayHeight() {
+        return this.displayHeight;
     }
 
     public static MappedBuffer getCurrUnjitteredVP() {
@@ -2380,6 +2557,10 @@ public class HybridWorldRenderer {
         return this.rtAccelerationManager;
     }
 
+    public DynamicEntityLightManager getDynamicEntityLightManager() {
+        return this.dynamicEntityLightManager;
+    }
+
     public int getWorldFrameCounter() {
         return this.worldFrameCounter;
     }
@@ -2402,5 +2583,61 @@ public class HybridWorldRenderer {
 
     public ForwardEntityPassManager getForwardEntityPassManager() {
         return this.forwardEntityPassManager;
+    }
+
+    private void createWinAEvents(int framesNum) {
+        destroyWinAEvents();
+        if (framesNum <= 0 || DeviceManager.vkDevice == null) {
+            return;
+        }
+        long[] events = new long[framesNum];
+        try (MemoryStack stack = stackPush()) {
+            VkEventCreateInfo info = VkEventCreateInfo.calloc(stack)
+                    .sType(VK_STRUCTURE_TYPE_EVENT_CREATE_INFO)
+                    .flags(VK_EVENT_CREATE_DEVICE_ONLY_BIT_KHR);
+            LongBuffer pEvent = stack.mallocLong(1);
+            for (int i = 0; i < framesNum; i++) {
+                int err = vkCreateEvent(DeviceManager.vkDevice, info, null, pEvent);
+                events[i] = (err == VK_SUCCESS) ? pEvent.get(0) : VK_NULL_HANDLE;
+            }
+        }
+        this.winAEvents = events;
+    }
+
+    private void destroyWinAEvents() {
+        if (this.winAEvents == null) {
+            return;
+        }
+        if (DeviceManager.vkDevice != null) {
+            for (long ev : this.winAEvents) {
+                if (ev != VK_NULL_HANDLE) {
+                    vkDestroyEvent(DeviceManager.vkDevice, ev, null);
+                }
+            }
+        }
+        this.winAEvents = null;
+    }
+
+    private long getWinAEvent(int frameIndex) {
+        if (this.winAEvents == null || frameIndex < 0 || frameIndex >= this.winAEvents.length) {
+            return VK_NULL_HANDLE;
+        }
+        return this.winAEvents[frameIndex];
+    }
+
+    private static void emitComputeBarrier(MemoryStack stack, VkCommandBuffer cmd) {
+        VkMemoryBarrier2.Buffer barrier = VkMemoryBarrier2.calloc(1, stack);
+        barrier.get(0)
+                .sType(VK_STRUCTURE_TYPE_MEMORY_BARRIER_2_KHR)
+                .srcStageMask(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR)
+                .srcAccessMask(VK_ACCESS_2_SHADER_WRITE_BIT_KHR)
+                .dstStageMask(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR)
+                .dstAccessMask(VK_ACCESS_2_SHADER_READ_BIT_KHR | VK_ACCESS_2_SHADER_WRITE_BIT_KHR);
+
+        VkDependencyInfo depInfo = VkDependencyInfo.calloc(stack);
+        depInfo.sType(VK_STRUCTURE_TYPE_DEPENDENCY_INFO_KHR);
+        depInfo.pMemoryBarriers(barrier);
+
+        vkCmdPipelineBarrier2KHR(cmd, depInfo);
     }
 }

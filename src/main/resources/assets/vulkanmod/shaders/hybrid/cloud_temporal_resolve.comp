@@ -1,8 +1,10 @@
 #version 460
 #extension GL_GOOGLE_include_directive : enable
+#extension GL_KHR_shader_subgroup_vote : enable
 
 #include "hybrid/common.glsl"
 #include "hybrid/params.glsl"
+#include "hybrid/clouds_common.glsl"
 
 layout (local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
@@ -34,6 +36,19 @@ const float MAX_CLOUD_HIT_KM = 250.0;
 const float MAX_CLOUD_RAD = 64.0;
 const float MAX_AMBIENT_SCATTER = 16.0;
 const float MAX_PIXEL_AGE = 20.0;
+
+shared vec4 sRaw[36];
+shared vec2 sAux[36];
+shared uint sTileNeedsCloud;
+
+// Exact precomputed exp(-dot(dRaw, dRaw) * 1.15) for checkerDim == 2,
+// indexed by phase = ((tPx.y & 1) << 1) | (tPx.x & 1) and tapIdx = (effD.y + 1) * 3 + (effD.x + 1).
+const float CLOUD_SPATIAL_W_2X2[4][9] = float[4][9](
+    float[9](0.27424045, 0.48736108, 0.08683461, 0.48736108, 0.86610425, 0.15431644, 0.08683461, 0.15431644, 0.02749503),
+    float[9](0.08683461, 0.48736108, 0.27424045, 0.15431644, 0.86610425, 0.48736108, 0.02749503, 0.15431644, 0.08683461),
+    float[9](0.08683461, 0.15431644, 0.02749503, 0.48736108, 0.86610425, 0.15431644, 0.27424045, 0.48736108, 0.08683461),
+    float[9](0.02749503, 0.15431644, 0.08683461, 0.15431644, 0.86610425, 0.48736108, 0.08683461, 0.48736108, 0.27424045)
+);
 
 // Exact Photon Bayer checkerboard offset matching cloud_raymarch.comp.
 ivec2 bayer4x4Offset(int frameIdx) {
@@ -96,20 +111,127 @@ void main() {
     int checkerDim = clamp(pc.z, 1, 4);
     bool hasHistory = (pc.w != 0);
 
+    int dimMode = atmo.atmoFlagsAndFrame.x;
+    int atmoFlags = atmo.atmoFlagsAndFrame.y;
+
     ivec2 tPx = ivec2(gl_GlobalInvocationID.xy);
     ivec2 outResSize = imageSize(outCloudResolved);
     ivec2 outMetaSize = imageSize(outCloudMeta);
-    if (tPx.x >= targetW || tPx.y >= targetH
-            || tPx.x >= outResSize.x || tPx.y >= outResSize.y
-            || tPx.x >= outMetaSize.x || tPx.y >= outMetaSize.y) {
+    bool inBounds = (tPx.x < targetW && tPx.y < targetH
+            && tPx.x < outResSize.x && tPx.y < outResSize.y
+            && tPx.x < outMetaSize.x && tPx.y < outMetaSize.y);
+
+    // Workgroup-uniform early exit when Overworld clouds are disabled.
+    if (dimMode != 0 || (atmoFlags & 1) == 0) {
+        if (inBounds) {
+            imageStore(outCloudResolved, tPx, vec4(0.0, 0.0, 0.0, 1.0));
+            imageStore(outCloudMeta, tPx, vec4(0.0));
+        }
         return;
     }
 
-    int dimMode = atmo.atmoFlagsAndFrame.x;
-    int atmoFlags = atmo.atmoFlagsAndFrame.y;
-    if (dimMode != 0 || (atmoFlags & 1) == 0) {
-        imageStore(outCloudResolved, tPx, vec4(0.0, 0.0, 0.0, 1.0));
-        imageStore(outCloudMeta, tPx, vec4(0.0));
+    // Terrain occlusion check BEFORE the 36-texel SMEM tile load so fully-occluded
+    // terrain/cave tiles skip inCloudRaw/inCloudAux fetches completely.
+    // Matches cloud_raymarch.comp's exact occlusion condition (nearestShellR excludes congBaseR).
+    vec2 uv = (vec2(tPx) + 0.5) / vec2(float(targetW), float(targetH));
+    bool anySky = false;
+    float maxDepth = 0.0;
+    vec2 maxDepthUv = uv;
+    float maxSceneDistKm = 0.0;
+    vec3 rayDir = vec3(0.0, 1.0, 0.0);
+    bool rayDirComputed = false;
+    bool needsCloud = false;
+
+    if (inBounds) {
+        ivec2 gSize = textureSize(gDepth, 0);
+        if (gSize.x == targetW && gSize.y == targetH) {
+            float d = texelFetch(gDepth, tPx, 0).r;
+            if (d >= 0.999999) {
+                anySky = true;
+            } else {
+                maxDepth = d;
+            }
+        } else {
+            vec2 gScale = vec2(gSize) / vec2(float(targetW), float(targetH));
+            ivec2 g0 = clamp(ivec2(floor(vec2(tPx) * gScale)), ivec2(0), gSize - 1);
+            ivec2 gSpan = clamp(ivec2(ceil(gScale)), ivec2(1), ivec2(4));
+            for (int gy = 0; gy < gSpan.y; ++gy) {
+                for (int gx = 0; gx < gSpan.x; ++gx) {
+                    ivec2 gp = min(g0 + ivec2(gx, gy), gSize - 1);
+                    float d = texelFetch(gDepth, gp, 0).r;
+                    if (d >= 0.999999) {
+                        anySky = true;
+                    } else if (d > maxDepth) {
+                        maxDepth = d;
+                        maxDepthUv = (vec2(gp) + 0.5) / vec2(gSize);
+                    }
+                }
+            }
+        }
+
+        if (anySky) {
+            needsCloud = true;
+        } else {
+            float camWorldY = weather.windBaseAndStorm.w;
+            vec3 roCloudM = vec3(0.0, CLOUD_PLANET_RADIUS_M + (camWorldY - CLOUD_SEA_LEVEL_Y) * CLOUD_SCALE, 0.0);
+            float rCamM = length(roCloudM);
+
+            float cuBaseR = weather.layerRadiiM.x;
+            float acBaseR = weather.layerRadiiM.z;
+            float ciR     = weather.highRadiiM.z;
+
+            int wFlags = weather.weatherFlagsAndFrame.x;
+            bool hasL0 = (wFlags & 4) != 0 && weather.l0CoverageAndBlend.y > 1e-3;
+            bool hasL1 = (wFlags & 8) != 0 && weather.l1Params.y > 1e-3;
+            bool hasL2 = (weather.highCloudAmounts.x > 1e-3 || weather.highCloudAmounts.y > 1e-3);
+
+            float nearestShellR = 1e9;
+            if (hasL0) nearestShellR = min(nearestShellR, cuBaseR);
+            if (hasL1) nearestShellR = min(nearestShellR, acBaseR);
+            if (hasL2) nearestShellR = min(nearestShellR, ciR);
+
+            if (nearestShellR <= 1e8) {
+                vec3 sceneRel = reconstructCamRelPos(atmo.invCurrUnjitteredVP, maxDepthUv, maxDepth);
+                float maxSceneDistM = sanitizeFloat(length(sceneRel));
+                maxSceneDistKm = maxSceneDistM * 0.001;
+                float maxSceneDistCloudM = maxSceneDistM * CLOUD_SCALE;
+
+                if (rCamM >= nearestShellR) {
+                    needsCloud = true;
+                } else if (maxSceneDistCloudM > (nearestShellR - rCamM)) {
+                    rayDir = reconstructSkyRay(atmo.invCurrUnjitteredVP, uv);
+                    rayDirComputed = true;
+                    if (!(rCamM <= cuBaseR - 80.0 && rayDir.y <= 0.0)) {
+                        float ns0, ns1;
+                        if (!(intersectCloudSphereM(roCloudM, rayDir, nearestShellR, ns0, ns1)
+                                && maxSceneDistCloudM <= max(ns1, 0.0))) {
+                            needsCloud = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Workgroup-uniform vote: skip SMEM tile load entirely for 100%-terrain/cave tiles.
+    if (gl_LocalInvocationIndex == 0u) {
+        sTileNeedsCloud = 0u;
+    }
+    memoryBarrierShared();
+    barrier();
+    if (subgroupAny(needsCloud)) {
+        if (subgroupElect()) {
+            atomicOr(sTileNeedsCloud, 1u);
+        }
+    }
+    memoryBarrierShared();
+    barrier();
+
+    if (sTileNeedsCloud == 0u) {
+        if (inBounds) {
+            imageStore(outCloudResolved, tPx, vec4(0.0, 0.0, 0.0, -1.0));
+            imageStore(outCloudMeta, tPx, vec4(0.0));
+        }
         return;
     }
 
@@ -117,6 +239,37 @@ void main() {
     ivec2 auxSize = textureSize(inCloudAux, 0);
     ivec2 rawMax = max(rawSize - 1, ivec2(0));
     ivec2 auxMax = max(auxSize - 1, ivec2(0));
+
+    // Cooperatively load the 6x6 inCloudRaw + inCloudAux neighborhood into shared memory
+    // before any per-thread early return so barrier() is 100% uniform across all 64 threads.
+    // For checkerDim == 2, an 8x8 tile maps to rawBase + [0..3], whose 3x3 halo is [rawBase-1 .. rawBase+4].
+    ivec2 baseRaw = (ivec2(gl_WorkGroupID.xy) * 8) / 2 - 1;
+    bool useShared = (checkerDim == 2)
+        && (rawSize == auxSize)
+        && (rawSize.x * 2 >= targetW)
+        && (rawSize.y * 2 >= targetH);
+
+    if (useShared) {
+        uint idx = gl_LocalInvocationIndex;
+        if (idx < 36u) {
+            int lx = int(idx % 6u);
+            int ly = int(idx / 6u);
+            ivec2 c = clamp(baseRaw + ivec2(lx, ly), ivec2(0), rawMax);
+            sRaw[idx] = texelFetch(inCloudRaw, c, 0);
+            sAux[idx] = texelFetch(inCloudAux, c, 0).rg;
+        }
+        memoryBarrierShared();
+        barrier();
+    }
+
+    if (!inBounds) {
+        return;
+    }
+    if (!needsCloud) {
+        imageStore(outCloudResolved, tPx, vec4(0.0, 0.0, 0.0, -1.0));
+        imageStore(outCloudMeta, tPx, vec4(0.0));
+        return;
+    }
 
     int frameIdx = atmo.atmoFlagsAndFrame.z;
     ivec2 activeOffset = (checkerDim == 4)
@@ -126,15 +279,77 @@ void main() {
 
     ivec2 centerRaw = clamp(tPx / checkerDim, ivec2(0), rawMax);
     ivec2 centerAuxCoord = clamp(tPx / checkerDim, ivec2(0), auxMax);
-    vec4 centerRawVal = texelFetch(inCloudRaw, centerRaw, 0);
-    vec2 centerAuxVal = texelFetch(inCloudAux, centerAuxCoord, 0).rg;
+    ivec2 localCenter = centerRaw - baseRaw;
+    vec4 centerRawVal;
+    vec2 centerAuxVal;
+    if (useShared) {
+        int centerSIdx = localCenter.y * 6 + localCenter.x;
+        centerRawVal = sRaw[centerSIdx];
+        centerAuxVal = sAux[centerSIdx];
+    } else {
+        centerRawVal = texelFetch(inCloudRaw, centerRaw, 0);
+        centerAuxVal = texelFetch(inCloudAux, centerAuxCoord, 0).rg;
+    }
 
     bool centerValid = isValidVec4(centerRawVal) && centerRawVal.a >= 0.0;
     float centerDistKm = (centerValid && !isnan(centerAuxVal.r) && !isinf(centerAuxVal.r) && centerAuxVal.r > 0.0)
             ? clamp(centerAuxVal.r, 0.02, MAX_CLOUD_HIT_KM)
             : 0.0;
 
-    // Direct 3x3 neighborhood fetch on inCloudRaw/inCloudAux for spatial fallback & soft AABB.
+    // Fast path for stationary non-sampled checkerboard pixels (~75% of sky pixels):
+    // When validPrev && motionPx <= 0.85, clampW == 0.0 so the entire 3x3 neighborhood
+    // reduction + 18 exp() calls + AABB computation are dead and can be skipped completely.
+    if (!isCurrSample && hasHistory && centerValid && centerDistKm > 0.0) {
+        if (!rayDirComputed) {
+            rayDir = reconstructSkyRay(atmo.invCurrUnjitteredVP, uv);
+            rayDirComputed = true;
+        }
+        vec3 currCamRel = rayDir * (centerDistKm * 1000.0);
+        vec2 windWorldXZ = selectLayerWorldWindXZ(currCamRel, centerDistKm);
+        float dt = clamp(weather.simTimeAndDt.y, 0.0, 0.05);
+
+        vec3 prevCamRel = currCamRel + vec3(windWorldXZ.x, 0.0, windWorldXZ.y) * dt + vol.cameraDeltaAndNear.xyz;
+        vec4 prevClip = atmo.prevUnjitteredVP * vec4(prevCamRel, 1.0);
+        if (prevClip.w > 0.001) {
+            vec2 prevNdc = prevClip.xy / prevClip.w;
+            vec2 prevUV = vec2(prevNdc.x * 0.5 + 0.5, 0.5 - prevNdc.y * 0.5);
+            if (all(greaterThanEqual(prevUV, vec2(0.0))) && all(lessThanEqual(prevUV, vec2(1.0)))) {
+                float motionPx = length((prevUV - uv) * vec2(float(targetW), float(targetH)));
+                if (motionPx <= 0.85) {
+                    vec4 gatherA = textureGather(inCloudResolvedPrev, prevUV, 3);
+                    float minPrevA = min(min(gatherA.x, gatherA.y), min(gatherA.z, gatherA.w));
+                    vec3 prevMeta = textureLod(inCloudMetaPrev, prevUV, 0.0).rgb;
+                    float prevHitKm = prevMeta.r;
+                    bool validPrev = minPrevA >= 0.0 && !isnan(prevHitKm) && !isinf(prevHitKm) && prevHitKm > 0.0;
+                    if (validPrev) {
+                        float clampedPrevHitKm = clamp(prevHitKm, 0.02, MAX_CLOUD_HIT_KM);
+                        bool distOk = abs(centerDistKm - clampedPrevHitKm) <= max(centerDistKm, clampedPrevHitKm) * 0.35;
+                        bool terrainOk = anySky || (maxSceneDistKm >= max(centerDistKm, clampedPrevHitKm) * 0.92);
+                        if (distOk && terrainOk) {
+                            vec4 rawHist = textureLod(inCloudResolvedPrev, prevUV, 0.0);
+                            float pixelAge = clamp(sanitizeFloat(prevMeta.g), 0.0, 1.0) * MAX_PIXEL_AGE;
+                            float prevAmb = sanitizeFloatMax(prevMeta.b, MAX_AMBIENT_SCATTER);
+                            float newAge = min(pixelAge + 1.0, MAX_PIXEL_AGE);
+
+                            imageStore(outCloudResolved, tPx, vec4(
+                                sanitizeRgb(max(rawHist.rgb, vec3(0.0)), MAX_CLOUD_RAD),
+                                clamp(sanitizeFloat(rawHist.a), 0.0, 1.0)
+                            ));
+                            imageStore(outCloudMeta, tPx, vec4(
+                                sanitizeFloatMax(clampedPrevHitKm, MAX_CLOUD_HIT_KM),
+                                clamp(sanitizeFloat(newAge * (1.0 / MAX_PIXEL_AGE)), 0.0, 1.0),
+                                sanitizeFloatMax(prevAmb, MAX_AMBIENT_SCATTER),
+                                0.0
+                            ));
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Direct 3x3 neighborhood fetch on inCloudRaw/inCloudAux (via shared memory when checkerDim == 2).
     vec4 spatialSum = vec4(0.0);
     float distSum = 0.0;
     float ambSum = 0.0;
@@ -148,16 +363,29 @@ void main() {
     float crossCount = 0.0;
     float minDistKm = 1e6;
 
+    int phaseIdx = ((tPx.y & 1) << 1) | (tPx.x & 1);
     vec2 rawPosF = (vec2(tPx) + 0.5) / float(checkerDim) - 0.5;
     for (int dy = -1; dy <= 1; ++dy) {
         for (int dx = -1; dx <= 1; ++dx) {
             ivec2 nRaw = clamp(centerRaw + ivec2(dx, dy), ivec2(0), rawMax);
-            ivec2 nAux = clamp(centerRaw + ivec2(dx, dy), ivec2(0), auxMax);
-            vec4 nVal = texelFetch(inCloudRaw, nRaw, 0);
+            vec4 nVal;
+            int sIdx = 0;
+            if (useShared) {
+                sIdx = (localCenter.y + dy) * 6 + (localCenter.x + dx);
+                nVal = sRaw[sIdx];
+            } else {
+                nVal = texelFetch(inCloudRaw, nRaw, 0);
+            }
             if (!isValidVec4(nVal) || nVal.a < 0.0) {
                 continue;
             }
-            vec2 auxVal = texelFetch(inCloudAux, nAux, 0).rg;
+            vec2 auxVal;
+            if (useShared) {
+                auxVal = sAux[sIdx];
+            } else {
+                ivec2 nAux = clamp(centerRaw + ivec2(dx, dy), ivec2(0), auxMax);
+                auxVal = texelFetch(inCloudAux, nAux, 0).rg;
+            }
             vec4 safeVal = vec4(sanitizeRgb(nVal.rgb, MAX_CLOUD_RAD), clamp(nVal.a, 0.0, 1.0));
             float nDistKm = (!isnan(auxVal.r) && !isinf(auxVal.r) && auxVal.r > 0.0)
                     ? clamp(auxVal.r, 0.02, MAX_CLOUD_HIT_KM)
@@ -167,8 +395,15 @@ void main() {
             }
             float nAmb = sanitizeFloatMax(auxVal.g, MAX_AMBIENT_SCATTER);
 
-            vec2 dRaw = vec2(nRaw) - rawPosF;
-            float w = exp(-dot(dRaw, dRaw) * 1.15);
+            float w;
+            if (checkerDim == 2) {
+                ivec2 effD = nRaw - centerRaw;
+                int tapIdx = (effD.y + 1) * 3 + (effD.x + 1);
+                w = CLOUD_SPATIAL_W_2X2[phaseIdx][tapIdx];
+            } else {
+                vec2 dRaw = vec2(nRaw) - rawPosF;
+                w = exp(-dot(dRaw, dRaw) * 1.15);
+            }
             if (isCurrSample && dx == 0 && dy == 0) {
                 w *= 1.5;
             }
@@ -218,35 +453,11 @@ void main() {
             ? sanitizeFloatMax(centerAuxVal.g, MAX_AMBIENT_SCATTER)
             : sanitizeFloatMax(ambSum / wSum, MAX_AMBIENT_SCATTER);
 
-    // Depth consistency check for completely foreground-covered target pixel.
-    ivec2 gSize = textureSize(gDepth, 0);
-    vec2 uv = (vec2(tPx) + 0.5) / vec2(float(targetW), float(targetH));
-    vec2 gScale = vec2(gSize) / vec2(float(targetW), float(targetH));
-    ivec2 g0 = clamp(ivec2(floor(vec2(tPx) * gScale)), ivec2(0), gSize - 1);
-    ivec2 gSpan = clamp(ivec2(ceil(gScale)), ivec2(1), ivec2(4));
-    bool anySky = false;
-    float maxDepth = 0.0;
-    vec2 maxDepthUv = uv;
-    for (int gy = 0; gy < gSpan.y; ++gy) {
-        for (int gx = 0; gx < gSpan.x; ++gx) {
-            ivec2 gp = min(g0 + ivec2(gx, gy), gSize - 1);
-            float d = texelFetch(gDepth, gp, 0).r;
-            if (d >= 0.999999) {
-                anySky = true;
-            } else if (d > maxDepth) {
-                maxDepth = d;
-                maxDepthUv = (vec2(gp) + 0.5) / vec2(gSize);
-            }
-        }
-    }
-    if (!anySky) {
-        vec3 sceneRel = reconstructCamRelPos(atmo.invCurrUnjitteredVP, maxDepthUv, maxDepth);
-        float maxSceneDistKm = sanitizeFloat(length(sceneRel)) * 0.001;
-        if (maxSceneDistKm < tHitKm * 0.92) {
-            imageStore(outCloudResolved, tPx, vec4(0.0, 0.0, 0.0, -1.0));
-            imageStore(outCloudMeta, tPx, vec4(0.0));
-            return;
-        }
+    // Depth consistency check for terrain poking inside the cloud shell.
+    if (!anySky && maxSceneDistKm < tHitKm * 0.92) {
+        imageStore(outCloudResolved, tPx, vec4(0.0, 0.0, 0.0, -1.0));
+        imageStore(outCloudMeta, tPx, vec4(0.0));
+        return;
     }
 
     vec4 resolved = spatialFallback;
@@ -256,7 +467,9 @@ void main() {
     float disoccFlag = 1.0;
 
     if (hasHistory) {
-        vec3 rayDir = reconstructSkyRay(atmo.invCurrUnjitteredVP, uv);
+        if (!rayDirComputed) {
+            rayDir = reconstructSkyRay(atmo.invCurrUnjitteredVP, uv);
+        }
         float reprojDistKm = (tHitKm > 0.0) ? tHitKm : minDistKm;
         vec3 currCamRel = rayDir * (reprojDistKm * 1000.0);
         vec2 windWorldXZ = selectLayerWorldWindXZ(currCamRel, reprojDistKm);

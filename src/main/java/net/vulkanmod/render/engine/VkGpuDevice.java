@@ -38,6 +38,7 @@ import org.slf4j.Logger;
 
 import java.nio.ByteBuffer;
 import java.util.*;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.BiFunction;
 import java.util.function.Supplier;
 
@@ -258,6 +259,8 @@ public class VkGpuDevice implements GpuDevice {
         }
 
         this.shaderCache.clear();
+        DEFER_TO_FORWARD_CACHE.clear();
+        ENTITY_PIXEL_ART_CACHE.clear();
     }
 
     @Override
@@ -792,13 +795,29 @@ public class VkGpuDevice implements GpuDevice {
                 || hasAnySegment(fragPath, FWD_OVERLAY_SEGMENTS);
     }
 
+    private static final ConcurrentHashMap<RenderPipeline, Boolean> DEFER_TO_FORWARD_CACHE = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<RenderPipeline, Boolean> ENTITY_PIXEL_ART_CACHE = new ConcurrentHashMap<>();
+
     /**
      * Returns {@code true} if a blended world-pass pipeline should be deferred into
      * {@code ForwardEntityPassManager} and replayed onto linear HDR {@code hdrColor}
      * after {@code TranslucentPassManager} (solving MRT blended {@code writeExtraMrt=false} dropout).
      */
     public static boolean shouldDeferToForwardPass(RenderPipeline renderPipeline) {
-        if (renderPipeline == null || renderPipeline.getBlendFunction().isEmpty()) {
+        if (renderPipeline == null) {
+            return false;
+        }
+        Boolean cached = DEFER_TO_FORWARD_CACHE.get(renderPipeline);
+        if (cached != null) {
+            return cached;
+        }
+        boolean result = computeShouldDeferToForwardPass(renderPipeline);
+        DEFER_TO_FORWARD_CACHE.putIfAbsent(renderPipeline, result);
+        return result;
+    }
+
+    private static boolean computeShouldDeferToForwardPass(RenderPipeline renderPipeline) {
+        if (renderPipeline.getBlendFunction().isEmpty()) {
             return false;
         }
         String pipePath = renderPipeline.getLocation().getPath();
@@ -832,6 +851,16 @@ public class VkGpuDevice implements GpuDevice {
         if (renderPipeline == null) {
             return false;
         }
+        Boolean cached = ENTITY_PIXEL_ART_CACHE.get(renderPipeline);
+        if (cached != null) {
+            return cached;
+        }
+        boolean result = computeIsHybridEntityPixelArtPipeline(renderPipeline);
+        ENTITY_PIXEL_ART_CACHE.putIfAbsent(renderPipeline, result);
+        return result;
+    }
+
+    private static boolean computeIsHybridEntityPixelArtPipeline(RenderPipeline renderPipeline) {
         String pipePath = renderPipeline.getLocation().getPath();
         String fragPath = renderPipeline.getFragmentShader().getPath();
         if (hasAnySegment(pipePath, MRT_EXCLUDED_SEGMENTS)
@@ -1194,7 +1223,19 @@ public class VkGpuDevice implements GpuDevice {
 
         return src + postMainUndefs + """
                 void main() {
-                #ifndef HYBRID_DISCARD_SHADOW
+                #ifdef HYBRID_DISCARD_SHADOW
+                    // Dynamically-uniform early discard before _orig_main() skips blob-shadow texture/fog work
+                    // while keeping _orig_main() and MRT outputs statically reachable for SPIR-V reflection.
+                    if (HybridRenderSize4.x >= -1.0) {
+                        discard;
+                    }
+                    fragColor = vec4(0.0);
+                    _orig_main();
+                    _mrtAlbedo = fragColor;
+                    _mrtNormalMat = vec4(0.0);
+                    _mrtMotion = vec2(0.0);
+                    _mrtEmissive = vec4(0.0);
+                #else
                     vec2 _uv = gl_FragCoord.xy / max(HybridRenderSize4.xy, vec2(1.0));
                 #ifdef HYBRID_HAS_CAMREL_POS
                     vec3 _camRel = _hybridCamRelPos;
@@ -1206,18 +1247,8 @@ public class VkGpuDevice implements GpuDevice {
                 #endif
                     vec3 _dpdx = dFdx(_camRel);
                     vec3 _dpdy = dFdy(_camRel);
-                #endif
                     fragColor = vec4(0.0);
                     _orig_main();
-                #ifdef HYBRID_DISCARD_SHADOW
-                    if (HybridRenderSize4.x < -1.0) {
-                        _mrtAlbedo = fragColor;
-                        _mrtNormalMat = vec4(0.0);
-                        _mrtMotion = vec2(0.0);
-                        _mrtEmissive = vec4(0.0);
-                    }
-                    discard;
-                #else
                     vec3 _N;
                 #ifdef HYBRID_HAS_VERTEX_NORMAL
                     float _vnLen = length(_hybridWorldNormal);
@@ -1607,7 +1638,14 @@ public class VkGpuDevice implements GpuDevice {
                 }
 
                 void main() {
-                #ifndef HYBRID_DISCARD_SHADOW
+                #ifdef HYBRID_DISCARD_SHADOW
+                    if (HybridRenderSize4.x >= -1.0) {
+                        discard;
+                    }
+                    fragColor = vec4(0.0);
+                    _orig_main();
+                    _fwdHdrColor = fragColor;
+                #else
                 #ifdef HYBRID_HAS_CAMREL_POS
                     vec3 _camRel = _hybridCamRelPos;
                 #else
@@ -1619,15 +1657,8 @@ public class VkGpuDevice implements GpuDevice {
                 #endif
                     vec3 _dpdx = dFdx(_camRel);
                     vec3 _dpdy = dFdy(_camRel);
-                #endif
                     fragColor = vec4(0.0);
                     _orig_main();
-                #ifdef HYBRID_DISCARD_SHADOW
-                    if (HybridRenderSize4.x < -1.0) {
-                        _fwdHdrColor = fragColor;
-                    }
-                    discard;
-                #else
                     vec3 _albedoLin = pow(max(fragColor.rgb, vec3(0.0)), vec3(2.2));
                     float _outAlpha = fragColor.a;
                 #ifdef HYBRID_OPAQUE_ALPHA

@@ -158,7 +158,7 @@ void main() {
         }
     }
 
-    // Cirrus 1-tap analytical column shadow
+    // Cirrus 1-tap analytical column shadow (curl-free fast base density for soft BSM .b channel)
     if (weather.highCloudAmounts.x > 1e-3 || weather.highCloudAmounts.y > 1e-3) {
         float ciR = weather.highRadiiM.z;
         float ciThick = max(weather.highRadiiM.w, 100.0);
@@ -166,7 +166,7 @@ void main() {
         if (intersectCloudSphereM(roCloud, rd, ciR, t0, t1) && t1 > 0.0) {
             vec3 pCi = roCloud + rd * t1;
             float distFade = exp2(-distFadeStrength * length(pCi.xz));
-            float dCi = evalCirrusDensity(
+            float dCi = evalCirrusDensitySimple(
                 pCi.xz, 0.5, camCloudXZ,
                 weather.advectL2AndCongestusXZ.xy, weather.windL2AndCongestusXZ.xy,
                 weather.highCloudAmounts.x, weather.highCloudAmounts.y,

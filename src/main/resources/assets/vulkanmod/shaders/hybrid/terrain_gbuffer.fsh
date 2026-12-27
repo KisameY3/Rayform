@@ -69,33 +69,37 @@ float evalEmissionMask(uint matId, vec3 texRgb) {
     return 1.0;
 }
 
-vec2 sampleNearestUV(vec2 uv, vec2 pixelSize, vec2 du, vec2 dv, vec2 texelScreenSize) {
-    vec2 safePixelSize = max(pixelSize, vec2(1e-6));
+vec4 sampleTerrainRaw(vec2 uv, float eyeDepth) {
+    vec2 du = dFdx(uv);
+    vec2 dv = dFdy(uv);
+    // Beyond 24m, 16x16 block texels are ~1px or sub-pixel at internal res: skip pixel-art snap
+    // ALU while keeping unconditional quad derivatives to avoid non-uniform derivative UB.
+    if (eyeDepth > 24.0) {
+        return textureGrad(Sampler0, uv, du, dv);
+    }
+    vec2 safePixelSize = max(TexelSize, vec2(1e-6));
     vec2 uvTexelCoords = uv / safePixelSize;
     vec2 texelCenter = round(uvTexelCoords) - 0.5;
     vec2 texelOffset = uvTexelCoords - texelCenter;
 
-    texelOffset = (texelOffset - 0.5) * safePixelSize / max(texelScreenSize, vec2(1e-6)) + 0.5;
-    texelOffset = clamp(texelOffset, 0.0, 1.0);
-    return (texelCenter + texelOffset) * safePixelSize;
-}
-
-vec4 sampleTerrainRaw(vec2 uv) {
-    vec2 du = dFdx(uv);
-    vec2 dv = dFdy(uv);
-    vec2 texelScreenSize = sqrt(du * du + dv * dv);
-    vec2 snappedUV = sampleNearestUV(uv, TexelSize, du, dv, texelScreenSize);
+    vec2 invFootprint = inversesqrt(max(du * du + dv * dv, vec2(1e-12)));
+    texelOffset = clamp((texelOffset - 0.5) * safePixelSize * invFootprint + 0.5, 0.0, 1.0);
+    vec2 snappedUV = (texelCenter + texelOffset) * safePixelSize;
     return textureGrad(Sampler0, snappedUV, du, dv);
 }
 
 void main() {
-    vec4 texSample = sampleTerrainRaw(texCoord0);
+    vec4 texSample = sampleTerrainRaw(texCoord0, currUnjitteredClip.w);
     vec4 albedo = texSample * vertexColor;
     if (albedo.a < AlphaCutout) {
         discard;
     }
 
-    vec3 normal = length(worldNormal) > 1e-6 ? normalize(worldNormal) : vec3(0.0, 1.0, 0.0);
+    // terrain_gbuffer.vsh already outputs unit normals; flat block faces stay unit-length across interpolation.
+    float nLenSq = dot(worldNormal, worldNormal);
+    vec3 normal = (abs(nLenSq - 1.0) <= 1e-3)
+        ? worldNormal
+        : ((nLenSq > 1e-12) ? (worldNormal * inversesqrt(nLenSq)) : vec3(0.0, 1.0, 0.0));
 
     uint materialId = materialAttr & 0xFu;
     if (materialId == 0u) {
