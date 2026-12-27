@@ -51,6 +51,7 @@ layout (binding = 0) uniform TranslucentUB {
     vec4 TranslucentRainRipple4;// x = rainLevel, y = rippleGridActive, zw = visualSunDir.xz
     mat4 CloudShadowVP;
     vec4 CloudShadowBounds;     // x = originX, y = originZ, z = halfExtent, w = active
+    vec4 TranslucentCloudMeta4; // x = cloudsEnabled, y = camWorldY, zw = (currJitterX / renderW, currJitterY / renderH)
 };
 
 layout (binding = 3) uniform sampler2D Sampler0;
@@ -67,6 +68,8 @@ layout (binding = 15) uniform sampler3D VoxelAlbedoEmit;
 layout (binding = 20) uniform sampler2D SkyCloudEnvLUT;
 layout (binding = 21) uniform sampler3D AerialPerspectiveLUT;
 layout (binding = 22) uniform sampler2D BeerShadowMap;
+layout (binding = 24) uniform sampler2D CloudResolved;
+layout (binding = 25) uniform sampler2D CloudMeta;
 
 layout (binding = 9, std430) readonly buffer EmissiveLightsBuf {
     EmissiveLight lights[];
@@ -583,10 +586,19 @@ vec3 sampleIrcAirSmooth(vec3 posCamRel, vec3 N, float skyLight, int dimMode, vec
     return mix(skyAmb, ircVal, smoothstep(0.05, 0.70, val.a));
 }
 
+vec4 sampleFroxelFog(vec2 uv, float dist, int froxelZ, float sliceBiasWeight) {
+    float invZ = 1.0 / float(max(froxelZ, 1));
+    float minW = 0.5 * invZ;
+    float maxW = 1.0 - minW;
+    float rawW = sqrt(clamp((dist - 0.5) / (320.0 - 0.5), 0.0, 1.0));
+    float fogW = clamp(max(rawW - (0.5 * sliceBiasWeight) * invZ, minW), minW, maxW);
+    vec4 fog = texture(FroxelAccum, vec3(uv, fogW));
+    float nearFade = smoothstep(0.0, minW, rawW);
+    return mix(vec4(0.0, 0.0, 0.0, 1.0), fog, nearFade);
+}
+
 vec4 sampleFroxelFog(vec2 uv, float dist, int froxelZ) {
-    float minW = 0.5 / float(froxelZ);
-    float fogW = clamp(sqrt(clamp((dist - 0.5) / (320.0 - 0.5), 0.0, 1.0)), minW, 1.0 - minW);
-    return texture(FroxelAccum, vec3(uv, fogW));
+    return sampleFroxelFog(uv, dist, froxelZ, 1.0);
 }
 
 // Depth-aware 2x2 upsample of BlockFogHalf.
@@ -679,24 +691,75 @@ vec3 evalWaterSkyAndCloudsFromEnv(
     if (precomputedBsm >= 0.0) {
         cloudTrans = precomputedBsm;
     } else if (CloudShadowBounds.w > 0.5) {
-        cloudTrans = sampleBeerShadowMap(BeerShadowMap, CloudShadowVP, camRelPos, CloudShadowBounds);
+        float bsmAltGate = 1.0 - smoothstep(190.0, 305.0, worldPos.y);
+        if (bsmAltGate > 0.001) {
+            cloudTrans = mix(1.0, sampleBeerShadowMap(BeerShadowMap, CloudShadowVP, camRelPos, CloudShadowBounds), bsmAltGate);
+        }
     }
     return sky * skyGate;
 }
 
-vec3 evalOverworldBorderFogColor(vec3 rayDir) {
-    vec3 skyAtRay = sampleTranslucentSkyView(rayDir);
-    if (rayDir.y > 0.0) {
-        vec3 envAtRay = sampleSkyCloudEnv(rayDir);
-        float envBlend = smoothstep(0.0, 0.06, rayDir.y);
-        skyAtRay = mix(skyAtRay, envAtRay, envBlend);
+vec3 evalOverworldBorderFogColor(vec3 rayDir, float farFade) {
+    vec2 sXZ = TranslucentRainRipple4.zw;
+    vec3 visSunXZ = (dot(sXZ, sXZ) > 1e-6) ? vec3(sXZ.x, 0.0, sXZ.y) : vec3(0.0, 0.0, 1.0);
+    float camR = ATMO_BOTTOM_RADIUS_KM + max(((TranslucentCamTime4.y - 62.0) * 0.001 + 0.20), 0.05);
+    return evalOverworldBorderFogColor(
+        rayDir,
+        visSunXZ,
+        camR,
+        SunColorAndElev.w,
+        TranslucentRainRipple4.x,
+        farFade,
+        SkyViewLUT
+    );
+}
+
+// Sentinel-safe cloud sampler mirroring volumetric_composite.comp:sampleCloudResolvedSafe.
+// Prevents bilinear filtering from blending -1.0 terrain-occluded sentinels into valid cloud texels.
+vec4 sampleCloudResolvedTranslucent(vec2 cloudUv, out float outHitKm) {
+    outHitKm = 0.0;
+    ivec2 cSize = max(textureSize(CloudResolved, 0), ivec2(1));
+    vec4 a4 = textureGather(CloudResolved, cloudUv, 3);
+    float minA = min(min(a4.x, a4.y), min(a4.z, a4.w));
+    if (!any(isnan(a4)) && !any(isinf(a4)) && minA >= 0.0) {
+        vec4 s = textureLod(CloudResolved, cloudUv, 0.0);
+        ivec2 px = clamp(ivec2(floor(cloudUv * vec2(cSize))), ivec2(0), cSize - 1);
+        float hitKm = texelFetch(CloudMeta, px, 0).r;
+        outHitKm = (!isnan(hitKm) && !isinf(hitKm) && hitKm > 0.0) ? hitKm : 0.0;
+        return vec4(sanitizeRgb(s.rgb, 32.0), clamp(s.a, 0.0, 1.0));
     }
-    vec3 horizXZ = (length(rayDir.xz) > 1e-4)
-            ? normalize(vec3(rayDir.x, 0.0, rayDir.z))
-            : vec3(1.0, 0.0, 0.0);
-    vec3 belowHorizDir = normalize(vec3(horizXZ.x, -0.10, horizXZ.z));
-    float hWeight = evalOverworldBorderFogHorizonWeight(rayDir, SunColorAndElev.w, TranslucentRainRipple4.x);
-    return mix(skyAtRay, sampleTranslucentSkyView(belowHorizDir), hWeight);
+
+    vec2 f = cloudUv * vec2(cSize) - 0.5;
+    ivec2 base = ivec2(floor(f));
+    vec2 frac = clamp(f - vec2(base), vec2(0.0), vec2(1.0));
+    float wts[4] = float[4](
+        (1.0 - frac.x) * (1.0 - frac.y),
+        frac.x * (1.0 - frac.y),
+        (1.0 - frac.x) * frac.y,
+        frac.x * frac.y
+    );
+    ivec2 offs[4] = ivec2[4](ivec2(0, 0), ivec2(1, 0), ivec2(0, 1), ivec2(1, 1));
+    vec4 sum = vec4(0.0);
+    float hitSum = 0.0;
+    float wSum = 0.0;
+    for (int i = 0; i < 4; ++i) {
+        ivec2 p = clamp(base + offs[i], ivec2(0), cSize - 1);
+        vec4 s = texelFetch(CloudResolved, p, 0);
+        if (!any(isnan(s)) && !any(isinf(s)) && s.a >= 0.0) {
+            float wi = wts[i];
+            sum += vec4(sanitizeRgb(s.rgb, 32.0), clamp(s.a, 0.0, 1.0)) * wi;
+            float hk = texelFetch(CloudMeta, p, 0).r;
+            if (!isnan(hk) && !isinf(hk) && hk > 0.0) {
+                hitSum += hk * wi;
+            }
+            wSum += wi;
+        }
+    }
+    if (wSum > 1e-5) {
+        outHitKm = hitSum / wSum;
+        return sum / wSum;
+    }
+    return vec4(0.0, 0.0, 0.0, -1.0);
 }
 
 void evalAerialPerspectiveTranslucent(
@@ -705,14 +768,16 @@ void evalAerialPerspectiveTranslucent(
 ) {
     apScatter = vec3(0.0);
     apTrans = 1.0;
-    if (dimMode != 0 || fogMode != 0 || isUnderwater || dist <= 280.0 || TranslucentEnvMeta4.w <= 192.0) {
+    if (dimMode != 0 || fogMode != 0 || isUnderwater || dist <= 48.0) {
         return;
     }
-    float apGate = evalSkyGate(clamp(skyLightNorm, 0.0, 1.0)) * smoothstep(280.0, 480.0, dist) * 0.55;
+    float apGate = evalSkyGate(clamp(skyLightNorm, 0.0, 1.0)) * smoothstep(48.0, 160.0, dist) * 0.50;
     if (apGate <= 0.001) {
         return;
     }
-    float apW = clamp(sqrt(clamp(dist / 2048.0, 0.0, 1.0)), 0.5 / 32.0, 1.0 - 0.5 / 32.0);
+    float renderDistBlocks = (TranslucentEnvMeta4.w > 16.0) ? TranslucentEnvMeta4.w : 256.0;
+    float apMaxDistM = max(renderDistBlocks, 64.0);
+    float apW = clamp(sqrt(clamp(dist / apMaxDistM, 0.0, 1.0)), 0.5 / 32.0, 1.0 - 0.5 / 32.0);
     vec4 ap = texture(AerialPerspectiveLUT, vec3(uv, apW));
     vec3 rawScatter = sanitizeRgb(ap.rgb, HDR_CLAMP_MAX);
     float rawTrans = (isnan(ap.a) || isinf(ap.a)) ? 1.0 : clamp(ap.a, 0.0, 1.0);
@@ -720,7 +785,7 @@ void evalAerialPerspectiveTranslucent(
     apTrans = mix(1.0, rawTrans, apGate);
 }
 
-float evalDistanceHorizonFade(vec2 uv, float dist, int froxelZ, int dimMode, int fogMode, vec3 sunDir, vec3 envFogLin, bool isUnderwater, float uwDist, float precomputedOwFarFade, vec3 preApScatter, float preApTrans, out vec3 haze) {
+float evalDistanceHorizonFade(vec2 uv, float dist, int froxelZ, int dimMode, int fogMode, vec3 sunDir, vec3 envFogLin, bool isUnderwater, float uwDist, float precomputedOwFarFade, out vec3 haze) {
     if (fogMode == 2) { haze = max(envFogLin * 1.4, vec3(0.45, 0.09, 0.015)); return exp(-max(dist - 1.5, 0.0) * 0.45); }
     if (fogMode == 3) { haze = mix(vec3(0.42, 0.54, 0.68), envFogLin * 1.25, 0.5); return exp(-max(dist - 2.0, 0.0) * 0.30); }
     if (fogMode == 4) { haze = vec3(0.002, 0.002, 0.003); return exp(-max(dist - 2.5, 0.0) * 0.42); }
@@ -755,7 +820,7 @@ float evalDistanceHorizonFade(vec2 uv, float dist, int froxelZ, int dimMode, int
         haze = getDimBackdrop(dimMode, envFogLin) * skyFog.a + skyFog.rgb;
         return farFade;
     }
-    // Overworld unified Photon border fog matching volumetric_composite.comp (cloud-free border fog -> AP -> FroxelAccum).
+    // Overworld single-count border fog matching volumetric_composite.comp (NO AP on top of borderFogColor).
     float fogEnd = max(renderDistBlocks - 8.0, 32.0);
     vec3 rayDir = camRelPos / max(dist, 1e-4);
     float farFade = (precomputedOwFarFade >= 0.0)
@@ -763,10 +828,9 @@ float evalDistanceHorizonFade(vec2 uv, float dist, int froxelZ, int dimMode, int
             : evalOverworldBorderFogTrans(camRelPos, rayDir, fogEnd, TranslucentRainRipple4.x,
                     max(evalSkyGate(clamp(skyLightNorm, 0.0, 1.0)), smoothstep(0.05, 0.45, clamp(TranslucentRenderSize4.w, 0.0, 1.0))));
     if (farFade >= 0.9999) { haze = vec3(0.0); return 1.0; }
-    vec3 borderFogColor = evalOverworldBorderFogColor(rayDir);
-    borderFogColor = borderFogColor * preApTrans + preApScatter;
+    vec3 borderFogColor = evalOverworldBorderFogColor(rayDir, farFade);
     float skyFogDist = min(320.0, renderDistBlocks);
-    vec4 skyFog = sampleFroxelFog(uv, skyFogDist, froxelZ);
+    vec4 skyFog = sampleFroxelFog(uv, skyFogDist, froxelZ, 0.0);
     haze = borderFogColor * skyFog.a + skyFog.rgb;
     return farFade;
 }
@@ -777,7 +841,7 @@ vec3 applyDistanceHorizonFade(vec3 col, vec2 uv, float dist, int froxelZ, int di
     evalAerialPerspectiveTranslucent(uv, dist, dimMode, fogMode, isUnderwater, apScatter, apTrans);
     col = col * apTrans + apScatter;
     vec3 haze = vec3(0.0);
-    float farFade = evalDistanceHorizonFade(uv, dist, froxelZ, dimMode, fogMode, sunDir, envFogLin, isUnderwater, uwDist, -1.0, apScatter, apTrans, haze);
+    float farFade = evalDistanceHorizonFade(uv, dist, froxelZ, dimMode, fogMode, sunDir, envFogLin, isUnderwater, uwDist, -1.0, haze);
     return mix(haze, col, farFade);
 }
 
@@ -832,10 +896,35 @@ void main() {
             ? pow(vec3(0.10, 0.56, 0.94), vec3(((dimMode == 0) ? uwDist : surfDist) * 0.045))
             : vec3(1.0);
 
+    // Foreground volumetric cloud occlusion (fixes water/translucents bleeding through clouds when camera is above clouds).
+    // Cave-guarded via cloudCaveGate so high-altitude mountain caves (Y > 175) stay 0% leak-free.
+    bool hasFgCloud = false;
+    float fgBlend = 0.0;
+    float fgT = 1.0;
+    float fgHitM = surfDist;
+    vec3 fgRgb = vec3(0.0);
+    float cloudCaveGate = max(evalSkyGate(skyLight), smoothstep(0.05, 0.45, eyeSkyLight));
+    if (TranslucentCloudMeta4.x > 0.5 && cloudCaveGate > 0.001 && dimMode == 0 && fogMode == 0 && !isUnderwater
+            && surfDist > 4.0 && max(TranslucentCloudMeta4.y, worldPos.y) > 175.0) {
+        vec2 cloudUv = clamp(uv + TranslucentCloudMeta4.zw, vec2(0.0), vec2(1.0));
+        float fgHitKm = 0.0;
+        vec4 fgCloud = sampleCloudResolvedTranslucent(cloudUv, fgHitKm);
+        if (fgCloud.a >= 0.0 && fgCloud.a < 0.999 && fgHitKm > 0.0 && fgHitKm * 1000.0 < surfDist) {
+            fgHitM = fgHitKm * 1000.0;
+            fgBlend = smoothstep(0.0, 12.0, surfDist - fgHitM) * cloudCaveGate;
+            if (fgBlend > 0.001) {
+                fgT = mix(1.0, clamp(fgCloud.a, 0.0, 1.0), fgBlend);
+                fgRgb = sanitizeRgb(fgCloud.rgb, 32.0) * fgBlend;
+                hasFgCloud = true;
+            }
+        }
+    }
+
     if (matId == MAT_EMISSIVE) {
         vec3 texLin = pow(max(tex.rgb, vec3(0.0)), vec3(2.2));
         vec3 frontBf = sampleFrontBlockFog(uv, surfDist, dimMode, fogMode, isUnderwater);
         vec3 portalGlow = texLin * (2.60 + 1.40 * dot(texLin, vec3(0.2126, 0.7152, 0.0722)));
+        vec4 emFog = vec4(0.0, 0.0, 0.0, 1.0);
         if (dimMode == 0 && fogMode == 0 && !isUnderwater) {
             float renderDistBlocks = (TranslucentEnvMeta4.w > 16.0) ? TranslucentEnvMeta4.w : 256.0;
             float fogEnd = max(renderDistBlocks - 8.0, 32.0);
@@ -843,22 +932,29 @@ void main() {
             float skyBorderGate = max(evalSkyGate(skyLight), smoothstep(0.05, 0.45, eyeSkyLight));
             vec3 rayDir = camRelPos / max(surfDist, 1e-4);
             float farFade = evalOverworldBorderFogTrans(camRelPos, rayDir, fogEnd, TranslucentRainRipple4.x, skyBorderGate);
-            if (farFade < 0.9999) {
-                portalGlow = mix(evalOverworldBorderFogColor(rayDir), portalGlow, farFade);
-            }
             vec3 apScatter;
             float apTrans;
             evalAerialPerspectiveTranslucent(uv, surfDist, dimMode, fogMode, false, apScatter, apTrans);
             portalGlow = portalGlow * apTrans + apScatter;
+            if (farFade < 0.9999) {
+                portalGlow = mix(evalOverworldBorderFogColor(rayDir, farFade), portalGlow, farFade);
+            }
             float effFogDist = mix(skyFogDist, min(surfDist, skyFogDist), farFade);
-            vec4 effFog = sampleFroxelFog(uv, effFogDist, froxelZ);
-            portalGlow = portalGlow * effFog.a + effFog.rgb + frontBf;
+            if (hasFgCloud) {
+                effFogDist = mix(effFogDist, min(effFogDist, fgHitM), 1.0 - fgT);
+            }
+            emFog = sampleFroxelFog(uv, effFogDist, froxelZ, farFade);
+            portalGlow = portalGlow * emFog.a + emFog.rgb + frontBf;
         } else {
-            vec4 surfFog = sampleFroxelFog(uv, surfDist, froxelZ);
-            portalGlow = applyDistanceHorizonFade(portalGlow * uwAbs * surfFog.a + surfFog.rgb + frontBf, uv, surfDist, froxelZ, dimMode, fogMode, sunDir, envFogLin, isUnderwater, uwDist);
+            emFog = sampleFroxelFog(uv, surfDist, froxelZ);
+            portalGlow = applyDistanceHorizonFade(portalGlow * uwAbs * emFog.a + emFog.rgb + frontBf, uv, surfDist, froxelZ, dimMode, fogMode, sunDir, envFogLin, isUnderwater, uwDist);
         }
         float a = clamp(tex.a, 0.45, 0.90) * fadeFactor;
-        outHdrAdd = vec4(sanitizeRgb(portalGlow * a, HDR_CLAMP_MAX), clamp(0.85 * fadeFactor, 0.0, 1.0));
+        vec3 emAdd = portalGlow * a;
+        if (hasFgCloud) {
+            emAdd = emAdd * fgT + (fgRgb * emFog.a + emFog.rgb * (1.0 - fgT)) * a;
+        }
+        outHdrAdd = vec4(sanitizeRgb(emAdd, HDR_CLAMP_MAX), clamp(0.85 * fadeFactor * fgT, 0.0, 1.0));
         outHdrMul = vec4(sanitizeMul(vec3(1.0 - a)), 1.0);
         return;
     }
@@ -953,14 +1049,21 @@ void main() {
         float skyBorderGate = max(evalSkyGate(skyLight), smoothstep(0.05, 0.45, eyeSkyLight));
         cachedOwFarFade = evalOverworldBorderFogTrans(camRelPos, camRelPos / max(surfDist, 1e-4), fogEnd, TranslucentRainRipple4.x, skyBorderGate);
         surfFogDist = mix(skyFogDist, min(surfDist, skyFogDist), cachedOwFarFade);
+        if (hasFgCloud) {
+            surfFogDist = mix(surfFogDist, min(surfFogDist, fgHitM), 1.0 - fgT);
+        }
     }
-    vec4 surfFog = sampleFroxelFog(uv, surfFogDist, froxelZ);
+    float surfFogBias = (cachedOwFarFade >= 0.0) ? cachedOwFarFade : 1.0;
+    vec4 surfFog = sampleFroxelFog(uv, surfFogDist, froxelZ, surfFogBias);
     vec3 sunColorTint;
     float sunVis = evalSunShadow(camRelPos, N, skyLight, sunColorTint);
     float cachedBsmTrans = 1.0;
     if (sunVis > 0.001 && CloudShadowBounds.w > 0.5) {
-        cachedBsmTrans = sampleBeerShadowMap(BeerShadowMap, CloudShadowVP, camRelPos, CloudShadowBounds);
-        sunVis *= cachedBsmTrans;
+        float bsmAltGate = 1.0 - smoothstep(190.0, 305.0, worldPos.y);
+        if (bsmAltGate > 0.001) {
+            cachedBsmTrans = mix(1.0, sampleBeerShadowMap(BeerShadowMap, CloudShadowVP, camRelPos, CloudShadowBounds), bsmAltGate);
+            sunVis *= cachedBsmTrans;
+        }
     }
     vec3 frontBf = sampleFrontBlockFog(uv, surfDist, dimMode, fogMode, isUnderwater);
 
@@ -982,7 +1085,7 @@ void main() {
         vec3 refrBgCamRel = bgCamRel;
         float refrThickness = thickness;
         bool usedRefractedUV = false;
-        if (isHoriz) {
+        if (isHoriz && !(hasFgCloud && fgBlend > 0.01 && fgT < 0.85)) {
             ivec2 gSize = max(textureSize(GDepth, 0), ivec2(1));
             ivec2 maxG = gSize - 1;
             vec3 dNView = mat3(ModelViewMat) * (Nw - rawN);
@@ -1035,7 +1138,15 @@ void main() {
         float scatterSun = 0.048 * max(dot(-V, sunDir), 0.0) * sunVis * mix(0.25, 1.0, dayFactor) * mix(0.10, 1.0, dayFactor) * skyCurve;
         vec3 scatterCol = mix(vec3(0.04, 0.48, 0.84), biomeTint, 0.22) * (scatterAmb + scatterSun);
 
-        vec3 litBg = max(bg - frontBf, vec3(0.0)) * waterAbs;
+        vec3 rawBg;
+        if (hasFgCloud) {
+            rawBg = (fgT > 0.08)
+                    ? max((bg - frontBf - surfFog.rgb - fgRgb * surfFog.a) / fgT + surfFog.rgb, vec3(0.0))
+                    : vec3(0.0);
+        } else {
+            rawBg = max(bg - frontBf, vec3(0.0));
+        }
+        vec3 litBg = rawBg * waterAbs;
         float caustDistFade = 1.0 - smoothstep(20.0, 30.0, surfDist);
         float caustDepth = smoothstep(0.95, 2.60, refrThickness) * exp(-max(refrThickness - 2.60, 0.0) * 0.18) * caustDistFade;
         if (caustDepth > 0.001 && refrDepth < 0.999999 && TranslucentEnvMeta4.z > 0.5 && SunColorAndElev.w > -0.02 && skyLight > 0.01 && dot(SunColorAndElev.rgb, vec3(1.0)) > 0.001) {
@@ -1049,7 +1160,10 @@ void main() {
             if (needBedShadow) {
                 bgSun = isPointLitInShadowMap(ShadowMap, ShadowVP, dimMode, 1.0, refrBgCamRel, vec3(0.0, 1.0, 0.0), skyLight, true);
                 if (bgSun > 0.001 && CloudShadowBounds.w > 0.5) {
-                    bgSun *= sampleBeerShadowMap(BeerShadowMap, CloudShadowVP, refrBgCamRel, CloudShadowBounds);
+                    float bedBsmAltGate = 1.0 - smoothstep(190.0, 305.0, TranslucentCamTime4.y + refrBgCamRel.y);
+                    if (bedBsmAltGate > 0.001) {
+                        bgSun *= mix(1.0, sampleBeerShadowMap(BeerShadowMap, CloudShadowVP, refrBgCamRel, CloudShadowBounds), bedBsmAltGate);
+                    }
                 }
             }
             if (bgSun > 0.01) {
@@ -1063,9 +1177,16 @@ void main() {
         vec3 apScatter;
         float apTrans;
         evalAerialPerspectiveTranslucent(uv, surfDist, dimMode, fogMode, false, apScatter, apTrans);
+        vec3 waterHaze;
+        float waterFarFade = evalDistanceHorizonFade(uv, surfDist, froxelZ, dimMode, fogMode, sunDir, envFogLin, false, surfDist, cachedOwFarFade, waterHaze);
 
-        // Photon order: AP (dist > 280) before FroxelAccum on un-fogged scatter/reflections/glints; litBg and ssr already carry opaque fog + AP.
-        vec3 refrCol = mix((scatterCol * apTrans + apScatter) * surfFog.a + surfFog.rgb, litBg, vis);
+        // Single-count order without farFade^2 washout:
+        // litBg = bg * waterAbs already carries opaque border fog from HdrOpaqueBg; adding
+        // waterHaze * (1 - waterFarFade) * (1 - waterAbs) yields exact mix(waterHaze, bed * waterAbs, waterFarFade)
+        // across all depths while scatter/reflections/glints receive single-power waterFarFade.
+        vec3 foggedScatter = mix(waterHaze, (scatterCol * apTrans + apScatter) * surfFog.a + surfFog.rgb, waterFarFade);
+        vec3 litBgFogMatched = litBg + waterHaze * ((1.0 - waterFarFade) * (vec3(1.0) - waterAbs));
+        vec3 refrCol = mix(foggedScatter, litBgFogMatched, vis);
 
         vec3 R = reflect(-V, Nw);
         float fEst = clamp(0.02 + 0.98 * fresnelPow5(max(dot(Nw, V), 0.001)), 0.02, 1.0);
@@ -1108,19 +1229,22 @@ void main() {
             vec3 foggedFallback = (fallbackCol * apTrans + apScatter) * surfFog.a + surfFog.rgb;
             foggedRefl = mix(foggedFallback, ssr.rgb, ssr.a);
         }
+        vec3 borderFoggedRefl = mix(waterHaze, foggedRefl, waterFarFade);
 
         vec3 sunGlint = (dimMode == 0 && dot(SunColorAndElev.rgb, vec3(1.0)) > 0.001 && skyGate > 0.001 && voxelSkyVis > 0.5 && sunVis > 0.001)
                 ? (SunColorAndElev.rgb * (evalWaterSunGGX(Nw, V, sunDir, 0.036) * sunVis * skyGate * cloudTrans * (1.0 - ssr.a) * 1.35))
                 : vec3(0.0);
         vec3 dynWaterGlint = evalTranslucentDynamicLightsSpecularMax(camRelPos, Nw, V, 0.065, vec3(1.0), 8u) * (0.28 * (1.0 - ssr.a * 0.70));
         vec3 foggedGlints = (sunGlint + evalWaterLightGridSpec(camRelPos, rawN, Nw, V, ssr.a, surfDist) + dynWaterGlint) * (apTrans * surfFog.a);
-        vec3 waterCol = mix(refrCol, foggedRefl, evalWaterFresnel(Nw, V, refrCol, foggedRefl)) + foggedGlints + frontBf;
-        vec3 waterHaze;
-        float waterFarFade = evalDistanceHorizonFade(uv, surfDist, froxelZ, dimMode, fogMode, sunDir, envFogLin, false, surfDist, cachedOwFarFade, apScatter, apTrans, waterHaze);
-        waterCol = mix(waterHaze, waterCol, waterFarFade);
+        vec3 waterCol = mix(refrCol, borderFoggedRefl, evalWaterFresnel(Nw, V, refrCol, borderFoggedRefl)) + foggedGlints * waterFarFade;
+        if (hasFgCloud) {
+            waterCol = max(waterCol - surfFog.rgb, vec3(0.0)) * fgT + fgRgb * surfFog.a + surfFog.rgb;
+        }
+        waterCol += frontBf;
 
         float shoreAlpha = smoothstep(0.0, 0.08, refrThickness) * fadeFactor;
-        outHdrAdd = vec4(sanitizeRgb(waterCol * shoreAlpha, HDR_CLAMP_MAX), clamp(0.70 * shoreAlpha, 0.0, 1.0));
+        float waterReactive = clamp(0.70 * shoreAlpha * mix(1.0, fgT, fgBlend), 0.0, 1.0);
+        outHdrAdd = vec4(sanitizeRgb(waterCol * shoreAlpha, HDR_CLAMP_MAX), waterReactive);
         outHdrMul = vec4(sanitizeMul(vec3(1.0 - shoreAlpha)), 1.0);
         return;
     }
@@ -1168,7 +1292,7 @@ void main() {
     float apTrans;
     evalAerialPerspectiveTranslucent(uv, surfDist, dimMode, fogMode, isUnderwater, apScatter, apTrans);
     vec3 horizonHaze;
-    float farFade = evalDistanceHorizonFade(uv, surfDist, froxelZ, dimMode, fogMode, sunDir, envFogLin, isUnderwater, uwDist, cachedOwFarFade, apScatter, apTrans, horizonHaze);
+    float farFade = evalDistanceHorizonFade(uv, surfDist, froxelZ, dimMode, fogMode, sunDir, envFogLin, isUnderwater, uwDist, cachedOwFarFade, horizonHaze);
 
     if (matId == MAT_STAINED_GLASS) {
         vec3 T = mix(vec3(1.0), texLin, clamp(tex.a * 1.15, 0.30, 0.90));
@@ -1192,6 +1316,11 @@ void main() {
         } else {
             outHdrAdd = vec4(sanitizeRgb((add * farFade + horizonHaze * (1.0 - farFade)) * fadeFactor, HDR_CLAMP_MAX), clamp(0.40 * fadeFactor, 0.0, 1.0));
             outHdrMul = vec4(sanitizeMul(mix(vec3(1.0), T * farFade, fadeFactor)), 1.0);
+        }
+        if (hasFgCloud) {
+            vec3 fgComp = (fgRgb * surfFog.a + surfFog.rgb * (1.0 - fgT)) * (vec3(1.0) - outHdrMul.rgb);
+            outHdrAdd.rgb = sanitizeRgb(outHdrAdd.rgb * fgT + fgComp, HDR_CLAMP_MAX);
+            outHdrAdd.a *= fgT;
         }
         return;
     }
@@ -1217,6 +1346,11 @@ void main() {
         } else {
             outHdrAdd = vec4(sanitizeRgb((add * farFade + horizonHaze * (1.0 - farFade)) * gelFade, HDR_CLAMP_MAX), clamp(0.45 * gelFade, 0.0, 1.0));
             outHdrMul = vec4(sanitizeMul(mix(vec3(1.0), gelTrans * farFade, gelFade)), 1.0);
+        }
+        if (hasFgCloud) {
+            vec3 fgComp = (fgRgb * surfFog.a + surfFog.rgb * (1.0 - fgT)) * (vec3(1.0) - outHdrMul.rgb);
+            outHdrAdd.rgb = sanitizeRgb(outHdrAdd.rgb * fgT + fgComp, HDR_CLAMP_MAX);
+            outHdrAdd.a *= fgT;
         }
         return;
     }
@@ -1259,5 +1393,10 @@ void main() {
     } else {
         outHdrAdd = vec4(sanitizeRgb((add * farFade + horizonHaze * (1.0 - farFade)) * gelFade, HDR_CLAMP_MAX), clamp(0.45 * gelFade, 0.0, 1.0));
         outHdrMul = vec4(sanitizeMul(mix(vec3(1.0), gelTrans * farFade, gelFade)), 1.0);
+    }
+    if (hasFgCloud) {
+        vec3 fgComp = (fgRgb * surfFog.a + surfFog.rgb * (1.0 - fgT)) * (vec3(1.0) - outHdrMul.rgb);
+        outHdrAdd.rgb = sanitizeRgb(outHdrAdd.rgb * fgT + fgComp, HDR_CLAMP_MAX);
+        outHdrAdd.a *= fgT;
     }
 }

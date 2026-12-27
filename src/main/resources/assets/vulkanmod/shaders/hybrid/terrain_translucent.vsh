@@ -23,6 +23,7 @@ layout (binding = 0) uniform TranslucentUB {
     vec4 TranslucentRainRipple4;// x = rainLevel, y = rippleGridActive
     mat4 CloudShadowVP;
     vec4 CloudShadowBounds;
+    vec4 TranslucentCloudMeta4;
 };
 
 layout (binding = 2) uniform SectionData {

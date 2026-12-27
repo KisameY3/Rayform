@@ -49,21 +49,22 @@ void main() {
     float cloudCover = clamp(params.weatherGlobal.z, 0.0, 1.0);
     float storm = clamp(params.weatherGlobal.w, 0.0, 1.0);
 
-    // Smooth monotonic horizon elevation floor prevents Hillaire's 945km rd.y=0.032
-    // greenish-white Mie/Rayleigh peak (G > B) and eliminates any flat luminance shelf.
     float overcastH = clamp(rain + thunder * 0.5 + smoothstep(0.35, 0.95, cloudCover) * 0.45, 0.0, 1.0);
-    float nightWeight = smoothstep(0.15, -0.10, sunElev);
-    float sunsetKeep = exp(-80.0 * (sunElev - 0.03) * (sunElev - 0.03)) * (1.0 - overcastH);
-    float minY = mix(mix(0.085, 0.135, overcastH), 0.14, nightWeight);
-    minY = mix(minY, 0.055, sunsetKeep * 0.75);
-    float evalY = (rd.y > 0.0) ? (minY + rd.y * (1.0 - minY)) : minY;
+    float nightWeight = 1.0 - smoothstep(-0.14, -0.01, sunElev);
+
+    bool isClassicPalette = (params.atmoFlagsAndFrame.y & 8) != 0;
+
+    // True-rd marching above horizon with monotonic grazing cap; smooth C1 horizontal tangent
+    // continuation below horizon (eliminates rdEval vertical warp and rd.y = 0 kink).
     float horLen = length(rd.xz);
-    float newHor = sqrt(max(1.0 - evalY * evalY, 0.0));
-    vec3 rdEval = (horLen > 1e-5)
-        ? vec3(rd.x * (newHor / horLen), evalY, rd.z * (newHor / horLen))
-        : vec3(0.0, 1.0, 0.0);
-    float tTop = atmoRaySphereNearest(ro, rdEval, ATMO_TOP_RADIUS_KM);
-    float tMax = max(tTop, 0.0);
+    vec3 rdHoriz = (horLen > 1e-5) ? vec3(rd.x / horLen, 0.0, rd.z / horLen) : vec3(1.0, 0.0, 0.0);
+    vec3 rdMarch = (rd.y >= 0.0) ? rd : rdHoriz;
+    float tTop = max(atmoRaySphereNearest(ro, rdMarch, ATMO_TOP_RADIUS_KM), 0.0);
+    float horizCap = isClassicPalette ? 480.0 : 560.0;
+    float horizKnee = isClassicPalette ? 0.14 : 0.16;
+    float tMax = (rd.y >= 0.0)
+        ? min(tTop, mix(horizCap, tTop, smoothstep(0.0, horizKnee, rd.y)))
+        : min(tTop, mix(horizCap, 220.0, smoothstep(0.0, 0.5, -rd.y)));
 
     vec3 sky = vec3(0.0);
     if (tMax > 0.0) {
@@ -78,16 +79,18 @@ void main() {
                      * (0.18 + 0.82 * max(params.moonSunLightDirAndInt.w, 0.0)) * nightWeight;
         bool evalMoon = (nightWeight > 1e-4) && (moonDir.y > -0.30) && (dot(moonRad, vec3(1.0)) > 1e-5);
 
-        float cosSun = dot(rdEval, sunDir);
+        // Evaluate phase angles with TRUE unwarped rd and broad glare-free Mie phase (g = 0.52).
+        // Sharp solar/lunar aureole is evaluated pixel-locked in volumetric_composite.comp.
+        float cosSun = dot(rd, sunDir);
         float pRSun = atmoRayleighPhase(cosSun);
-        vec3 pMSun = atmoMiePhaseRgb(cosSun, vec3(0.84, 0.855, 0.87)) * (0.62 * (1.0 - 0.88 * rain));
+        vec3 pMSun = vec3(atmoMiePhase(cosSun, 0.52)) * (0.28 * (1.0 - 0.85 * rain));
 
-        float cosMoon = dot(rdEval, moonDir);
+        float cosMoon = dot(rd, moonDir);
         float pRMoon = atmoRayleighPhase(cosMoon);
-        vec3 pMMoon = atmoMiePhaseRgb(cosMoon, vec3(0.86, 0.87, 0.88)) * (1.35 * (1.0 - 0.80 * rain));
+        vec3 pMMoon = vec3(atmoMiePhase(cosMoon, 0.52)) * (0.24 * (1.0 - 0.75 * rain));
 
         // Adaptive step count: 32 along the horizon, 16 near zenith/nadir.
-        int steps = int(round(mix(32.0, 16.0, smoothstep(0.0, 0.85, abs(rdEval.y)))));
+        int steps = int(round(mix(32.0, 16.0, smoothstep(0.0, 0.85, abs(rd.y)))));
         float invSteps = 1.0 / float(steps);
         vec3 trans = vec3(1.0);
 
@@ -99,7 +102,7 @@ void main() {
             float dt = max(segEnd - segStart, 0.0);
             float t = segStart + 0.3 * dt;
 
-            vec3 p = ro + rdEval * t;
+            vec3 p = ro + rdMarch * t;
             float pR = length(p);
             float alt = pR - ATMO_BOTTOM_RADIUS_KM;
             AtmoMedium m = sampleAtmoMedium(alt, turbidity);
@@ -110,14 +113,16 @@ void main() {
             vec3 scatterIso = m.rayleighScat + vec3(m.mieScat);
             vec3 upP = p / max(pR, 1e-6);
 
+            // Smooth Earth-shadow horizon tangent cosine (eliminates twilight binary step-banding).
+            float rRatio = min(ATMO_BOTTOM_RADIUS_KM / max(pR, ATMO_BOTTOM_RADIUS_KM), 1.0);
+            float muHorizon = -sqrt(max(1.0 - rRatio * rRatio, 0.0));
+
             vec3 inscat = vec3(0.0);
 
             if (evalSun) {
                 float muS = dot(upP, sunDir);
-                float shadowHit = atmoRaySphereNearest(p + upP * 0.001, sunDir, ATMO_BOTTOM_RADIUS_KM);
-                vec3 sunTrans = (shadowHit > 0.0)
-                    ? vec3(0.0)
-                    : atmoSampleTransmittance(transmittanceLUT, pR, muS);
+                float sunEarthVis = smoothstep(muHorizon - 0.018, muHorizon + 0.012, muS);
+                vec3 sunTrans = atmoSampleTransmittance(transmittanceLUT, pR, max(muS, muHorizon + 0.002)) * sunEarthVis;
                 vec3 psiMs = atmoSampleMultiScat(multiScatLUT, pR, muS);
                 vec3 phaseScat = m.rayleighScat * pRSun + m.mieScat * pMSun;
                 inscat += (sunTrans * phaseScat + psiMs * scatterIso) * sunRad;
@@ -125,10 +130,8 @@ void main() {
 
             if (evalMoon) {
                 float muM = dot(upP, moonDir);
-                float shadowHitM = atmoRaySphereNearest(p + upP * 0.001, moonDir, ATMO_BOTTOM_RADIUS_KM);
-                vec3 moonTrans = (shadowHitM > 0.0)
-                    ? vec3(0.0)
-                    : atmoSampleTransmittance(transmittanceLUT, pR, muM);
+                float moonEarthVis = smoothstep(muHorizon - 0.018, muHorizon + 0.012, muM);
+                vec3 moonTrans = atmoSampleTransmittance(transmittanceLUT, pR, max(muM, muHorizon + 0.002)) * moonEarthVis;
                 vec3 psiMsM = atmoSampleMultiScat(multiScatLUT, pR, muM);
                 vec3 phaseScatM = m.rayleighScat * pRMoon + m.mieScat * pMMoon;
                 inscat += (moonTrans * phaseScatM + psiMsM * scatterIso) * moonRad;
@@ -138,29 +141,36 @@ void main() {
             trans *= stepTrans;
         }
 
-        // Subtle starlight/airglow floor so clear moonless nights retain deep indigo gradient
-        vec3 airglow = mix(vec3(0.0040, 0.0056, 0.0170), vec3(0.0018, 0.0028, 0.0085), clamp(rdEval.y, 0.0, 1.0));
+        // Subtle starlight/airglow floor so clear moonless nights retain deep indigo gradient.
+        vec3 airglow = mix(vec3(0.0012, 0.0018, 0.0058), vec3(0.0005, 0.0008, 0.0028), clamp(rd.y, 0.0, 1.0));
         sky += airglow * nightWeight * trans;
     }
 
-    // Subtle cool horizon softening on dry overcast days so the lower sky matches cloud bases.
-    float dryCloudHaze = smoothstep(0.35, 0.95, cloudCover) * (1.0 - rain) * (1.0 - nightWeight);
-    if (dryCloudHaze > 1e-4) {
-        float hBand = 1.0 - smoothstep(0.0, 0.25, max(rd.y, 0.0));
+    // Smooth Continuum-inspired overcast cloud-hemisphere coupling when cloudCover > 0.35 or rain > 0,
+    // harmonizing lower-sky scattering with cool overcast cloud bases.
+    float overcastCouple = clamp(smoothstep(0.35, 0.95, cloudCover) * 0.75 + rain * 0.65, 0.0, 1.0);
+    if (overcastCouple > 1e-4) {
+        float lowerSky = 1.0 - smoothstep(0.0, 0.42, max(rd.y, 0.0));
         float skyLum0 = dot(sky, vec3(0.2126, 0.7152, 0.0722));
-        sky = mix(sky, vec3(skyLum0) * vec3(0.82, 0.88, 1.04), 0.24 * dryCloudHaze * hBand);
-        sky *= 1.0 - 0.14 * dryCloudHaze * hBand;
+        vec3 dayOvercastTint = mix(vec3(0.86, 0.90, 0.98), vec3(0.76, 0.83, 0.94), clamp(rain + thunder * 0.5, 0.0, 1.0));
+        vec3 nightOvercastTint = vec3(0.72, 0.80, 0.96);
+        vec3 overcastBaseTint = mix(dayOvercastTint, nightOvercastTint, nightWeight);
+        float warmKeep = exp(-60.0 * (sunElev - 0.02) * (sunElev - 0.02)) * (1.0 - rain * 0.85);
+        overcastBaseTint = mix(overcastBaseTint, vec3(1.04, 0.92, 0.84), 0.35 * warmKeep);
+        vec3 overcastTarget = vec3(skyLum0) * overcastBaseTint * mix(0.92, 0.82, overcastCouple);
+        float coupleW = overcastCouple * mix(0.20, 0.52, lowerSky);
+        sky = mix(sky, overcastTarget, coupleW);
     }
 
-    // Suppress milky bright horizon wall below the horizon with a cooler sky-matched ramp.
+    // Smooth C1 nadir darkening below horizon (zero slope at rd.y = 0, no sharp kink).
     if (rd.y < 0.0) {
-        float belowH = smoothstep(0.0, -0.14, rd.y);
-        float nadirScale = mix(0.84, 0.72, overcastH);
+        float belowH = smoothstep(0.0, 0.35, -rd.y);
+        float nadirScale = mix(0.76, 0.68, overcastH);
         sky *= mix(vec3(1.0), vec3(0.90, 0.93, 1.00), belowH) * mix(1.0, nadirScale, belowH);
     }
 
     // Shared golden/blue-hour tint and weather-matched sky/fog palette.
-    sky = applyAtmoArtisticTint(sky, sunElev, rain);
+    sky = applyAtmoArtisticTint(sky, sunElev, rain, isClassicPalette);
     sky = applyAtmoWeatherPalette(sky, rain, thunder, storm, sunElev);
 
     imageStore(outSkyView, gid, vec4(sanitizeRgb(sky, 64.0), 1.0));

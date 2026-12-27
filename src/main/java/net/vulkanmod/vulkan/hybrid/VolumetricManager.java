@@ -7,6 +7,7 @@ import net.vulkanmod.vulkan.GpuPassProfiler;
 import net.vulkanmod.vulkan.Renderer;
 import net.vulkanmod.vulkan.framebuffer.MrtGbuffer;
 import net.vulkanmod.vulkan.hybrid.atmosphere.AtmosphereManager;
+import net.vulkanmod.vulkan.hybrid.atmosphere.CelestialState;
 import net.vulkanmod.vulkan.hybrid.atmosphere.WeatherSimulationManager;
 import net.vulkanmod.vulkan.hybrid.rt.RtAccelerationManager;
 import net.vulkanmod.vulkan.memory.buffer.StorageBuffer;
@@ -169,6 +170,8 @@ public class VolumetricManager {
     private ImageDescriptor fSkyCloudEnvDesc;
     private StorageBufferDescriptor fAtmoParamsDesc;
     private StorageBufferDescriptor fEntityCapsulesDesc;
+    private ImageDescriptor fSkyViewDesc;
+    private ImageDescriptor fTransDesc;
     private boolean froxelPipelineRtEnabled = false;
 
     // froxel_raymarch.comp
@@ -496,6 +499,8 @@ public class VolumetricManager {
         this.fSkyCloudEnvDesc = new ImageDescriptor(8, "sampler2D", "skyCloudEnvLUT", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
         this.fAtmoParamsDesc = new StorageBufferDescriptor(9, "AtmosphereParams", VK_SHADER_STAGE_COMPUTE_BIT);
         this.fEntityCapsulesDesc = new StorageBufferDescriptor(10, "EntityCapsulesBuf", VK_SHADER_STAGE_COMPUTE_BIT);
+        this.fSkyViewDesc = new ImageDescriptor(11, "sampler2D", "skyViewLUT", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+        this.fTransDesc = new ImageDescriptor(12, "sampler2D", "transmittanceLUT", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
 
         ComputePipeline.Builder builder = ComputePipeline.builder("froxel_inject")
                 .setShaderResource("/assets/vulkanmod/shaders/hybrid/froxel_inject.comp")
@@ -508,7 +513,9 @@ public class VolumetricManager {
                 .addImageDescriptor(this.fBeerShadowDesc)
                 .addImageDescriptor(this.fSkyCloudEnvDesc)
                 .addStorageBuffer(this.fAtmoParamsDesc)
-                .addStorageBuffer(this.fEntityCapsulesDesc);
+                .addStorageBuffer(this.fEntityCapsulesDesc)
+                .addImageDescriptor(this.fSkyViewDesc)
+                .addImageDescriptor(this.fTransDesc);
         if (useRt) {
             this.fTlasDesc = new AccelerationStructureDescriptor(6, "tlas", VK_SHADER_STAGE_COMPUTE_BIT);
             builder.addAccelerationStructure(this.fTlasDesc);
@@ -595,7 +602,15 @@ public class VolumetricManager {
             return;
         }
 
-        Vector3f srcDir = shadowMap.getSunDirection();
+        CelestialState celestial = (this.frameContext != null && this.frameContext.celestial != null)
+                ? this.frameContext.celestial
+                : shadowMap.getCelestialState();
+        Vector3f srcDir;
+        if (celestial != null) {
+            srcDir = celestial.isMoonActive() ? celestial.getVisualMoonDir() : celestial.getVisualSunDir();
+        } else {
+            srcDir = shadowMap.getSunDirection();
+        }
         if (srcDir != null) {
             this.bsmLightDir.set(srcDir);
         } else {
@@ -969,6 +984,12 @@ public class VolumetricManager {
         VulkanImage skyEnvImg = (atmoMgr != null && atmoMgr.getSkyCloudEnvLUT() != null)
                 ? atmoMgr.getSkyCloudEnvLUT()
                 : SharedDummyResources.getBlack2D();
+        VulkanImage skyViewImg = (atmoMgr != null && atmoMgr.getSkyViewLUT() != null)
+                ? atmoMgr.getSkyViewLUT()
+                : SharedDummyResources.getBlack2D();
+        VulkanImage transImg = (atmoMgr != null && atmoMgr.getTransmittanceLUT() != null)
+                ? atmoMgr.getTransmittanceLUT()
+                : SharedDummyResources.getWhite2D();
         StorageBuffer atmoBuf = (atmoMgr != null && atmoMgr.getParamsBuffer(frameIndex) != null)
                 ? atmoMgr.getParamsBuffer(frameIndex)
                 : SharedDummyResources.getZeroBuffer();
@@ -983,6 +1004,8 @@ public class VolumetricManager {
         this.fSkyCloudEnvDesc.setImage(skyEnvImg);
         this.fAtmoParamsDesc.setBuffer(atmoBuf);
         this.fEntityCapsulesDesc.setBuffer(entityCapsulesBuf != null ? entityCapsulesBuf : SharedDummyResources.getZeroBuffer());
+        this.fSkyViewDesc.setImage(skyViewImg);
+        this.fTransDesc.setImage(transImg);
         if (this.fTlasDesc != null) {
             long tlasHandle = rtManager != null ? rtManager.getCurrentTlasHandle(frameIndex) : VK_NULL_HANDLE;
             long tlasGen = rtManager != null ? rtManager.getCurrentTlasGeneration(frameIndex) : 0L;
@@ -1440,6 +1463,10 @@ public class VolumetricManager {
 
     public VulkanImage getCloudHalf() {
         return this.cloudHistory[this.lastCurrPing];
+    }
+
+    public VulkanImage getCloudMetaResolved() {
+        return this.cloudMeta[this.lastCurrPing];
     }
 
     public VulkanImage getCloudRawCurr() {

@@ -114,19 +114,30 @@ vec3 applyAtmoWeatherPalette(vec3 col, float rain, float thunder, float storm, f
 }
 
 // Natural golden-hour warmth and blue-hour twilight lift shared across sky/aerial LUTs.
-vec3 applyAtmoArtisticTint(vec3 sky, float sunElev, float rain) {
-    float goldenW = clamp(1.0 - abs(sunElev - 0.14) / 0.30, 0.0, 1.0);
-    goldenW *= goldenW;
-    sky = mix(sky, sky * vec3(1.08, 0.97, 0.88), 0.65 * goldenW * (1.0 - rain * 0.7));
-
+vec3 applyAtmoArtisticTint(vec3 sky, float sunElev, float rain, bool isClassic) {
     float bhDelta = sunElev + 0.065;
     float blueHour = exp(-160.0 * bhDelta * bhDelta);
-    sky *= 1.0 + 0.55 * blueHour;
-
-    float luma = dot(sky, vec3(0.2126, 0.7152, 0.0722));
-    float satBoost = 1.0 + (0.14 + 0.16 * blueHour) * (1.0 - rain * 0.85);
-    sky = mix(vec3(luma), sky, satBoost);
+    if (isClassic) {
+        float goldenW = clamp(1.0 - abs(sunElev - 0.14) / 0.30, 0.0, 1.0);
+        goldenW *= goldenW;
+        sky = mix(sky, sky * vec3(1.08, 0.97, 0.88), 0.25 * goldenW * (1.0 - rain * 0.7));
+        sky *= 1.0 + 0.55 * blueHour;
+        float luma = dot(sky, vec3(0.2126, 0.7152, 0.0722));
+        float satBoost = 1.0 + (0.14 + 0.16 * blueHour) * (1.0 - rain * 0.85);
+        sky = mix(vec3(luma), sky, satBoost);
+    } else {
+        float twilightW = exp(-95.0 * (sunElev - 0.025) * (sunElev - 0.025)) * (1.0 - rain * 0.75);
+        sky = mix(sky, sky * vec3(1.04, 0.95, 0.90), 0.18 * twilightW);
+        sky *= 1.0 + 0.32 * blueHour;
+        float luma = dot(sky, vec3(0.2126, 0.7152, 0.0722));
+        float satBoost = 1.0 + (0.08 + 0.10 * blueHour) * (1.0 - rain * 0.85);
+        sky = mix(vec3(luma), sky, satBoost);
+    }
     return max(sky, vec3(0.0));
+}
+
+vec3 applyAtmoArtisticTint(vec3 sky, float sunElev, float rain) {
+    return applyAtmoArtisticTint(sky, sunElev, rain, true);
 }
 
 vec2 atmoUnitToSubUv(vec2 unitUv, vec2 res) {
@@ -270,6 +281,86 @@ vec3 atmoOctDecodeHemi(vec2 uv) {
     return normalize(vec3(dXZ.x, dy, dXZ.y));
 }
 
+// Sharp pixel-locked solar & lunar Mie aureole evaluated analytically using true unwarped rayDir.
+// Kept out of skyViewLUT so distant terrain fog and water reflections stay free of false glare spots
+// while sky pixels receive seamless, seam-free solar/lunar glare attenuated cleanly by clouds.
+vec3 evalPhysicalCelestialAureole(
+    vec3 rayDir,
+    vec3 sunDir,
+    vec3 moonDir,
+    vec3 sunRad,
+    vec3 moonRad,
+    float sunElev,
+    float moonPhaseFactor,
+    float rain,
+    float thunder,
+    float cloudCover,
+    sampler2D transLUT,
+    float camR
+) {
+    float rLen = length(rayDir);
+    if (rLen < 1e-6) {
+        return vec3(0.0);
+    }
+    vec3 d = rayDir / rLen;
+
+    float horizonFade = smoothstep(-0.012, 0.018, d.y);
+    if (horizonFade <= 1e-5) {
+        return vec3(0.0);
+    }
+
+    float r = clamp(rain, 0.0, 1.0);
+    float th = clamp(thunder, 0.0, 1.0);
+    float cc = clamp(cloudCover, 0.0, 1.0);
+    float weatherAtten = (1.0 - 0.85 * r) * (1.0 - 0.55 * th) * (1.0 - 0.45 * smoothstep(0.65, 1.0, cc));
+    if (weatherAtten <= 1e-5) {
+        return vec3(0.0);
+    }
+
+    // Slant Mie optical depth along the viewing ray (smooth near horizon without blowing up).
+    float mieTau = (ATMO_MIE_SCAT_BASE * ATMO_MIE_H_KM) / (max(d.y, 0.0) + 0.065);
+    vec3 viewHorizonTrans = mix(vec3(1.0), atmoSampleTransmittance(transLUT, camR, max(d.y, 0.002)), 0.30);
+    vec3 aureole = vec3(0.0);
+
+    float sLen = length(sunDir);
+    if (sLen > 1e-6 && sunElev > -0.10) {
+        vec3 s = sunDir / sLen;
+        float cosSun = dot(d, s);
+        float fwdMask = smoothstep(0.0, 0.25, cosSun);
+        float sunVis = smoothstep(-0.08, 0.02, sunElev);
+        if (fwdMask > 1e-5 && sunVis > 1e-5) {
+            vec3 pMSun = atmoMiePhaseRgb(cosSun, vec3(0.84, 0.855, 0.87));
+            vec3 sunTrans = atmoSampleTransmittance(transLUT, camR, max(s.y, 0.002));
+            aureole += max(sunRad, vec3(0.0)) * sunTrans * viewHorizonTrans * pMSun * (mieTau * 0.52 * sunVis * fwdMask);
+        }
+    }
+
+    float nightWeight = 1.0 - smoothstep(-0.14, -0.01, sunElev);
+    float mLen = length(moonDir);
+    if (mLen > 1e-6 && nightWeight > 1e-4 && moonDir.y > -0.08) {
+        vec3 m = moonDir / mLen;
+        float cosMoon = dot(d, m);
+        float fwdMaskM = smoothstep(0.0, 0.25, cosMoon);
+        float moonVis = nightWeight * smoothstep(-0.06, 0.02, m.y);
+        if (fwdMaskM > 1e-5 && moonVis > 1e-5) {
+            vec3 pMMoon = atmoMiePhaseRgb(cosMoon, vec3(0.86, 0.87, 0.88));
+            vec3 moonTrans = atmoSampleTransmittance(transLUT, camR, max(m.y, 0.002));
+            vec3 moonEffRad = max(moonRad, vec3(0.0))
+                            * vec3(0.86, 0.84, 1.16)
+                            * (0.18 + 0.82 * clamp(moonPhaseFactor, 0.0, 1.0));
+            aureole += moonEffRad * moonTrans * viewHorizonTrans * pMMoon * (mieTau * 2.4 * moonVis * fwdMaskM);
+        }
+    }
+
+    aureole = max(aureole * (horizonFade * weatherAtten), vec3(0.0));
+    // Luminance-preserving soft peak compression (avoids flat per-channel RGB clipping).
+    float lum = dot(aureole, vec3(0.2126, 0.7152, 0.0722));
+    if (lum > 1e-6) {
+        aureole /= (1.0 + lum / 32.0);
+    }
+    return sanitizeRgb(aureole, 32.0);
+}
+
 // Analytical anti-aliased solar disc with physical power-law limb darkening and tight diffraction corona.
 vec3 evalPhysicalSunDisc(
     vec3 rayDir,
@@ -290,7 +381,8 @@ vec3 evalPhysicalSunDisc(
         return vec3(0.0);
     }
 
-    float horizonClip = smoothstep(-0.006, 0.004, d.y);
+    float dipY = -sqrt(max(2.0 * max(camR - ATMO_BOTTOM_RADIUS_KM, 0.002) / ATMO_BOTTOM_RADIUS_KM, 0.0));
+    float horizonClip = smoothstep(dipY - 0.028, dipY + 0.008, d.y);
     if (horizonClip <= 1e-5) {
         return vec3(0.0);
     }
@@ -302,7 +394,7 @@ vec3 evalPhysicalSunDisc(
         return vec3(0.0);
     }
 
-    float edge = smoothstep(1.02, 0.97, rNorm);
+    float edge = 1.0 - smoothstep(0.97, 1.02, rNorm);
     vec3 discCol = vec3(0.0);
     if (rNorm <= 1.02) {
         float mu = sqrt(max(1.0 - min(rNorm * rNorm, 1.0), 0.0));
@@ -311,10 +403,15 @@ vec3 evalPhysicalSunDisc(
     }
 
     // Tight warm diffraction solar corona around disc rim (rNorm in [1.0, 2.6]).
-    float corona = exp(-max(rNorm - 1.0, 0.0) * 4.2) * 0.30 * smoothstep(2.6, 2.0, rNorm) * (1.0 - edge);
+    float corona = exp(-max(rNorm - 1.0, 0.0) * 4.2) * 0.30 * (1.0 - smoothstep(2.0, 2.6, rNorm)) * (1.0 - edge);
 
     vec3 trans = atmoSampleTransmittance(transLUT, camR, max(d.y, 0.002));
-    return sanitizeRgb(sunRadiance * (discCol + vec3(1.0, 0.94, 0.84) * corona) * trans * horizonClip, 64.0);
+    vec3 sunOut = max(sunRadiance * (discCol + vec3(1.0, 0.94, 0.84) * corona) * trans * horizonClip, vec3(0.0));
+    float sunLum = dot(sunOut, vec3(0.2126, 0.7152, 0.0722));
+    if (sunLum > 48.0) {
+        sunOut *= (48.0 / sunLum);
+    }
+    return sanitizeRgb(sunOut, 128.0);
 }
 
 // Analytical lunar sphere with procedural albedo/normal/cavity map,
@@ -346,7 +443,8 @@ vec3 evalPhysicalMoonDisc(
         return vec3(0.0);
     }
 
-    float horizonClip = smoothstep(-0.006, 0.004, d.y);
+    float dipY = -sqrt(max(2.0 * max(camR - ATMO_BOTTOM_RADIUS_KM, 0.002) / ATMO_BOTTOM_RADIUS_KM, 0.0));
+    float horizonClip = smoothstep(dipY - 0.028, dipY + 0.008, d.y);
     if (horizonClip <= 1e-5) {
         return vec3(0.0);
     }
@@ -363,7 +461,7 @@ vec3 evalPhysicalMoonDisc(
         return vec3(0.0);
     }
 
-    float rim = smoothstep(1.0, 0.94, r2);
+    float rim = 1.0 - smoothstep(0.94, 1.0, r2);
     outMoonMask = rim * horizonClip;
     float pz = sqrt(max(1.0 - r2, 0.0));
 
@@ -397,7 +495,7 @@ vec3 evalPhysicalMoonDisc(
                     * (max(earthLam, 0.0) * 0.028 * max(earthshineIntensity, 0.0)
                     * (muV / (muV + 0.45)));
 
-    vec3 lit = (vec3(albedo * ls * edgeGlow) + earthshine) * cavity * (moonRadiance * 4.5);
+    vec3 lit = (vec3(albedo * ls * edgeGlow) + earthshine) * cavity * (moonRadiance * 22.0);
     vec3 trans = atmoSampleTransmittance(transLUT, camR, max(d.y, 0.002));
     return sanitizeRgb(lit * trans * outMoonMask, 24.0);
 }
@@ -512,9 +610,12 @@ vec3 evalLightningSurfaceDirect(
     return sanitizeRgb(diff, 16.0);
 }
 
-// Canonical Overworld L3 Minkowski chunk-border fog transmittance shared by
-// volumetric_composite.comp and terrain_translucent.fsh (Photon v1.4 C-infinity curve,
-// mountain preservation tapered gently at chunk-clip wall, 100% cave-guarded via skyBorderGate).
+// Canonical Overworld radial chunk-border fog transmittance shared by
+// volumetric_composite.comp and terrain_translucent.fsh:
+// - Uses true horizontal radial distance matching Minecraft's cylindrical chunk loading.
+// - Smooth 2-stage atmospheric boundary curve reaching strictly 0.0 by dNorm = 0.995.
+// - Preserves mountain ridge contrast over [0.55, 0.84], tapering completely to 0.0 by dNorm = 0.95.
+// - 100% cave-guarded via skyBorderGate; never erases loaded ground directly beneath high-flying players.
 float evalOverworldBorderFogTrans(
     vec3 camRelPos,
     vec3 rayDir,
@@ -525,30 +626,51 @@ float evalOverworldBorderFogTrans(
     if (skyBorderGate <= 0.001) {
         return 1.0;
     }
-    float absX = abs(camRelPos.x);
-    float absZ = abs(camRelPos.z);
-    float l3xz = pow(max(absX * absX * absX + absZ * absZ * absZ, 1e-12), 1.0 / 3.0);
-    float dNorm = clamp(l3xz / max(fogEnd, 32.0), 0.0, 1.35);
-    float d2 = dNorm * dNorm;
-    float d4 = d2 * d2;
-    float d8 = d4 * d4;
-    float tailTrans = exp2(-8.0 * d8);
-    // Photon mountain preservation (0.75 * dampen(linear_step(0, 0.2, y))),
-    // gently tapered only at the extreme chunk-clip wall (dNorm > 0.94) so cut cliffs don't pop.
+    float distXZ = length(camRelPos.xz);
+    float dNorm = clamp(distXZ / max(fogEnd, 32.0), 0.0, 1.25);
+    float dStart = mix(0.55, 0.38, clamp(rainLevel, 0.0, 1.0));
+    float t = smoothstep(dStart, 1.0, dNorm);
+    float tailTrans = exp(-3.4 * t * t) * (1.0 - smoothstep(0.86, 0.995, dNorm));
+    // Mountain ridge silhouette preservation across [0.55, 0.84], tapered strictly to 0 by dNorm = 0.95.
     float elevM = clamp(rayDir.y * 5.0, 0.0, 1.0);
-    float mntKeep = 0.75 * elevM * (2.0 - elevM) * (1.0 - 0.45 * smoothstep(0.94, 1.06, dNorm));
+    float mntKeep = 0.55 * elevM * (2.0 - elevM) * (1.0 - smoothstep(0.74, 0.95, dNorm));
     tailTrans = mix(tailTrans, 1.0, mntKeep);
-    // Photon vertical cutoff for looking down into void below render distance.
-    tailTrans *= clamp((camRelPos.y + fogEnd) / 16.0, 0.0, 1.0);
     return mix(1.0, tailTrans, skyBorderGate);
 }
 
-float evalOverworldBorderFogHorizonWeight(vec3 rayDir, float sunElev, float rainLevel) {
-    float sunsetH = clamp((exp(-75.0 * (sunElev + 0.0496) * (sunElev + 0.0496)) - 0.1) / 0.9, 0.0, 1.0);
-    float rainH = smoothstep(0.01, 0.15, clamp(rainLevel, 0.0, 1.0));
-    float belowMask = smoothstep(0.12, -0.02, rayDir.y);
-    float horizonFactor = clamp(sunsetH * 0.55 + rainH * 0.65, 0.0, 0.75) * belowMask;
-    return horizonFactor * horizonFactor;
+// Canonical glare-free, cloud-free Overworld border fog color sampled exclusively from skyViewLUT.
+// Preserves exact azimuth so terrain dissolves into warm sunset gold toward the sun and cool
+// rose/indigo opposite, while pulling upward mountain rays and steep downward altitude rays
+// smoothly toward the horizon band at intermediate distances and converging identically to
+// skyViewLUT(rayDir) as farFade -> 0 (0% seam at chunk borders from any altitude).
+vec3 evalOverworldBorderFogColor(
+    vec3 rayDir,
+    vec3 sunDirXZ,
+    float camR,
+    float sunElev,
+    float rainLevel,
+    float farFade,
+    sampler2D skyViewLUT
+) {
+    float rLen = length(rayDir);
+    vec3 d = (rLen > 1e-6) ? (rayDir / rLen) : vec3(0.0, 0.0, 1.0);
+    float xzLen = length(d.xz);
+    vec2 horizXZ = (xzLen > 1e-5) ? (d.xz / xzLen) : vec2(1.0, 0.0);
+
+    float clampedEvalY;
+    if (d.y >= 0.0) {
+        clampedEvalY = mix(d.y, min(d.y, 0.12) * 0.65, smoothstep(0.06, 0.35, d.y));
+    } else {
+        // C1-continuous monotonic horizon-band clamp for downward rays from high altitude.
+        clampedEvalY = d.y / (1.0 - d.y * 12.5);
+    }
+    float evalY = mix(d.y, clampedEvalY, smoothstep(0.0, 0.35, clamp(farFade, 0.0, 1.0)));
+    float horizScale = sqrt(max(1.0 - evalY * evalY, 0.0));
+    vec3 evalDir = normalize(vec3(horizXZ.x * horizScale, evalY, horizXZ.y * horizScale));
+    return sanitizeRgb(
+        textureLod(skyViewLUT, atmoSkyViewUvFromDir(evalDir, sunDirXZ, camR), 0.0).rgb,
+        64.0
+    );
 }
 
 #endif

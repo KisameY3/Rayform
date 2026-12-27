@@ -1918,6 +1918,18 @@ public class VkGpuDevice implements GpuDevice {
                     }
                 #endif
 
+                    // Attenuate distant downward-viewed forward entities, particles, and beacons below thick cloud decks
+                    // when the camera is above clouds (HybridForwardBlockCol.w carries aboveCloudOvercastAtten).
+                    float _fwdDist = length(_camRel);
+                    if (_dimMode == 0 && _fwdDist > 24.0) {
+                        float _aboveCloudAtten = clamp(HybridForwardBlockCol.w, 0.2, 1.0);
+                        if (_aboveCloudAtten < 0.999) {
+                            float _downW = 1.0 - smoothstep(-0.15, 0.05, _camRel.y / _fwdDist);
+                            float _cloudVis = mix(1.0, _aboveCloudAtten, smoothstep(24.0, 96.0, _fwdDist) * _downW);
+                            _hdr *= _cloudVis;
+                        }
+                    }
+
                     if (HybridRenderSize4.x < -1.0) {
                         _hdr.r += HybridCamDelta4.x + HybridMovingEntityMeta.x + HybridMovingEntities[0].x
                                 + HybridPartPrevMats[0].x + HybridPartSelfLit[0].x + HybridPartMetallic[0].x

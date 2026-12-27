@@ -3,6 +3,7 @@ package net.vulkanmod.vulkan.hybrid.atmosphere;
 import net.minecraft.client.Minecraft;
 import net.vulkanmod.vulkan.hybrid.EnvironmentState;
 import net.vulkanmod.vulkan.hybrid.FrameLightingContext;
+import net.vulkanmod.vulkan.hybrid.HybridConfig;
 import net.vulkanmod.vulkan.hybrid.HybridResourceUtil;
 import net.vulkanmod.vulkan.hybrid.ParamWriter;
 import net.vulkanmod.vulkan.hybrid.PerFrameParamBuffer;
@@ -10,6 +11,7 @@ import net.vulkanmod.vulkan.memory.buffer.StorageBuffer;
 import net.vulkanmod.vulkan.shader.ComputePipeline;
 import net.vulkanmod.vulkan.shader.descriptor.ImageDescriptor;
 import net.vulkanmod.vulkan.shader.descriptor.StorageBufferDescriptor;
+import net.vulkanmod.vulkan.texture.SamplerManager;
 import net.vulkanmod.vulkan.texture.VulkanImage;
 import org.joml.Matrix4f;
 import org.joml.Vector3f;
@@ -46,13 +48,13 @@ public class AtmosphereManager {
     public static final int SKYVIEW_W = 192;
     public static final int SKYVIEW_H = 108;
     public static final int ENV_OCT_W = 64;
-    public static final int ENV_OCT_H = 32;
+    public static final int ENV_OCT_H = 64;
     public static final int AERIAL_DIM = 32;
 
     // Exoatmospheric radiance constants tuned so Hillaire sky integration sits in HDR exposure range.
     // Phase 4 can refine these against reference captures.
     public static final float SUN_RADIANCE_SCALE = 16.0f;
-    public static final float MOON_RADIANCE_SCALE = 1.6f;
+    public static final float MOON_RADIANCE_SCALE = 0.28f;
 
     private static final float TURBIDITY_REBUILD_EPS = 0.02f;
     private static final float GROUND_ALBEDO_REBUILD_EPS = 0.05f;
@@ -150,6 +152,17 @@ public class AtmosphereManager {
                 "Hybrid AtmoMultiScat", MULTISCAT_DIM, MULTISCAT_DIM, VK_FORMAT_R16G16B16A16_SFLOAT, true, true);
         this.skyViewLUT = HybridResourceUtil.createComputeTarget2D(
                 "Hybrid AtmoSkyView", SKYVIEW_W, SKYVIEW_H, VK_FORMAT_R16G16B16A16_SFLOAT, true, true);
+        this.skyViewLUT.setSampler(SamplerManager.getSampler(
+                VK_SAMPLER_ADDRESS_MODE_REPEAT,
+                VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+                VK_FILTER_LINEAR,
+                VK_FILTER_LINEAR,
+                VK_SAMPLER_MIPMAP_MODE_LINEAR,
+                0.0f,
+                false,
+                0.0f,
+                -1
+        ));
         this.skyCloudEnvLUT = HybridResourceUtil.createComputeTarget2D(
                 "Hybrid AtmoSkyCloudEnv", ENV_OCT_W, ENV_OCT_H, VK_FORMAT_R16G16B16A16_SFLOAT, true, true);
         this.aerialPerspectiveLUT = HybridResourceUtil.createComputeTarget3D(
@@ -423,9 +436,22 @@ public class AtmosphereManager {
                 : (rain * 0.65f + thunder * 0.30f);
         float overcast = clamp01(rain * 0.45f + thunder * 0.45f);
         boolean weatherActive = (weatherMgr != null && weatherMgr.isActiveThisFrame());
+        boolean classicPalette = (HybridConfig.SKY_PALETTE == HybridConfig.SkyPalette.CLASSIC);
         int atmoFlags = (cloudsEnabled ? 1 : 0)
                 | (bsmActive ? 2 : 0)
-                | (weatherActive ? 4 : 0);
+                | (weatherActive ? 4 : 0)
+                | (classicPalette ? 8 : 0);
+        float sunTintG = classicPalette ? 0.985f : 0.992f;
+        float sunTintB = classicPalette ? 0.955f : 0.978f;
+
+        float humTurb = 0.0f;
+        if (weatherMgr != null && weatherMgr.getCloudsParams() != null) {
+            float weatherHum = weatherMgr.getCloudsParams().humidity;
+            if (Float.isFinite(weatherHum)) {
+                humTurb = Math.max(0.0f, weatherHum - 0.50f) * 0.85f;
+            }
+        }
+        turbidity = Math.clamp(turbidity + humTurb + clamp01(rain) * 0.75f + clamp01(thunder) * 0.35f, 0.5f, 5.5f);
 
         this.pendingTurbidity = turbidity;
         this.pendingGroundR = groundR;
@@ -454,8 +480,8 @@ public class AtmosphereManager {
                 // offset 336: sunRadianceAndTurb
                 .putVec4(
                         SUN_RADIANCE_SCALE * 1.0f,
-                        SUN_RADIANCE_SCALE * 0.985f,
-                        SUN_RADIANCE_SCALE * 0.955f,
+                        SUN_RADIANCE_SCALE * sunTintG,
+                        SUN_RADIANCE_SCALE * sunTintB,
                         turbidity)
                 // offset 352: moonRadianceAndEarth (base un-phased lunar radiance; phase is in moonSunLightDirAndInt.w)
                 .putVec4(
@@ -487,9 +513,10 @@ public class AtmosphereManager {
                 this.paramWriter.putVec4(0.0f, 0.0f, 0.0f, 0.0f);
             }
         }
-        // offset 496: atmoFlagsAndFrame
+        // offset 496: atmoFlagsAndFrame (.w carries renderDistanceBlocks >= 64 for aerial LUT scaling)
+        int apMaxDistBlocks = Math.max(64, Math.round(Float.isFinite(ctx.renderDistanceBlocks) ? ctx.renderDistanceBlocks : 256.0f));
         this.paramWriter
-                .putIVec4(ctx.dimMode, atmoFlags, this.frameCounter, AERIAL_DIM)
+                .putIVec4(ctx.dimMode, atmoFlags, this.frameCounter, apMaxDistBlocks)
                 .finish(PARAMS_BYTES);
 
         Minecraft mc = Minecraft.getInstance();

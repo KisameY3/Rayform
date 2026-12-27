@@ -1276,7 +1276,7 @@ public class HybridWorldRenderer {
             VulkanImage beerShadowImg = (bsmActive && weatherActive && atmoCloudsEnabled)
                     ? this.volumetricManager.getBeerShadowMap()
                     : (this.atmosphereManager != null ? this.atmosphereManager.getDummyWhiteBsm() : null);
-            boolean aerialActive = atmoActive && this.frameContext.renderDistanceBlocks > 192.0f;
+            boolean aerialActive = atmoActive;
 
             if (directReady && giReady && volReady) {
                 pipelineReady = true;
@@ -1665,6 +1665,15 @@ public class HybridWorldRenderer {
             VulkanImage translucentBsm = (this.volumetricManager.isBsmActive() && weatherWasActive)
                     ? this.volumetricManager.getBeerShadowMap()
                     : (this.atmosphereManager != null ? this.atmosphereManager.getDummyWhiteBsm() : null);
+            Minecraft mcClouds = Minecraft.getInstance();
+            boolean translucentCloudsEnabled = (this.frameContext.dimMode == EnvironmentState.DIM_OVERWORLD)
+                    && weatherWasActive
+                    && (mcClouds == null || mcClouds.options == null
+                            || mcClouds.options.getCloudsType() != net.minecraft.client.CloudStatus.OFF);
+            VulkanImage cloudResolvedImg = translucentCloudsEnabled ? this.volumetricManager.getCloudHalf() : null;
+            VulkanImage cloudMetaImg = translucentCloudsEnabled ? this.volumetricManager.getCloudMetaResolved() : null;
+            float invRenderW = 1.0f / Math.max(1, this.renderWidth);
+            float invRenderH = 1.0f / Math.max(1, this.renderHeight);
             this.translucentPassManager.render(
                     cmd,
                     currentFrame,
@@ -1692,7 +1701,12 @@ public class HybridWorldRenderer {
                     this.frameContext.rainLevel,
                     this.atmosphereManager,
                     translucentBsm,
-                    dynLightsBuf
+                    dynLightsBuf,
+                    cloudResolvedImg,
+                    cloudMetaImg,
+                    translucentCloudsEnabled,
+                    this.currJitterX * invRenderW,
+                    this.currJitterY * invRenderH
             );
         }
 
@@ -1882,7 +1896,8 @@ public class HybridWorldRenderer {
                     cameraCut,
                     this.frameContext.dimMode,
                     this.frameContext.hasSkyLight,
-                    this.weatherSimulationManager != null ? this.weatherSimulationManager.getLocalStormStrength() : 0.0f
+                    this.weatherSimulationManager != null ? this.weatherSimulationManager.getLocalStormStrength() : 0.0f,
+                    this.smoothEyeSkyLight
             );
         }
 
@@ -2261,10 +2276,29 @@ public class HybridWorldRenderer {
             this.forwardBlockLightPos[2] = 0.0f;
             this.forwardBlockLightPos[3] = 0.0f;
         }
+        float aboveCloudOvercastAtten = 1.0f;
+        Minecraft fwdMc = Minecraft.getInstance();
+        boolean fwdCloudsEnabled = (fwdMc == null || fwdMc.options == null
+                || fwdMc.options.getCloudsType() != net.minecraft.client.CloudStatus.OFF);
+        if (fwdCloudsEnabled
+                && dimMode == EnvironmentState.DIM_OVERWORLD
+                && this.pendingCamY > 195.0
+                && this.weatherSimulationManager != null
+                && this.weatherSimulationManager.isActiveThisFrame()) {
+            float cloudCover = Math.clamp(this.weatherSimulationManager.getMeanCloudCoverage(), 0.0f, 1.0f);
+            if (cloudCover > 0.45f) {
+                float altW = Mth.clamp((float) ((this.pendingCamY - 195.0) / 70.0), 0.0f, 1.0f);
+                altW = altW * altW * (3.0f - 2.0f * altW);
+                float covW = Mth.clamp((cloudCover - 0.45f) / 0.40f, 0.0f, 1.0f);
+                covW = covW * covW * (3.0f - 2.0f * covW);
+                float targetAtten = Mth.lerp(cloudCover, 1.0f, 0.25f);
+                aboveCloudOvercastAtten = Mth.lerp(altW * covW, 1.0f, targetAtten);
+            }
+        }
         MemoryUtil.memPutFloat(hybridForwardBlockColBuffer.ptr, this.forwardBlockLightTint[0]);
         MemoryUtil.memPutFloat(hybridForwardBlockColBuffer.ptr + 4L, this.forwardBlockLightTint[1]);
         MemoryUtil.memPutFloat(hybridForwardBlockColBuffer.ptr + 8L, this.forwardBlockLightTint[2]);
-        MemoryUtil.memPutFloat(hybridForwardBlockColBuffer.ptr + 12L, 1.0f);
+        MemoryUtil.memPutFloat(hybridForwardBlockColBuffer.ptr + 12L, aboveCloudOvercastAtten);
         MemoryUtil.memPutFloat(hybridForwardBlockPosBuffer.ptr, this.forwardBlockLightPos[0]);
         MemoryUtil.memPutFloat(hybridForwardBlockPosBuffer.ptr + 4L, this.forwardBlockLightPos[1]);
         MemoryUtil.memPutFloat(hybridForwardBlockPosBuffer.ptr + 8L, this.forwardBlockLightPos[2]);
