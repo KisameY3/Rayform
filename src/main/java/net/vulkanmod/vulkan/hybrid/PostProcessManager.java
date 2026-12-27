@@ -248,7 +248,7 @@ public final class PostProcessManager {
             boolean isSrgbSwapchain
     ) {
         writeParams(frameIndex, displayW, displayH, renderW, renderH,
-                sunElevation, cameraCut, dimMode, hasSkyLight, isSrgbSwapchain, 0.0f);
+                sunElevation, cameraCut, dimMode, hasSkyLight, isSrgbSwapchain, 0.0f, 1.0f);
     }
 
     public void writeParams(
@@ -264,6 +264,24 @@ public final class PostProcessManager {
             boolean isSrgbSwapchain,
             float stormStrength
     ) {
+        writeParams(frameIndex, displayW, displayH, renderW, renderH,
+                sunElevation, cameraCut, dimMode, hasSkyLight, isSrgbSwapchain, stormStrength, 1.0f);
+    }
+
+    public void writeParams(
+            int frameIndex,
+            int displayW,
+            int displayH,
+            int renderW,
+            int renderH,
+            float sunElevation,
+            boolean cameraCut,
+            int dimMode,
+            boolean hasSkyLight,
+            boolean isSrgbSwapchain,
+            float stormStrength,
+            float eyeSkyLight
+    ) {
         StorageBuffer paramsBuf = getParamsBuffer(frameIndex);
         if (paramsBuf == null) {
             return;
@@ -271,11 +289,13 @@ public final class PostProcessManager {
         boolean instantReset = cameraCut || this.pendingExposureReset;
         this.pendingExposureReset = false;
         float emaAlpha = Math.clamp((float) (1.0 - Math.exp(-this.lastFrameTimeSec / 0.40)), 0.005f, 0.35f);
-        int stormByte = Math.round(Math.max(0.0f, Math.min(1.0f, Float.isFinite(stormStrength) ? stormStrength : 0.0f)) * 255.0f);
+        int stormByte = Math.round(Math.max(0.0f, Math.min(1.0f, Float.isFinite(stormStrength) ? stormStrength : 0.0f)) * 255.0f) & 0xFF;
+        int eyeSkyByte = Math.round(Math.clamp(Float.isFinite(eyeSkyLight) ? eyeSkyLight : 1.0f, 0.0f, 1.0f) * 255.0f) & 0xFF;
+        int packedFlagsW = stormByte | (eyeSkyByte << 8);
         this.paramWriter.reset(paramsBuf)
                 .putIVec4(displayW, displayH, renderW, renderH)
                 .putVec4(sunElevation, instantReset ? 1.0f : 0.0f, EXPOSURE_SCALE, emaAlpha)
-                .putIVec4(isSrgbSwapchain ? 1 : 0, hasSkyLight ? 1 : 0, dimMode, stormByte)
+                .putIVec4(isSrgbSwapchain ? 1 : 0, hasSkyLight ? 1 : 0, dimMode, packedFlagsW)
                 .finish(PARAMS_BYTES);
     }
 
@@ -295,7 +315,7 @@ public final class PostProcessManager {
     ) {
         runExposureAndBloom(cmd, frameIndex, hdrColor, upscaledHdr,
                 displayW, displayH, renderW, renderH,
-                sunElevation, cameraCut, dimMode, hasSkyLight, 0.0f);
+                sunElevation, cameraCut, dimMode, hasSkyLight, 0.0f, 1.0f);
     }
 
     public void runExposureAndBloom(
@@ -312,6 +332,27 @@ public final class PostProcessManager {
             int dimMode,
             boolean hasSkyLight,
             float stormStrength
+    ) {
+        runExposureAndBloom(cmd, frameIndex, hdrColor, upscaledHdr,
+                displayW, displayH, renderW, renderH,
+                sunElevation, cameraCut, dimMode, hasSkyLight, stormStrength, 1.0f);
+    }
+
+    public void runExposureAndBloom(
+            VkCommandBuffer cmd,
+            int frameIndex,
+            VulkanImage hdrColor,
+            VulkanImage upscaledHdr,
+            int displayW,
+            int displayH,
+            int renderW,
+            int renderH,
+            float sunElevation,
+            boolean cameraCut,
+            int dimMode,
+            boolean hasSkyLight,
+            float stormStrength,
+            float eyeSkyLight
     ) {
         StorageBuffer paramsBuf = getParamsBuffer(frameIndex);
         if (paramsBuf == null || this.exposureStateBuffer == null || hdrColor == null || upscaledHdr == null
@@ -330,7 +371,7 @@ public final class PostProcessManager {
         var swapChain = Renderer.getInstance().getSwapChain();
         boolean isSrgb = swapChain != null && swapChain.isSrgbFormat();
         writeParams(frameIndex, displayW, displayH, renderW, renderH,
-                sunElevation, cameraCut, dimMode, hasSkyLight, isSrgb, stormStrength);
+                sunElevation, cameraCut, dimMode, hasSkyLight, isSrgb, stormStrength, eyeSkyLight);
 
         try (MemoryStack stack = stackPush()) {
             ensureComputeReadLayout(stack, cmd, upscaledHdr, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);

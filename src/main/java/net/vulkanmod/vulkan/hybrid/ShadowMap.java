@@ -624,7 +624,7 @@ public class ShadowMap {
 
         // Quantize shadow-map sun direction in ~0.14 deg steps while keeping sky sunDirection smooth,
         // so light-space texel snapping stays mathematically rock-solid between steps.
-        float elevSign = this.rawSunElevation > 0.0f ? 1.0f : -1.0f;
+        float elevSign = this.celestialState.isMoonActive() ? -1.0f : 1.0f;
         this.shadowSunStepped = !this.shadowSunInitialized
                 || elevSign != this.prevShadowRawElevSign
                 || this.shadowSunDir.dot(this.sunDirection) < SHADOW_SUN_STEP_COS;

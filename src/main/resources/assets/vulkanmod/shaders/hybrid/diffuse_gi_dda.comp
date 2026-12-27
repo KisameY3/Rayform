@@ -470,8 +470,7 @@ vec3 traceDiffuseRay(
                 if (vis > 0.001 && atmo.cloudShadowBounds.w > 0.5) {
                     vis *= sampleBeerShadowMap(beerShadowMap, atmo.cloudShadowVP, hitCamRel, atmo.cloudShadowBounds);
                 }
-                float nightBoost = (params.sunDirAndElev.w < 0.0) ? 1.45 : 1.0;
-                directSun = params.sunColorAndIntensity.rgb * (params.sunColorAndIntensity.w * ndotl * vis * nightBoost);
+                directSun = params.sunColorAndIntensity.rgb * (params.sunColorAndIntensity.w * ndotl * vis);
             }
         }
         vec3 blockLight = (!distantSource && insideVoxelWin)
@@ -520,8 +519,7 @@ vec3 traceDiffuseRay(
                 if (vis > 0.001 && atmo.cloudShadowBounds.w > 0.5) {
                     vis *= sampleBeerShadowMap(beerShadowMap, atmo.cloudShadowVP, hitCamRel, atmo.cloudShadowBounds);
                 }
-                float nightBoost = (params.sunDirAndElev.w < 0.0) ? 1.45 : 1.0;
-                directSun = params.sunColorAndIntensity.rgb * (params.sunColorAndIntensity.w * ndotl * vis * nightBoost);
+                directSun = params.sunColorAndIntensity.rgb * (params.sunColorAndIntensity.w * ndotl * vis);
             }
         }
         vec3 blockLight = vec3(0.0);
@@ -566,8 +564,7 @@ vec3 traceDiffuseRay(
             if (vis > 0.001 && atmo.cloudShadowBounds.w > 0.5) {
                 vis *= sampleBeerShadowMap(beerShadowMap, atmo.cloudShadowVP, hitCamRel, atmo.cloudShadowBounds);
             }
-            float nightBoost = (params.sunDirAndElev.w < 0.0) ? 1.45 : 1.0;
-            directSun = params.sunColorAndIntensity.rgb * (params.sunColorAndIntensity.w * ndotl * vis * nightBoost);
+            directSun = params.sunColorAndIntensity.rgb * (params.sunColorAndIntensity.w * ndotl * vis);
         }
     }
     vec3 distAmb;
@@ -713,8 +710,7 @@ vec3 traceDiffuseRay(
             if (vis > 0.001 && atmo.cloudShadowBounds.w > 0.5) {
                 vis *= sampleBeerShadowMap(beerShadowMap, atmo.cloudShadowVP, hitCamRel, atmo.cloudShadowBounds);
             }
-            float nightBoost = (params.sunDirAndElev.w < 0.0) ? 1.45 : 1.0;
-            directSun = params.sunColorAndIntensity.rgb * (params.sunColorAndIntensity.w * ndotl * vis * nightBoost);
+            directSun = params.sunColorAndIntensity.rgb * (params.sunColorAndIntensity.w * ndotl * vis);
         }
     }
 

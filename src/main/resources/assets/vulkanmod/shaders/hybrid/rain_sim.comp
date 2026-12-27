@@ -633,6 +633,7 @@ void respawnRainDrop(
     float rainStrength = params.camForwardAndRain.w;
     float mpLambda = params.weatherRatesAndTurb.y;
     float camY = params.camWorldPosAndTime.y;
+    float maxAirY = min(halfH, 192.0 - camY);
 
     float diam = sampleMarshallPalmerDiam(nextRand(rng), mpLambda);
     if (lod == 2u && diam < 0.95) {
@@ -651,7 +652,7 @@ void respawnRainDrop(
         float r2 = mix(innerR * innerR, outerR * outerR, nextRand(rng));
         float r = sqrt(r2);
         spawnXZ = shellCenterXZ + vec2(cos(angle), sin(angle)) * r - windDir * (upwindBias * 0.5);
-        spawnY = mix(-halfH * 0.65, halfH, nextRand(rng));
+        spawnY = mix(-halfH * 0.65, maxAirY, nextRand(rng));
     } else {
         float sideFlux = windSpeed * (2.0 * halfH);
         float topFlux = max(vt, 1.0) * (2.0 * outerR);
@@ -660,12 +661,12 @@ void respawnRainDrop(
             float lateral = (nextRand(rng) * 2.0 - 1.0) * outerR;
             float depthJitter = nextRand(rng) * 2.5;
             spawnXZ = shellCenterXZ - windDir * (outerR + upwindBias * 0.35 - depthJitter) + windPerp * lateral;
-            spawnY = mix(-halfH * 0.35, halfH, nextRand(rng));
+            spawnY = mix(-halfH * 0.35, maxAirY, nextRand(rng));
         } else {
             float angle = nextRand(rng) * 6.2831853;
             float r = sqrt(mix(0.0, outerR * outerR, nextRand(rng)));
             spawnXZ = shellCenterXZ + vec2(cos(angle), sin(angle)) * r - windDir * upwindBias;
-            spawnY = halfH - nextRand(rng) * 1.8;
+            spawnY = maxAirY - nextRand(rng) * 1.8;
             topCapSpawn = true;
         }
     }
@@ -678,14 +679,14 @@ void respawnRainDrop(
 
     bool alive = true;
     float minAirY = hmInBounds ? max((surfaceY - camY) + 0.20, -halfH * 0.45) : (-halfH * 0.45);
-    if (!allowsRain || minAirY >= halfH - 0.3 || rainStrength <= 0.001) {
+    if (!allowsRain || minAirY >= maxAirY - 0.3 || rainStrength <= 0.001) {
         alive = false;
     } else if (initialFill) {
-        posCamRel.y = mix(minAirY, halfH, pow(nextRand(rng), 1.25));
+        posCamRel.y = mix(minAirY, maxAirY, pow(nextRand(rng), 1.25));
     } else if (topCapSpawn) {
-        posCamRel.y = max(posCamRel.y, minAirY);
+        posCamRel.y = clamp(posCamRel.y, minAirY, maxAirY);
     } else {
-        posCamRel.y = mix(minAirY, halfH, pow(nextRand(rng), 1.35));
+        posCamRel.y = mix(minAirY, maxAirY, pow(nextRand(rng), 1.35));
     }
 
     vec3 wind = vec3(0.0);
@@ -891,6 +892,13 @@ void main() {
     float camY = params.camWorldPosAndTime.y;
     float prevWorldY = camY + prevPos.y;
     float nextWorldY = camY + nextPos.y;
+
+    // Never allow raindrops to float in clear sky above the rain-cloud deck (Y = 192).
+    if (nextWorldY > 192.0) {
+        respawnRainDrop(p, id, lod, false, rng);
+        rainParticles[id] = p;
+        return;
+    }
 
     bool hmInBounds;
     ivec2 hm = samplePrecipHeightmap(nextPos.xz, hmInBounds);

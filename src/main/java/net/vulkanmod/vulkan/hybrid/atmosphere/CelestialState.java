@@ -26,8 +26,6 @@ public final class CelestialState {
     private static final double OBSERVER_RADIUS_KM = 6360.2;
     private static final double RAYLEIGH_SCALE_HEIGHT_KM = 8.0;
     private static final double MIE_SCALE_HEIGHT_KM = 1.2;
-    private static final double OZONE_PEAK_KM = 25.0;
-    private static final double OZONE_HALF_WIDTH_KM = 15.0;
     private static final double RAYLEIGH_EXT_R = 5.802e-3;
     private static final double RAYLEIGH_EXT_G = 13.558e-3;
     private static final double RAYLEIGH_EXT_B = 33.1e-3;
@@ -251,8 +249,8 @@ public final class CelestialState {
                 az * this.scratchRight.x - ax * this.scratchRight.z,
                 ax * this.scratchRight.y - ay * this.scratchRight.x
         ).normalize();
-        float azimOff = 0.26f * (float) Math.sin(phi);
-        float inclOff = 0.10f * (float) Math.cos(phi);
+        float azimOff = 0.03f * (float) Math.sin(phi);
+        float inclOff = 0.06f * (float) Math.cos(phi);
         this.visualMoonDir.set(
                 ax + this.scratchRight.x * azimOff + this.scratchUp.x * inclOff,
                 ay + this.scratchRight.y * azimOff + this.scratchUp.y * inclOff,
@@ -291,16 +289,26 @@ public final class CelestialState {
 
         // Spectral colors & intensities via Hillaire analytic transmittance
         evalApproxTransmittance(Math.max(this.sunElevation, 0.005f), this.mieTurbidity, this.directSunColor);
-        this.directSunColor.mul(1.0f, 0.985f, 0.955f);
-        this.directSunIntensity = 3.25f * smoothstep(-0.015f, 0.14f, this.sunElevation) * weatherSunAtten;
+        if (HybridConfig.SKY_PALETTE == HybridConfig.SkyPalette.CLASSIC) {
+            this.directSunColor.mul(1.0f, 0.985f, 0.955f);
+        } else {
+            float lowSunW = 1.0f - smoothstep(0.0f, 0.16f, this.sunElevation);
+            this.directSunColor.mul(
+                    Mth.lerp(lowSunW, 1.0f, 1.04f),
+                    Mth.lerp(lowSunW, 0.992f, 0.955f),
+                    Mth.lerp(lowSunW, 0.978f, 0.895f)
+            );
+        }
+        this.directSunIntensity = 3.25f * smoothstep(-0.02f, 0.14f, this.sunElevation) * weatherSunAtten;
 
         evalApproxTransmittance(Math.max(this.moonElevation, 0.005f), this.mieTurbidity, this.directMoonColor);
         this.directMoonColor.mul(0.92f, 0.94f, 0.98f);
-        this.directMoonIntensity = 0.42f * (0.18f + 0.82f * this.moonPhaseFactor)
-                * smoothstep(-0.015f, 0.14f, this.moonElevation) * weatherSunAtten;
+        this.isMoonActive = this.sunElevation < -0.025f;
+        float nightMoonRamp = 1.0f - smoothstep(-0.16f, -0.025f, this.sunElevation);
+        this.directMoonIntensity = 0.105f * (0.12f + 0.88f * this.moonPhaseFactor)
+                * smoothstep(0.0f, 0.16f, this.moonElevation) * nightMoonRamp * weatherSunAtten;
 
         // Active shadow-casting light (clamped strictly for CSM stability)
-        this.isMoonActive = this.sunElevation < 0.0f;
         if (!this.isMoonActive) {
             this.shadowLightDir.set(this.visualSunDir);
             this.shadowLightColor.set(this.directSunColor);
@@ -359,7 +367,14 @@ public final class CelestialState {
             double alt = Math.max(0.0, sampleR - PLANET_BOTTOM_RADIUS_KM);
             tauR += Math.exp(-alt / RAYLEIGH_SCALE_HEIGHT_KM) * dt;
             tauM += Math.exp(-alt / MIE_SCALE_HEIGHT_KM) * dt;
-            tauO += Math.max(0.0, 1.0 - Math.abs(alt - OZONE_PEAK_KM) / OZONE_HALF_WIDTH_KM) * dt;
+            double d18 = alt - 18.0;
+            double d235 = alt - 23.5;
+            double d30 = alt - 30.0;
+            double dO = 0.0082 * (12.5 * Math.exp(-alt / 8.0)
+                    + 30.0 * Math.exp(-(d18 * d18) / 80.0)
+                    + 75.0 * Math.exp(-(d235 * d235) / 50.0)
+                    + 50.0 * Math.exp(-(d30 * d30) / 150.0));
+            tauO += dO * dt;
         }
 
         double mieExt = MIE_EXT_BASE * safeTurb;

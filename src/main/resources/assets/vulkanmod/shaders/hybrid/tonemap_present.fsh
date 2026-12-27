@@ -26,7 +26,8 @@ void main() {
         max(sanitizeFloat(bloom.g), 0.0),
         max(sanitizeFloat(bloom.b), 0.0)
     );
-    hdr += bloom * 0.13;
+    float storm = float(params.swapchainFlags.w & 255) * (1.0 / 255.0);
+    hdr += bloom * mix(0.13, 0.21, storm);
 
     float rawExposure = exposureIn.state.x;
     float exposure = (exposureIn.state.z > 0.5 && !isnan(rawExposure) && !isinf(rawExposure))

@@ -909,7 +909,11 @@ void main() {
             sunVis = 0.0;
         }
         if (sunVis > 0.001 && params.cloudShadowBounds.w > 0.5) {
-            sunVis *= sampleBeerShadowMap(beerShadowMap, params.cloudShadowVP, camRelPos, params.cloudShadowBounds);
+            float worldY = float(params.lightGridOriginCell.y * 2) + params.lightGridCamOffset.y + camRelPos.y;
+            float bsmAltGate = 1.0 - smoothstep(190.0, 305.0, worldY);
+            if (bsmAltGate > 0.001) {
+                sunVis *= mix(1.0, sampleBeerShadowMap(beerShadowMap, params.cloudShadowVP, camRelPos, params.cloudShadowBounds), bsmAltGate);
+            }
         }
         // 5-tap screen-space contact shadows for crisp foot/corner grounding (zero silhouette halos or flat-floor acne).
         // Skip on entities (matId 8u/9u): sunIrradiance bypasses SVGF, so temporally jittered 1-spp contact
