@@ -99,7 +99,7 @@
 | `aerialPerspectiveLUT` | `R16G16B16A16_SFLOAT` (`32³`) | Camera-frustum aerial perspective volume written in Window A; **gate behind existing cave guards** |
 | `cloudCoverageMap` | `R16_SFLOAT` (`512²`) | Per-frame radial-distorted local cloud coverage map written by `cloud_prep.comp` |
 | `worleyBubbly3D`, `worleySwirley3D`, `cloudNoise2D` | `R8_UNORM` (`64³`), `R8_UNORM` (`64³`), `RGBA8_UNORM` (`512²`) | One-time procedural cloud noise LUTs: F1 Worley bubbly/swirley curl 3D (`cloud_noise_init.comp`) & 2D multi-channel + Blue Noise `.b` (`cloud_noise_init_2d.comp`) |
-| `beerShadowMap` | `R8G8B8A8_UNORM` (`512²`) | Per-frame Beer Shadow Map written by unified `cloud_prep.comp` |
+| `beerShadowMap` | `R8G8B8A8_UNORM` (`512²`) | Per-frame Beer Shadow Map written by unified `cloud_prep.comp` (`.r` = tighter cumulus transmittance for `cloud_raymarch.comp` crepuscular rays; `.a` = soft elliptical cloud-space penumbra + dual-lobe multi-scattering transmittance with blue-noise dither) |
 | `cloudRaw`, `cloudAux`, `cloudHist[0/1]`, `cloudMeta[0/1]` | `RGBA16F`, `RG16F`, `RGBA16F`, `RGBA16F` | Sized dynamically by `HybridConfig.CloudQuality` (`PERFORMANCE`: `1/2` res `2×2` checker, `24` steps, no congestus; `BALANCED`: `1/1` res `2×2` checker, `32` steps, congestus; `HIGH`: `1/1` res `2×2` checker, `48` steps, congestus). `cloudMeta`: `.r=hitKm, .g=pixelAge/20, .b=ambientScatterLuma, .a=disoccFlag` |
 | `exposureStateBuffer` | `16 B` SSBO | Owned by `PostProcessManager`. GPU-only reset via `pendingExposureReset` — **NEVER CPU-write while frames are in flight** |
 | `Position.a` (vertex) | `INT16` | Smooth 8-bit skyLight: `clamp(float((uint(Position.a) >> 8) & 0xFFu) / 240.0, 0.0, 1.0)` (NOT 4-bit `>> 12 & 0xF`). `_hybridSkyLight` is intentionally unused in primary FS |
@@ -122,7 +122,7 @@ Canonical parameter block sizes (defined in `shaders/include/hybrid/params.glsl`
 | --- | --- | --- | --- |
 | `DirectLightParams` (`512 B`) | `188` | `voxelCamOffset.w` | `jitterDeltaX` |
 | `DirectLightParams` (`512 B`) | `204` | `lightGridCamOffset.w` | `jitterDeltaY` |
-| `DirectLightParams` (`512 B`) | `256` | `prevLightGridOriginDelta` | Origin shift delta for `Q8.8` `resState` reprojection |
+| `DirectLightParams` (`512 B`) | `256` | `prevLightGridOriginDelta` | `.xyz` = origin shift delta for `Q8.8` `resState` reprojection; `.w` (@ `268`) = `(RT_RADIUS_CHUNKS + 1) * 16` RT TLAS radius (blocks) |
 | `DirectLightParams` (`512 B`) | `272` | `shadowVP_far` | Far-cascade shadow view-projection (`mat4`) |
 | `DirectLightParams` (`512 B`) | `336` | `farShadowCamOffset` | `.xyz = currCam - farCam`, `.w = hasFarCascade` |
 | `DirectLightParams` (`512 B`) | `352` | `tlasCamOffset` | `.xyz = currCam - tlasAnchor`, `.w = float(rtFlags)` |
@@ -146,6 +146,7 @@ Canonical parameter block sizes (defined in `shaders/include/hybrid/params.glsl`
 | `VolumetricParams` (`544 B`) | `528` | `tlasCamOffset` | `.xyz = currCam - tlasAnchor`, `.w = float(rtFlags)` |
 | `PostProcessParams` / `UpscalerParams` (`48 B`) | `32..44` | `swapchainFlags` | `ivec4(isSrgbSwapchain, hasSkyLight, dimMode, 0)` (split ownership: `UpscalerManager` for `upscale_fallback.comp`, `PostProcessManager` for `exposure_adapt.comp` / `tonemap_present.fsh`) |
 | `TranslucentUB` | — | `VoxelCamOffset.w` | `waterSurfaceY` (CPU-resolved world-space water surface Y) |
+| `TranslucentUB` | — | `VoxelOriginMod.w` | `(RT_RADIUS_CHUNKS + 1) * 16` RT TLAS radius (blocks) |
 | `TranslucentUB` | — | `TranslucentSunDir4.w` | `isUnderwater` (Snell's window) |
 | `TranslucentUB` | — | `TranslucentRenderSize4.w` | `eyeSkyLight` |
 | `TranslucentUB` | — | `TranslucentEnvFog4` | `(rgb, nightVisionScale)` |
@@ -162,9 +163,11 @@ Canonical parameter block sizes (defined in `shaders/include/hybrid/params.glsl`
 - **Infinite far plane (`GameRendererMixin`):**
   - `@Redirect` only overrides `getDepthFar()` **inside `getProjectionMatrix`**; `getDepthFar()` itself stays finite.
   - `depth >= 0.999999` is sky. Reconstruct sky rays using `z = 0.0` and `z = 0.5` — **never `z = 1.0`** (`w == 0 → NaN`).
+  - `invCurrMVP` is inverted in double precision (`Matrix4d` scratch fields in `HybridWorldRenderer`), and `reconstructCamRelPos` (`common.glsl`) uses `1.0 - depth` to avoid FP32 catastrophic cancellation at far distances.
 - **Shadows (`ShadowMap.java`):**
-  - 2-cascade **`D16_UNORM`** CSM: `4096²` near (`-Dvulkanmod.hybrid.shadowResolution`, `[1024, 8192]`), `2048²` far amortized every 4th frame (`(farFrameCounter & 3) == 0` or `farCamOffset.lengthSquared() > 64.0f`), `FAR_DISTANCE = 256`, conditional `1024²` `R8G8B8A8_UNORM` colored shadow map.
-  - Near depth range: `SHADOW_Z_NEAR = -192`, `SHADOW_Z_FAR = 112` (range **`304`**, NOT `256`). Far depth range: `FAR_Z_NEAR = -320`, `FAR_Z_FAR = 160`.
+  - 2-cascade **`D16_UNORM`** CSM: `4096²` near (`-Dvulkanmod.hybrid.shadowResolution`, `[1024, 8192]`), `2048²` far amortized every 4th frame (`(farFrameCounter & 3) == 0` or `farCamOffset.lengthSquared() > 64.0f`), `FAR_DISTANCE = 256` (or up to `FAR_DISTANCE_EXTENDED = 512` with dynamic Z bounds `-576..544` when optional `-Dvulkanmod.hybrid.farShadowsInRt=true` / `Options -> Path Tracing -> Far Shadow Cascade (RT)` is enabled), conditional `1024²` `R8G8B8A8_UNORM` colored shadow map (skipped when RT is active via `skipColoredShadowMap()`).
+  - Near depth range: `SHADOW_Z_NEAR = -192`, `SHADOW_Z_FAR = 112` (range **`304`**, NOT `256`). Far depth range: `FAR_Z_NEAR = -320`, `FAR_Z_FAR = 280` (dynamically widened when `farDist > 256`).
+  - Light-space Z (`outView.m32`) is snapped to exact `D16_UNORM` steps `(zFar - zNear) / 65535.0`, and optional `VkPhysicalDeviceFeatures.depthClamp` (`DeviceManager.depthClampSupported`) is enabled strictly on depth-only shadow passes (`targetSignature == SHADOW_MAP && colorFormats.length == 0`).
   - `shadowSampler` = `CLAMP_TO_EDGE` (`clamp = true`, `NEAREST`), `atlasCutoutSampler` = `REPEAT`.
   - `SOLID` uses depth-only `shadow_terrain_solid.vsh` with `disableCull()` (cave ceilings/interior walls must cast shadows); `CUTOUT` uses backface cull.
   - 64-block snapped hysteresis anchor (updated when `> 128 m` away), constant `up = (0, 0, 1)`, `smoothDayTime` driven by `System.nanoTime()`.
